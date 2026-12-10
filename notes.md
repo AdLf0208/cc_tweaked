@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.16` (functions and closures).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.17` (`break` in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -59,6 +59,11 @@ gains function values — `local function` and global `function` declarations, a
 function expressions, calls of locals/globals/table fields, one returned value, recursion
 and shared upvalue capture — replay-safe as owned AST plus captured scope frames.
 `runtime.rs` changes again (sha256 `4ee12030695894aa94e81708e42d35a55811b2f7d44fba2cb095371fbee1a309`);
+`0.2.17` is **slice 18 — `break`** (§"Slice 18" below): the subset gains a
+`break` statement whose flow signal is distinct from `return`, caught only by
+the innermost loop, refused at a function boundary, and re-derived identically
+by deterministic replay. `runtime.rs` changes again (sha256
+`1f8d69b80fe04b6ac0438a672180da858a7a67b27492246359bacc70fbee88ff`);
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -111,7 +116,8 @@ One block, one program, one observable:
    exponent), strings (single/double quotes, `\n \t \r \a \b \f \v \\ \" \'`),
    `..`, `+ - * / % ^`, `< <= > >= == ~=`, `and`/`or`/`not`, `#` (bytes),
    `local`, assignment (nearest scope, else global), `if`/`elseif`/`else`,
-   `while`, numeric `for` with step, `do … end`, `return`, `--` and `--[[ ]]`
+   `while`, numeric `for` with step, `do … end`, `return`, `break` (0.2.17),
+   `--` and `--[[ ]]`
    comments, blocks and scopes, Lua's precedence table (`..` right-associative,
    `^` right-associative and above unary), `print` tab-separated.
 4. The terminal is a 16×10 buffer (the block's screen); clients draw it with the
@@ -308,7 +314,8 @@ recorded above, not by reproducing a broken behaviour.
   longer refused by the lock at this pin — the SDK documents
   `horizon-launcher native-lock .` for registry dependencies — but that tool is
   not installed here and adding a VM is a slice of its own.
-- **Language features**: tables, functions and closures, `break`, `repeat`,
+- **Language features**: tables, functions and closures, `break` (0.2.17 done),
+  `repeat`,
   `in`/generic `for`, multiple returns and multiple assignment, metamethods,
   `pcall`/`error`, string/table/math/os libraries, `require`/`dofile`,
   coroutines (the basis of every CC API), varargs, `#` on tables, integer
@@ -1624,23 +1631,148 @@ native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`
 > form exists for one), and varargs, method definitions and multiple returns from
 > user functions are not carried. Complete CCPL source inside the package.
 
+## Slice 18 (0.2.17) — `break` in the Lua subset
+
+**The gap line it comes from** (§"Slice 17", `## Next slice`): *"`break` in the
+Lua subset — the next item on the §"Gaps" language-features line after
+functions"*. This slice retires the `break` item on that line.
+
+**The design, stated before the parser changed.** Block flow is now an
+explicit enum, `Flow { Normal, Return(Value), Break }`, replacing the old
+`Option<Value>` where `Some` meant only `return`:
+
+- **`Break` is distinct from `Return`.** A `return` unwinds every block to the
+  function (or chunk) boundary carrying its value. A `break` unwinds only to
+  the innermost enclosing loop, which catches it, ends, and lets execution
+  continue after the loop — so `for … break … end print("after")` prints
+  `after`, which a conflated signal would lose. `while` and numeric `for`
+  are the two catching loops; `if`/`do`/nested blocks propagate either
+  signal unchanged.
+- **The function boundary refuses it.** A `break` that reaches the end of a
+  function body outside that function's own loop is converted by
+  `call_function` into the typed runtime error `<break> outside loop`
+  (Lua's own wording for the parse refusal). It never unwinds silently into
+  the caller's loop: a function defined elsewhere and called from inside a
+  loop cannot break that loop. A chunk-level `break` is refused the same
+  way at the top of `run`. A break inside the function's *own* loop is
+  caught by that loop and the function's `return` still answers.
+- **Replay/suspend safety.** `Flow` is transient to one execution pass: it
+  is never stored, snapshotted or encoded. Suspension exists only at the
+  event queue (`os.pullEvent`/`rednet.receive`), which abandons the pass
+  whole via `Abort::Suspend`; there is no yield point between a `break`
+  statement and its catching loop, so a pass cannot suspend mid-unwind.
+  Deterministic replay therefore re-derives the identical break from the
+  identical AST on every resume — it cannot re-fire spuriously, and a loop
+  that broke before a later suspension breaks again in exactly the same
+  iteration count on replay (unit-tested past a `pullEvent`).
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.17-break.log`).**
+The seven new runtime tests against the parser that refused `break`:
+`0 passed; 7 failed`, `TEST_EXIT:101` — every failure is
+`break/repeat are not in this port's Lua subset`. Green: **203 tests**
+(196 before + 7 `runtime`), clippy `-D warnings` 0, `fmt --check` clean
+(`break-0.2.17-ladder.log`, `break-0.2.17-testcount.log`). `runtime.rs`
+sha256 `1f8d69b80fe04b6ac0438a672180da858a7a67b27492246359bacc70fbee88ff`.
+One implementation bug was caught by the red-to-green cycle itself: the
+numeric-`for` arm initially returned the caught `Break` upward instead of
+converting it to `Normal` after ending the loop (4 of 7 tests failed with
+`<break> outside loop`); the loop now converts its own catch, and only a
+`return` propagates past it.
+
+**Coverage of the break slice**
+
+| family | state | how |
+|---|---|---|
+| `for` break prints 1,2,3 then stops, execution continues after | **tested** | unit; in game phase AA: screen lines exactly `1\|2\|3` |
+| `while` break | **tested** | unit; in game phase AA: exactly `1\|2` |
+| nested break exits only the inner loop | **tested** | unit; in game phase AA: exactly `1:1\|1:2\|2:1\|2:2` |
+| break inside a function called from a loop refused | **tested** | unit (error text parsed); in game phase AA: exact wrapped `error: line 1: <\|break> outside l\|oop` |
+| break outside any loop refused | **tested** | unit (error text parsed) |
+| break inside a function's own loop; `return` unaffected | **tested** | unit: prints `1`, `2`, then the return `9` |
+| break after a suspension replays identically | **tested** | unit: loop pulls an event at `i == 2`, breaks at `i == 4`, prints `1\|2\|3` once |
+| `repeat`/`until` | **not ported** | parser still refuses them by name; next slice |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) regression | **tested** | same default run, before AA: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello`, `timer<TAB>true`, `alarm<TAB>true`, `42`, `1<TAB>2` |
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A-AA, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.17`). The harness's parsed line format is the screen
+readout's `lines` array joined with `|` — one terminal line per `print`:
+
+```
+== AA: break — innermost loop only, refused across a function boundary ==
+  the for-break program's print(i) lines: 1|2|3
+  the while-break program's print(n) lines: 1|2
+  the nested break exits only the inner loop: 1:1|1:2|2:1|2:2
+  break inside a function called from a loop is refused: error: line 1: <|break> outside l|oop
+  the third computer unchanged by the break programs: nil
+PASS: (0.2.17) … (+ EXIT:0)
+```
+
+Phases V, W, X, Y and Z are green earlier in the same run. `SELFTEST=break`
+expects `1|2|3|4` and ends
+`FAIL: the for-break program's print(i) lines: expected [1|2|3|4], got [1|2|3] …`
++ `EXIT:1` at phase AA (`e2e-selftest-break.log`; V/W/X/Y/Z green before it in
+that run). No screenshot leg was run (`--offscreen` chat/screen readouts
+only; the claim has no rendered output), so no visual check is claimed. The
+older `SELFTEST` legs were not re-run at 0.2.17; their logs remain the
+earlier runs and are not claimed here.
+
+**Delivered package 0.2.17:** **173,972 B**, sha256
+`1a2d9c81fee7de2ae04ffa93b763a272a485f8981ff2c066e7e213deda1311c6`, 185 entries, no
+packed `Cargo.lock`; two builds `cmp`-identical (`break-0.2.17-build.log`).
+`check` exit 0 (`computercraft 0.2.17 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
+`HORIZON_SDK_BASE` at the pin channel and `--build` naming the full pin sha)
+(`break-0.2.17-check-fits.log`); `verify-sdk-package.py computercraft` exit 0
+(1/1; its tests/clippy lines read older sdk logs, the fresh 203-test ladder is
+`break-0.2.17-ladder.log`).
+
+### Changelog for the update (append to the 0.2.16 record)
+
+> Changes in 0.2.17 — **`break` in the Lua subset**. Programs can now leave a
+> loop early: `for i = 1, 10 do if i == 4 then break end print(i) end` prints
+> exactly `1`, `2`, `3` and continues after the loop; a nested break exits
+> only the inner loop. `break` is its own flow signal, distinct from
+> `return`: it unwinds only to the innermost enclosing loop, and a break
+> raised inside a function called from a loop (or outside any loop) is
+> refused with `<break> outside loop` instead of unwinding into the caller.
+> The signal exists only within one execution pass, so a suspension abandons
+> it whole and deterministic replay re-derives it identically. Complete CCPL
+> source inside the package.
+
 ## Next slice
 
-**Family:** **`break`** in the Lua subset — the next item on the §"Gaps"
-language-features line after functions (*"`break`, `repeat`, `in`/generic `for`,
-multiple returns and multiple assignment, …"*). **Why it fits the tier (`deep`):**
-further runtime behaviour behind the existing computer, no new content or
-renderer; the design constraint is the same replay model — `break` is a control
-signal in the block-flow result, distinct from `return`, that unwinds only to the
-innermost enclosing loop and rebuilds identically on replay. **In-game
-assertion:** load `for i = 1, 10 do if i == 4 then break end print(i) end` and
-require screen lines exactly `1|2|3`, with a `while`-loop `break` answering the
-same way, `SELFTEST=break` inverting to `FAIL`/`EXIT:1`, and phases V/W/X/Y/Z
-green in the same run.
+**Family:** **`repeat`/`until`** in the Lua subset — the next item on the
+§"Gaps" language-features line after `break` (*"`repeat`, `in`/generic `for`,
+multiple returns and multiple assignment, …"*). **Why it fits the tier
+(`deep`):** further runtime behaviour behind the existing computer, no new
+content or renderer; the design constraint is the same replay model, plus
+`repeat`'s own scope rule — the `until` condition is evaluated in the body
+scope (locals declared in the body are visible to it), the body runs at
+least once, and a `break` inside a `repeat` body exits it without evaluating
+`until`. **In-game assertion:** load
+`local n = 0 repeat n = n + 1 print(n) until n == 3` and require screen
+lines exactly `1|2|3`, a `repeat` whose `break` leaves on the second pass
+printing exactly `1`, `SELFTEST=repeat` inverting to `FAIL`/`EXIT:1`, and
+phases V/W/X/Y/Z/AA green in the same run.
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.16, 172,543 B, sha256 `a017d78070a04b42829f802d07c3afd755c1c446d3ec5369958719932c74b6fd`, 185 entries, at the pin
+**Current — 0.2.17, 173,972 B, sha256 `1a2d9c81fee7de2ae04ffa93b763a272a485f8981ff2c066e7e213deda1311c6`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-18 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.17-break.log` (the runtime red run,
+`0 passed; 7 failed`, `TEST_EXIT:101`), `break-0.2.17-ladder.log` (fmt 0, clippy
+`-D warnings` 0), `break-0.2.17-testcount.log` (**203 passed**), `break-0.2.17-build.log`
+(two lock-free builds `cmp`-identical), `break-0.2.17-check-fits.log` (`check` 0, `fits` 0
+with `--build` naming the full pin sha), `break-0.2.17-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.17`), and `e2e-default.log` (phases A–AA, G;
+phase AA printing exactly `1|2|3`, `1|2`, `1:1|1:2|2:1|2:2` and the wrapped
+`<break> outside loop` refusal, phases V/W/X/Y/Z green earlier in the same run) /
+`e2e-selftest-break.log` (`FAIL` + `EXIT:1` at phase AA) — the same two logs are copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.17; `check-e2e-logs.py computercraft --strict` counts both copies.
+
+**Previous — 0.2.16, 172,543 B, sha256 `a017d78070a04b42829f802d07c3afd755c1c446d3ec5369958719932c74b6fd`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-17 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.16-functions.log` (the runtime red run,
 `183 passed; 13 failed`, `TEST_EXIT:101`), `functions-0.2.16-ladder.log` (fmt 0, clippy
@@ -1804,4 +1936,4 @@ packed.
 > `42f0952a…3e21`); the lexer, precedence and `print` are unchanged. Still
 > pinned to `0a875da` / `e59da90`.
 
-Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port

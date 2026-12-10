@@ -31,9 +31,12 @@ name = "CC: Tweaked"
 # rednet.receive/rednet.lookup forms answering nil at their timeout. 0.2.16 is functions and
 # closures in the Lua subset: local/global function declarations, anonymous functions, calls of
 # function values (including through tables), single-value returns and shared upvalue capture,
-# replay-safe by owned AST plus captured scope frames.
+# replay-safe by owned AST plus captured scope frames. 0.2.17 is `break` in the
+# Lua subset: a flow signal distinct from `return`, caught only by the innermost
+# loop, refused at a function boundary (a break inside a function called from a
+# loop is `<break> outside loop`), and re-derived identically by replay.
 # The registry entry, the file name and the release must agree.
-version = "0.2.16"
+version = "0.2.17"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -107,6 +110,11 @@ value, recursion and closures capturing the defining scope by shared frame, so a
 assignment is visible to later calls; a function is rebuilt identically on every deterministic
 replay. Functions cannot be keyed in tables or sent over rednet (no snapshot form), and there
 are no varargs, method definitions or multiple returns from user functions.
+At 0.2.17 the Lua subset has `break`: it unwinds only to the innermost loop
+(after the loop, execution continues), never to a function caller — a break
+inside a function called from a loop, or outside any loop, is refused with
+`<break> outside loop`; the signal lives only within one execution pass, so a
+suspension abandons it whole and deterministic replay re-derives it identically.
 The ROM, coroutines and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types

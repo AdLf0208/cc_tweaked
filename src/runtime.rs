@@ -743,6 +743,10 @@ enum Stmt {
     Do(Vec<Stmt>),
     /// `return` or `return expr` (one value; multiple returns stay a gap).
     Return(Option<Box<Expr>>),
+    /// `break`: unwinds only to the innermost enclosing loop. It is a
+    /// distinct flow signal from `Return` (see [`Flow`]); a `break` that
+    /// escapes a function body or the chunk is a runtime error.
+    Break,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1066,11 +1070,11 @@ impl Parser {
             let value = self.function_tail()?;
             return Ok(Stmt::Assign { target, value });
         }
-        if self.check_keyword(Keyword::Break)
-            || self.check_keyword(Keyword::Repeat)
-            || self.check_keyword(Keyword::Until)
-        {
-            return Err(self.error("break/repeat are not in this port's Lua subset"));
+        if self.eat_keyword(Keyword::Break) {
+            return Ok(Stmt::Break);
+        }
+        if self.check_keyword(Keyword::Repeat) || self.check_keyword(Keyword::Until) {
+            return Err(self.error("repeat/until are not in this port's Lua subset"));
         }
         // The remaining statements are an assignment to a name or an indexed name
         // (`t[1] = 9`, `t.x = 9`) or a call used as a statement. Parse the head as
@@ -1715,6 +1719,28 @@ impl From<LuaError> for Abort {
 
 type FlowResult<T> = Result<T, Abort>;
 
+/// How a block ends. `Break` is distinct from `Return`: only the innermost
+/// enclosing loop catches it (and then execution continues after that loop),
+/// while `Return` unwinds every block to the function (or chunk) boundary
+/// carrying its value. A `Break` that reaches a function-call boundary or
+/// the top of the chunk is refused as `<break> outside loop` — it never
+/// unwinds silently into a caller. The signal is transient to one execution
+/// pass: it is never stored or snapshotted, and suspension (`Abort::Suspend`)
+/// abandons the pass whole, so deterministic replay re-derives the same
+/// break from the same AST and it cannot re-fire spuriously.
+#[derive(Debug, Clone, PartialEq)]
+enum Flow {
+    Normal,
+    Return(Value),
+    Break,
+}
+
+impl Flow {
+    fn is_normal(&self) -> bool {
+        matches!(self, Flow::Normal)
+    }
+}
+
 struct Machine<'a> {
     terminal: &'a mut Terminal,
     world: &'a mut dyn World,
@@ -1741,22 +1767,26 @@ impl Machine<'_> {
     }
 
     fn run(&mut self, chunk: &[Stmt]) -> FlowResult<()> {
-        self.exec_block(chunk).map(|_returned| ())
+        match self.exec_block(chunk)? {
+            Flow::Break => Err(LuaError::runtime(self.line, "<break> outside loop").into()),
+            _ => Ok(()),
+        }
     }
 
-    /// Runs statements in the current scope; `Some(value)` when one of them
-    /// ended the block with `return` carrying `value` (`nil` for a bare one).
-    fn exec_block(&mut self, chunk: &[Stmt]) -> FlowResult<Option<Value>> {
+    /// Runs statements in the current scope; the first statement that ends
+    /// the block (`return` carrying its value, or `break`) decides the flow.
+    fn exec_block(&mut self, chunk: &[Stmt]) -> FlowResult<Flow> {
         for statement in chunk {
-            if let Some(returned) = self.execute(statement)? {
-                return Ok(Some(returned));
+            let flow = self.execute(statement)?;
+            if !flow.is_normal() {
+                return Ok(flow);
             }
         }
-        Ok(None)
+        Ok(Flow::Normal)
     }
 
-    /// Runs one statement; `Some(value)` when it ended the block (`return`).
-    fn execute(&mut self, statement: &Stmt) -> FlowResult<Option<Value>> {
+    /// Runs one statement and reports how it ended the block.
+    fn execute(&mut self, statement: &Stmt) -> FlowResult<Flow> {
         self.tick()?;
         match statement {
             Stmt::Local { names, values } => {
@@ -1818,8 +1848,12 @@ impl Machine<'_> {
             }
             Stmt::While { condition, body } => {
                 while self.evaluate(condition)?.truthy() {
-                    if let Some(returned) = self.run_body(body)? {
-                        return Ok(Some(returned));
+                    match self.run_body(body)? {
+                        Flow::Normal => {}
+                        // The innermost loop catches `break` and ends; the
+                        // statements after the loop still run.
+                        Flow::Break => break,
+                        flow @ Flow::Return(_) => return Ok(flow),
                     }
                 }
             }
@@ -1846,6 +1880,7 @@ impl Machine<'_> {
                 }
                 self.scopes.push(new_frame());
                 let mut value = start;
+                let mut ended = Flow::Normal;
                 while (step > 0.0 && value <= limit) || (step < 0.0 && value >= limit) {
                     self.tick()?;
                     if let Some(scope) = self.scopes.last() {
@@ -1853,13 +1888,23 @@ impl Machine<'_> {
                             .borrow_mut()
                             .insert(name.clone(), Value::Number(value));
                     }
-                    if let Some(returned) = self.run_body(body)? {
-                        self.scopes.pop();
-                        return Ok(Some(returned));
+                    match self.run_body(body)? {
+                        Flow::Normal => value += step,
+                        // `break` ends this (the innermost) loop; `return`
+                        // propagates past it. Either way the loop scope goes.
+                        flow => {
+                            ended = flow;
+                            break;
+                        }
                     }
-                    value += step;
                 }
                 self.scopes.pop();
+                // This loop caught the `break`, so it ends normally here;
+                // only a `return` propagates past the loop.
+                return Ok(match ended {
+                    Flow::Break => Flow::Normal,
+                    flow => flow,
+                });
             }
             Stmt::Do(body) => return self.run_body(body),
             Stmt::Return(value) => {
@@ -1867,15 +1912,15 @@ impl Machine<'_> {
                     Some(expression) => self.evaluate(expression)?,
                     None => Value::Nil,
                 };
-                return Ok(Some(returned));
+                return Ok(Flow::Return(returned));
             }
+            Stmt::Break => return Ok(Flow::Break),
         }
-        Ok(None)
+        Ok(Flow::Normal)
     }
 
-    /// Runs a nested block in its own scope; `Some(value)` when it ended with
-    /// `return`.
-    fn run_body(&mut self, body: &[Stmt]) -> FlowResult<Option<Value>> {
+    /// Runs a nested block in its own scope and reports how it ended.
+    fn run_body(&mut self, body: &[Stmt]) -> FlowResult<Flow> {
         self.scopes.push(new_frame());
         let result = self.exec_block(body);
         self.scopes.pop();
@@ -2020,7 +2065,14 @@ impl Machine<'_> {
         let result = self.exec_block(&function.body);
         self.call_depth -= 1;
         self.scopes = saved;
-        Ok(result?.unwrap_or(Value::Nil))
+        match result? {
+            // A `break` raised inside the function body but outside any loop
+            // of its own must not unwind into the caller's loop: the call
+            // boundary refuses it, exactly as Lua parses it away.
+            Flow::Break => Err(LuaError::runtime(self.line, "<break> outside loop").into()),
+            Flow::Return(value) => Ok(value),
+            Flow::Normal => Ok(Value::Nil),
+        }
     }
 
     /// Calls `callee` with evaluated arguments and keeps every answer: a
@@ -2797,6 +2849,77 @@ mod tests {
             end
         "#;
         assert_eq!(out(program), ["21", "22"]);
+    }
+
+    // --------------------------------------------------------------- break
+
+    #[test]
+    fn a_for_loop_break_prints_1_2_3_then_stops_and_execution_continues() {
+        assert_eq!(
+            out("for i = 1, 10 do if i == 4 then break end print(i) end print(\"after\")"),
+            ["1", "2", "3", "after"]
+        );
+    }
+
+    #[test]
+    fn a_while_loop_break_exits_only_the_loop() {
+        assert_eq!(
+            out(
+                "local n = 0 while true do n = n + 1 if n == 3 then break end print(n) end print(n)"
+            ),
+            ["1", "2", "3"]
+        );
+    }
+
+    #[test]
+    fn a_nested_break_exits_only_the_inner_loop() {
+        assert_eq!(
+            out(
+                "for i = 1, 3 do for j = 1, 10 do if j == 3 then break end print(i .. \":\" .. j) end print(\"o\" .. i) end"
+            ),
+            ["1:1", "1:2", "o1", "2:1", "2:2", "o2", "3:1", "3:2", "o3"]
+        );
+    }
+
+    #[test]
+    fn break_inside_a_function_called_from_a_loop_is_refused() {
+        let error = err("local function bad() break end for i = 1, 3 do bad() print(i) end");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("<break> outside loop")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn break_outside_any_loop_is_refused() {
+        let error = err("break");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("<break> outside loop")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn break_inside_a_functions_own_loop_does_not_break_the_return() {
+        assert_eq!(
+            out(
+                "local function f() for i = 1, 10 do if i == 3 then break end print(i) end return 9 end print(f())"
+            ),
+            ["1", "2", "9"]
+        );
+    }
+
+    #[test]
+    fn a_break_after_a_suspension_replays_identically() {
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(
+            "for i = 1, 10 do if i == 2 then local e = os.pullEvent('modem_message') end if i == 4 then break end print(i) end",
+            &events,
+        );
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1", "2", "3"]);
     }
 
     #[test]
