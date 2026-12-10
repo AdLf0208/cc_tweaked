@@ -17,6 +17,9 @@ pub const MAX_EVENTS: usize = 64;
 /// The event a modem packet delivers to a program that holds its channel open.
 pub const MODEM_MESSAGE: &str = "modem_message";
 
+/// The event a rednet message delivers (`rednet.receive` pulls these).
+pub const REDNET_MESSAGE: &str = "rednet_message";
+
 /// One queued event: its name and the arguments `os.pullEvent` returns after the name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
@@ -41,6 +44,20 @@ impl Event {
                 LuaValue::Number(f64::from(reply_channel)),
                 LuaValue::Str(message.to_owned()),
                 LuaValue::Number(distance),
+            ],
+        }
+    }
+
+    /// The `rednet_message` a `rednet.send` delivers: the artefact's arguments
+    /// are `senderId, message, protocol` (protocol `nil` when none was given).
+    #[must_use]
+    pub fn rednet_message(sender: i64, message: LuaValue, protocol: Option<&str>) -> Self {
+        Self {
+            name: REDNET_MESSAGE.to_owned(),
+            args: vec![
+                LuaValue::Number(sender as f64),
+                message,
+                protocol.map_or(LuaValue::Nil, |text| LuaValue::Str(text.to_owned())),
             ],
         }
     }
@@ -73,6 +90,43 @@ pub fn pull(events: &[Event], cursor: usize, filter: Option<&str>) -> Option<(us
         .position(|event| event.matches(filter))?
         + cursor;
     Some((at + 1, events[at].clone()))
+}
+
+/// Pulls the first `rednet_message` at or after `cursor` whose protocol matches
+/// `protocol` (`None` takes any), for `rednet.receive`: non-matching rednet
+/// messages before it are discarded (the artefact's receive ignores them),
+/// other event kinds stay queued. Returns the cursor just past the taken
+/// event, or — when none matches — the cursor past every rednet message
+/// scanned, so a suspension resumes past the discarded ones.
+#[must_use]
+pub fn pull_rednet(
+    events: &[Event],
+    cursor: usize,
+    protocol: Option<&str>,
+) -> (usize, Option<Event>) {
+    let mut cursor = cursor;
+    while let Some(event) = events.get(cursor) {
+        if event.name != REDNET_MESSAGE {
+            // Another kind is scanned past (the queue's cursor only moves
+            // forward in a run, as `pull`'s does); it stays in the saved
+            // queue for a later run that asks for it.
+            cursor += 1;
+            continue;
+        }
+        cursor += 1;
+        let sent_protocol = event.args.get(2);
+        let matches = match (protocol, sent_protocol) {
+            (None, _) => true,
+            (Some(wanted), Some(LuaValue::Str(text))) => wanted == text,
+            (Some(_), _) => false,
+        };
+        if matches {
+            return (cursor, Some(event.clone()));
+        }
+        // A rednet message for another protocol is discarded, as upstream's
+        // receive discards it.
+    }
+    (cursor, None)
 }
 
 /// Whether a program suspended at `cursor` asking for `filter` may run again: a matching
@@ -163,6 +217,45 @@ mod tests {
         assert!(!ready_to_run(&events, 1, Some(MODEM_MESSAGE)));
         enqueue(&mut events, modem());
         assert!(ready_to_run(&events, 1, Some(MODEM_MESSAGE)));
+    }
+
+    #[test]
+    fn a_rednet_message_carries_sender_message_and_protocol() {
+        let event = Event::rednet_message(7, LuaValue::Str("hello".to_owned()), Some("dns"));
+        assert_eq!(event.name, REDNET_MESSAGE);
+        assert_eq!(
+            event.args,
+            [
+                LuaValue::Number(7.0),
+                LuaValue::Str("hello".to_owned()),
+                LuaValue::Str("dns".to_owned())
+            ]
+        );
+        let bare = Event::rednet_message(7, LuaValue::Number(1.0), None);
+        assert_eq!(bare.args[2], LuaValue::Nil);
+    }
+
+    #[test]
+    fn pull_rednet_discards_other_protocols_and_leaves_other_kinds_queued() {
+        let dns = Event::rednet_message(1, LuaValue::Str("d".to_owned()), Some("dns"));
+        let modem = modem();
+        let wanted = Event::rednet_message(2, LuaValue::Str("hi".to_owned()), Some("chat"));
+        let events = vec![dns, modem, wanted.clone()];
+        let (cursor, taken) = pull_rednet(&events, 0, Some("chat"));
+        assert_eq!(taken, Some(wanted.clone()));
+        assert_eq!(cursor, 3);
+        // No match: the cursor still advances past the scanned rednet messages
+        // (they are discarded), and a later scan starts after them.
+        let (cursor, taken) = pull_rednet(&events, 0, Some("other"));
+        assert_eq!(taken, None);
+        assert_eq!(cursor, 3);
+        // Any protocol takes the first rednet message; kinds before it stay.
+        let (cursor, taken) = pull_rednet(&events, 0, None);
+        assert_eq!(
+            taken.as_ref().map(|event| &event.args[0]),
+            Some(&LuaValue::Number(1.0))
+        );
+        assert_eq!(cursor, 1);
     }
 
     #[test]

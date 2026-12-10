@@ -108,7 +108,7 @@ LICENSE, LICENSE-NOTICE.md   the CCPL text and where every notice was read
 ## What it does not implement (see `notes.md`)
 
 The ROM (105 Lua files), the shell, functions, coroutines, `require`,
-modems/rednet, the monitors' colour terminal and `monitor_touch`/`monitor_resize`
+the monitors' colour terminal and `monitor_touch`/`monitor_resize`
 events, the drive's media/audio methods and GUI eject, the speaker's `playNote`/
 `playAudio`/`stop` and its DFPWM media events, the printer's ink/paper/page methods,
 turtles, pocket computers, `os.pullEvent` and an event queue, the GUI, the advanced

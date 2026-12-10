@@ -228,6 +228,7 @@ pub fn screen_json(
     powered: bool,
     running: bool,
     lines: &[String],
+    id: Option<i64>,
 ) -> String {
     let mut out = String::from("{\"block\":\"");
     escape_into(&mut out, block);
@@ -237,7 +238,12 @@ pub fn screen_json(
     out.push_str(&at[1].to_string());
     out.push(',');
     out.push_str(&at[2].to_string());
-    out.push_str("],\"powered\":");
+    out.push_str("],\"id\":");
+    match id {
+        Some(id) => out.push_str(&id.to_string()),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"powered\":");
     out.push_str(if powered { "true" } else { "false" });
     out.push_str(",\"running\":");
     out.push_str(if running { "true" } else { "false" });
@@ -426,9 +432,10 @@ mod tests {
                 [10, 64, -3],
                 true,
                 true,
-                &lines
+                &lines,
+                Some(4)
             ),
-            "{\"block\":\"computercraft:computer_normal\",\"pos\":[10,64,-3],\
+            "{\"block\":\"computercraft:computer_normal\",\"pos\":[10,64,-3],\"id\":4,\
              \"powered\":true,\"running\":true,\"lines\":[\"1+1\",\"2\"]}"
         );
     }
@@ -441,9 +448,10 @@ mod tests {
                 [0, 0, 0],
                 false,
                 false,
-                &[]
+                &[],
+                None
             ),
-            "{\"block\":\"computercraft:computer_normal\",\"pos\":[0,0,0],\
+            "{\"block\":\"computercraft:computer_normal\",\"pos\":[0,0,0],\"id\":null,\
              \"powered\":false,\"running\":false,\"lines\":[]}"
         );
     }
@@ -456,7 +464,7 @@ mod tests {
             "computercraft:computer_advanced",
             "computercraft:computer_command",
         ] {
-            let json = screen_json(block, [4, 64, 4], true, true, &[]);
+            let json = screen_json(block, [4, 64, 4], true, true, &[], Some(1));
             assert!(
                 json.contains(&format!("\"block\":\"{block}\",")),
                 "got {json}"
@@ -474,6 +482,7 @@ mod tests {
             true,
             true,
             &lines,
+            Some(2),
         );
         assert!(
             json.ends_with("\"lines\":[\"say \\\"hi\\\" \\\\ bye\"]}"),
@@ -492,6 +501,7 @@ mod tests {
             true,
             true,
             &["a\tb\u{7f}".to_owned()],
+            Some(3),
         );
         assert!(json.contains("\"a\\tb\\u007f\""), "got {json}");
     }

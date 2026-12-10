@@ -23,8 +23,12 @@ name = "CC: Tweaked"
 # next tick when the router has enqueued the event, and prints the artefact's arguments. 0.2.13
 # adds Lua tables to the subset (constructor, indexing, length and table-valued peripheral
 # answers such as getNames; value semantics, snapshot-encoded into the saved event queue).
+# 0.2.14 is rednet: persistent per-computer ids (os.getComputerID, allocated from the world
+# counter file into the computer's saved compound), rednet.open/close/isOpen/send/broadcast/
+# receive/host/unhost/lookup over the modem network and the event queue, and lookup answering
+# a table of hosting ids.
 # The registry entry, the file name and the release must agree.
-version = "0.2.13"
+version = "0.2.14"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -79,7 +83,16 @@ is not carried. At 0.2.13 the Lua subset holds tables — a constructor, indexin
 and length, with table-valued answers such as peripheral.getNames — as values that encode
 into the saved event queue and rebuild identically on every deterministic-replay resume;
 assignment copies a table rather than sharing it (a recorded deviation from Lua).
-The ROM, functions/coroutines, rednet and the wider event kinds, the monitors' colour terminals, the drive's
+At 0.2.14 rednet works over that network: each computer takes a persistent id from the world
+counter on its first powered tick and keeps it in its saved compound (os.getComputerID);
+rednet.open/close/isOpen track the modem sides a program opens, rednet.send/broadcast deliver
+a rednet_message event (sender id, message, protocol) to addressed or listening peers in modem
+range and rednet.receive suspends on the queue for it, and rednet.host/unhost/lookup register
+and find protocol hosts (lookup with no hostname answering one table of ids, a recorded
+deviation from the artefact's unpacked multiple returns). A timed receive is not carried
+(the subset has no timers), the wire-level DNS packet dance is replaced by the same scan the
+modem router uses, and a replayed run's send is deduped by a saved key so it never delivers twice.
+The ROM, functions/coroutines and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types
 are recorded gaps."""

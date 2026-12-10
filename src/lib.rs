@@ -29,6 +29,7 @@ pub mod modem_net;
 pub mod monitor;
 pub mod peripheral;
 pub mod printer;
+pub mod rednet;
 pub mod relay;
 pub mod runtime;
 pub mod screen;
@@ -73,6 +74,17 @@ struct Computer {
     waiting: Option<Option<String>>,
     /// Where the suspended scan stopped: a matching event at or after here resumes it.
     wait_cursor: usize,
+    /// This computer's persistent rednet id ([`os.getComputerID`]), allocated
+    /// once from the world counter file and kept in the saved compound, so it
+    /// survives a relaunch. `None` until its first powered tick allocates one.
+    id: Option<i64>,
+    /// The sides rednet is open on, as the program named them (`rednet.open`).
+    rednet_open: Vec<String>,
+    /// The (protocol, hostname) pairs this computer hosts (`rednet.host`).
+    rednet_hosts: Vec<(String, String)>,
+    /// Dedup keys of rednet sends this computer already made, so a replayed
+    /// run does not deliver the same send twice.
+    rednet_sent: Vec<String>,
 }
 
 impl Computer {
@@ -86,6 +98,10 @@ impl Computer {
             events: Vec::new(),
             waiting: None,
             wait_cursor: 0,
+            id: None,
+            rednet_open: Vec::new(),
+            rednet_hosts: Vec::new(),
+            rednet_sent: Vec::new(),
         }
     }
 
@@ -126,6 +142,36 @@ impl Computer {
             Some(Tag::Int(value)) => (*value).max(0) as usize,
             _ => 0,
         };
+        let id = match nbt.get(&"ComputerId".into()) {
+            Some(Tag::Int(value)) if *value >= 0 => Some(i64::from(*value)),
+            _ => None,
+        };
+        let string_list = |name: &str| match nbt.get(&name.into()) {
+            Some(Tag::List(entries)) => entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Tag::String(text) => Some(text.to_string_lossy()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let rednet_hosts = match nbt.get(&"RednetHosts".into()) {
+            Some(Tag::List(entries)) => entries
+                .iter()
+                .filter_map(|entry| {
+                    let Tag::Compound(saved) = entry else {
+                        return None;
+                    };
+                    let text = |name: &str| match saved.get(&name.into()) {
+                        Some(Tag::String(value)) => Some(value.to_string_lossy()),
+                        _ => None,
+                    };
+                    Some((text("P")?, text("S")?))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         Self {
             program,
             buffer,
@@ -134,6 +180,10 @@ impl Computer {
             events,
             waiting,
             wait_cursor,
+            id,
+            rednet_open: string_list("RednetOpen"),
+            rednet_hosts,
+            rednet_sent: string_list("RednetSent"),
         }
     }
 
@@ -167,6 +217,41 @@ impl Computer {
             "WaitCursor".into(),
             Tag::Int(i32::try_from(self.wait_cursor).unwrap_or(i32::MAX)),
         );
+        match self.id {
+            Some(id) => {
+                nbt.insert(
+                    "ComputerId".into(),
+                    Tag::Int(i32::try_from(id).unwrap_or(i32::MAX)),
+                );
+            }
+            None => {
+                nbt.remove(&"ComputerId".into());
+            }
+        }
+        let strings = |values: &[String]| {
+            Tag::List(
+                values
+                    .iter()
+                    .map(|value| Tag::String(value.as_str().into()))
+                    .collect(),
+            )
+        };
+        nbt.insert("RednetOpen".into(), strings(&self.rednet_open));
+        nbt.insert("RednetSent".into(), strings(&self.rednet_sent));
+        nbt.insert(
+            "RednetHosts".into(),
+            Tag::List(
+                self.rednet_hosts
+                    .iter()
+                    .map(|(protocol, hostname)| {
+                        let mut saved = Compound::new();
+                        saved.insert("P".into(), Tag::String(protocol.as_str().into()));
+                        saved.insert("S".into(), Tag::String(hostname.as_str().into()));
+                        Tag::Compound(saved)
+                    })
+                    .collect(),
+            ),
+        );
     }
 
     /// What clients get of the computer (`BlockEntity.getUpdateTag`): the terminal and the
@@ -185,6 +270,30 @@ impl Computer {
         tag.insert("Powered".into(), Tag::Byte(i8::from(self.powered)));
         tag
     }
+}
+
+/// The world counter file holding the next computer id
+/// (`horizon-mod-data/computercraft/computer-ids.txt` in the save). The pin has
+/// no saved-data allocator, so the counter lives in the mod's per-world data
+/// file (`host.world_data_files()`, the `solcarrot`/`rftoolsutility` route);
+/// the id itself is then kept in the computer's own saved compound, so a
+/// stored id is never reallocated even if the counter file is lost.
+const COMPUTER_IDS_FILE: &str = "computer-ids.txt";
+
+/// Allocates the next computer id from the world counter file, writing the
+/// incremented counter back. `None` when the world file cannot be read or
+/// written (no world open): the computer retries on a later tick and a
+/// program asking meanwhile sees id -1.
+fn allocate_computer_id(host: &dyn ServerHost) -> Option<i64> {
+    let path = mod_api::ConfigPath::new(COMPUTER_IDS_FILE).ok()?;
+    let next = match host.world_data_files().read(&path) {
+        Ok(bytes) => rednet::parse_next_id(&String::from_utf8_lossy(&bytes)),
+        Err(_) => 0,
+    };
+    host.world_data_files()
+        .write(&path, rednet::format_next_id(next + 1).as_bytes())
+        .ok()?;
+    Some(next)
 }
 
 /// How deep a saved table may nest before decoding stops: a queued event is
@@ -350,6 +459,13 @@ impl BlockEntityPart for ComputerPart {
         if !computer.powered {
             return;
         }
+        // A computer with no id yet takes the next one from the world counter
+        // (its first powered tick; the stored id then persists in its compound).
+        if computer.id.is_none()
+            && let Some(id) = allocate_computer_id(host)
+        {
+            computer.id = Some(id);
+        }
         if computer.running && computer.waiting.is_none() {
             return;
         }
@@ -364,6 +480,7 @@ impl BlockEntityPart for ComputerPart {
             return;
         }
         let mut terminal = runtime::Terminal::new(runtime::TERM_WIDTH, runtime::TERM_LINES);
+        let mut loopback: Vec<events::Event> = Vec::new();
         let outcome = match in_place_level(host) {
             Some(level) => {
                 let facing = facing_at(host, level, event.pos);
@@ -372,13 +489,28 @@ impl BlockEntityPart for ComputerPart {
                     level,
                     pos: event.pos,
                     facing,
+                    computer_id: computer.id.unwrap_or(-1),
+                    rednet_open: computer.rednet_open.clone(),
+                    rednet_hosts: computer.rednet_hosts.clone(),
+                    rednet_sent: computer.rednet_sent.clone(),
+                    loopback: Vec::new(),
                 };
-                runtime::run_events_with(
+                let outcome = runtime::run_events_with(
                     &computer.program,
                     &mut terminal,
                     &mut world,
                     &computer.events,
-                )
+                );
+                // Fold the run's rednet state back into the record this tick
+                // writes: the open sides, host registrations and sent dedup
+                // keys a program changed, plus any loopback message it queued
+                // to itself (its own block entity is out of the world during
+                // its tick, so the loopback lands here instead).
+                computer.rednet_open = std::mem::take(&mut world.rednet_open);
+                computer.rednet_hosts = std::mem::take(&mut world.rednet_hosts);
+                computer.rednet_sent = std::mem::take(&mut world.rednet_sent);
+                loopback = std::mem::take(&mut world.loopback);
+                outcome
             }
             // The level is not in place (a parked level): the program still runs, and every side
             // then reaches no peripheral, which is what the lookup answers without a level.
@@ -407,6 +539,9 @@ impl BlockEntityPart for ComputerPart {
                 computer.waiting = None;
                 computer.wait_cursor = 0;
             }
+        }
+        for queued in loopback {
+            events::enqueue(&mut computer.events, queued);
         }
         computer.write(&mut event.entity.nbt);
         let _ = host.set_block_property(event.pos, "state", "on");
@@ -909,6 +1044,7 @@ fn act(
             computer.powered,
             computer.running,
             &computer.buffer,
+            computer.id,
         ),
         commands::Action::Load { program } => {
             computer.program.clone_from(program);
@@ -917,6 +1053,8 @@ fn act(
             computer.events.clear();
             computer.waiting = None;
             computer.wait_cursor = 0;
+            // A fresh program invocation may send the same rednet message again.
+            computer.rednet_sent.clear();
             "Program loaded; it runs on the next tick.".to_owned()
         }
         commands::Action::Run => {
@@ -925,6 +1063,8 @@ fn act(
             computer.events.clear();
             computer.waiting = None;
             computer.wait_cursor = 0;
+            // A fresh program invocation may send the same rednet message again.
+            computer.rednet_sent.clear();
             "Running again.".to_owned()
         }
         commands::Action::RunProgram { program } => {
@@ -934,6 +1074,8 @@ fn act(
             computer.events.clear();
             computer.waiting = None;
             computer.wait_cursor = 0;
+            // A fresh program invocation may send the same rednet message again.
+            computer.rednet_sent.clear();
             "Program loaded and running; the terminal updates on the next tick.".to_owned()
         }
         commands::Action::Power { on } => {
@@ -943,6 +1085,8 @@ fn act(
             computer.events.clear();
             computer.waiting = None;
             computer.wait_cursor = 0;
+            // A fresh program invocation may send the same rednet message again.
+            computer.rednet_sent.clear();
             if *on {
                 "Computer powered on.".to_owned()
             } else {
@@ -1364,9 +1508,142 @@ struct Lookup<'a> {
     level: LevelRef,
     pos: [i32; 3],
     facing: String,
+    /// This computer's persistent id (-1 until allocated).
+    computer_id: i64,
+    /// The sides rednet is open on (folded back into the record after the run).
+    rednet_open: Vec<String>,
+    /// The (protocol, hostname) pairs this computer hosts.
+    rednet_hosts: Vec<(String, String)>,
+    /// Dedup keys of sends already delivered (replay must not re-deliver).
+    rednet_sent: Vec<String>,
+    /// Rednet messages this program queued to itself (loopback), applied to
+    /// its own event queue after the tick's run.
+    loopback: Vec<events::Event>,
+}
+
+/// One rednet peer a scan found: a computer with an id and rednet open,
+/// and the modem kinds its open sides currently reach.
+struct RednetPeer {
+    pos: [i32; 3],
+    id: i64,
+    hosts: Vec<(String, String)>,
+    wireless: bool,
+    wired: bool,
 }
 
 impl Lookup<'_> {
+    /// The modem kinds the computer at `at` (facing `facing`) reaches on its
+    /// rednet-open sides right now: (wireless, wired). A side whose neighbour
+    /// is no modem block, or answers no peripheral (an idle cable), counts
+    /// for neither, matching `rednet.isOpen`'s modem check.
+    fn modem_kinds(&mut self, at: [i32; 3], facing: &str, sides: &[String]) -> (bool, bool) {
+        let (mut wireless, mut wired) = (false, false);
+        for side in sides {
+            let Some((neighbour_at, _)) = peripheral::neighbour(at, facing, side) else {
+                continue;
+            };
+            let Some(block) = self.level.block(&*self.host, neighbour_at) else {
+                continue;
+            };
+            let id = block.id(&*self.host);
+            if !modem::is_modem(&id) {
+                continue;
+            }
+            let normal = [
+                neighbour_at[0] - at[0],
+                neighbour_at[1] - at[1],
+                neighbour_at[2] - at[2],
+            ];
+            let Some(direction) = direction_of(normal) else {
+                continue;
+            };
+            if self
+                .level
+                .capability(
+                    &mut *self.host,
+                    &peripheral::PERIPHERAL,
+                    neighbour_at,
+                    Some(direction.opposite()),
+                )
+                .is_none()
+            {
+                continue;
+            }
+            if modem::is_wireless_block(&id) {
+                wireless = true;
+            } else {
+                wired = true;
+            }
+        }
+        (wireless, wired)
+    }
+
+    /// Every rednet peer in wireless range of this computer: computers with
+    /// a persistent id and rednet open on some side, with the modem kinds
+    /// those sides reach. The scan mirrors `modem_world`'s radius walk; the
+    /// computers are read from whichever level reports their block entity.
+    fn rednet_peers(&mut self) -> Vec<RednetPeer> {
+        let radius = modem_net::WIRELESS_RANGE as i32;
+        let levels = self.host.levels().list_levels();
+        let mut peers = Vec::new();
+        for dx in -radius..=radius {
+            for dy in -radius..=radius {
+                for dz in -radius..=radius {
+                    let at = [self.pos[0] + dx, self.pos[1] + dy, self.pos[2] + dz];
+                    if at == self.pos {
+                        continue;
+                    }
+                    let Some(block) = self.level.block(&*self.host, at) else {
+                        continue;
+                    };
+                    if !family::is_computer(&block.id(&*self.host)) {
+                        continue;
+                    }
+                    let Some((_, data)) = read_at(&mut *self.host, &levels, at) else {
+                        continue;
+                    };
+                    let peer = Computer::read(&data);
+                    let (Some(id), false) = (peer.id, peer.rednet_open.is_empty()) else {
+                        continue;
+                    };
+                    let facing = facing_at(&*self.host, self.level, at);
+                    let (wireless, wired) = self.modem_kinds(at, &facing, &peer.rednet_open);
+                    if !wireless && !wired {
+                        continue;
+                    }
+                    peers.push(RednetPeer {
+                        pos: at,
+                        id,
+                        hosts: peer.rednet_hosts,
+                        wireless,
+                        wired,
+                    });
+                }
+            }
+        }
+        peers
+    }
+
+    /// Enqueues `event` on the peer computer at `at` (whoever reports its
+    /// block entity), the same write the modem router's `receive` performs.
+    fn deliver_rednet(&mut self, at: [i32; 3], event: events::Event) {
+        for level in self.host.levels().list_levels() {
+            let Some(entity) = self.host.block_entity(level, at) else {
+                continue;
+            };
+            let Some(data) = entity.data(&*self.host) else {
+                continue;
+            };
+            let mut peer = Computer::read(&data);
+            events::enqueue(&mut peer.events, event);
+            let mut saved = data;
+            peer.write(&mut saved);
+            let _ = entity.merge_data(&mut *self.host, saved);
+            self.host.block_entity_sync(at);
+            return;
+        }
+    }
+
     /// The peripheral `side` reaches, asked through the face of it the computer touches (a
     /// neighbour is reached from the side that looks back at us, as a pipe asks a tank).
     fn peripheral(&mut self, side: &str) -> Option<Capability<dyn peripheral::Peripheral>> {
@@ -1423,6 +1700,194 @@ impl runtime::World for Lookup<'_> {
                     found.peripheral_type()
                 ))
             })
+    }
+
+    fn computer_id(&mut self) -> i64 {
+        self.computer_id
+    }
+
+    fn rednet_open(&mut self, side: &str) -> Result<(), String> {
+        // The artefact: a side reaching no modem is `No such modem: <side>`.
+        // This port's modem type is namespaced (`computercraft:modem`, as
+        // `peripheral.getType` answers it everywhere in this package).
+        if self.peripheral_type(side).as_deref() != Some(modem::MODEM_TYPE) {
+            return Err(format!("No such modem: {side}"));
+        }
+        if !self.rednet_open.iter().any(|open| open == side) {
+            self.rednet_open.push(side.to_owned());
+        }
+        Ok(())
+    }
+
+    fn rednet_close(&mut self, side: Option<&str>) -> Result<(), String> {
+        match side {
+            Some(side) => {
+                if self.peripheral_type(side).as_deref() != Some(modem::MODEM_TYPE) {
+                    return Err(format!("No such modem: {side}"));
+                }
+                self.rednet_open.retain(|open| open != side);
+                Ok(())
+            }
+            None => {
+                self.rednet_open.clear();
+                Ok(())
+            }
+        }
+    }
+
+    fn rednet_is_open(&mut self, side: Option<&str>) -> bool {
+        match side {
+            Some(side) => {
+                self.rednet_open.iter().any(|open| open == side)
+                    && self.peripheral_type(side).as_deref() == Some(modem::MODEM_TYPE)
+            }
+            None => {
+                // Any open side whose modem is still there (upstream checks
+                // every attached modem the same way).
+                let sides = self.rednet_open.clone();
+                sides.iter().any(|open| self.rednet_is_open(Some(open)))
+            }
+        }
+    }
+
+    fn rednet_send(
+        &mut self,
+        recipient: i64,
+        message: &runtime::LuaValue,
+        protocol: Option<&str>,
+    ) -> bool {
+        if self.rednet_open.is_empty() || self.computer_id < 0 {
+            return false;
+        }
+        let (sender_wireless, sender_wired) =
+            self.modem_kinds(self.pos, &self.facing.clone(), &self.rednet_open.clone());
+        if !sender_wireless && !sender_wired {
+            return false;
+        }
+        // Deterministic replay: a run that resumes re-runs this send; the
+        // saved dedup key answers "sent" again without delivering twice.
+        let key = rednet::sent_key(recipient, message, protocol);
+        if self.rednet_sent.contains(&key) {
+            return true;
+        }
+        self.rednet_sent.push(key);
+        if self.rednet_sent.len() > 64 {
+            self.rednet_sent.remove(0);
+        }
+        let event = events::Event::rednet_message(self.computer_id, message.clone(), protocol);
+        if recipient == self.computer_id {
+            // Loopback: the artefact queues the event to itself; this tick
+            // folds it into the computer's own queue after the run.
+            self.loopback.push(event);
+            return true;
+        }
+        let broadcast = recipient == rednet::CHANNEL_BROADCAST;
+        for peer in self.rednet_peers() {
+            if !broadcast && peer.id != recipient {
+                continue;
+            }
+            let travelled = {
+                let from = [
+                    f64::from(self.pos[0]) + 0.5,
+                    f64::from(self.pos[1]) + 0.5,
+                    f64::from(self.pos[2]) + 0.5,
+                ];
+                let to = [
+                    f64::from(peer.pos[0]) + 0.5,
+                    f64::from(peer.pos[1]) + 0.5,
+                    f64::from(peer.pos[2]) + 0.5,
+                ];
+                let (dx, dy, dz) = (to[0] - from[0], to[1] - from[1], to[2] - from[2]);
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            };
+            if !rednet::delivery_eligible(
+                sender_wireless,
+                sender_wired,
+                peer.wireless,
+                peer.wired,
+                travelled,
+            ) {
+                continue;
+            }
+            self.deliver_rednet(peer.pos, event.clone());
+        }
+        // The artefact's `sent`: an open modem transmitted, whether or not a
+        // peer was in reach to hear it.
+        true
+    }
+
+    fn rednet_host(&mut self, protocol: &str, hostname: &str) -> Result<(), String> {
+        if hostname == "localhost" {
+            return Err("Reserved hostname".to_owned());
+        }
+        let already = self
+            .rednet_hosts
+            .iter()
+            .any(|(registered, host)| registered == protocol && host == hostname);
+        if already {
+            return Ok(());
+        }
+        // The artefact checks the network before registering; a peer already
+        // hosting this name for this protocol is `Hostname in use`.
+        let in_use = self
+            .rednet_lookup(protocol, Some(hostname))
+            .iter()
+            .any(|id| *id != self.computer_id);
+        if in_use {
+            return Err("Hostname in use".to_owned());
+        }
+        self.rednet_hosts
+            .retain(|(registered, _)| registered != protocol);
+        self.rednet_hosts
+            .push((protocol.to_owned(), hostname.to_owned()));
+        Ok(())
+    }
+
+    fn rednet_unhost(&mut self, protocol: &str) {
+        self.rednet_hosts
+            .retain(|(registered, _)| registered != protocol);
+    }
+
+    fn rednet_lookup(&mut self, protocol: &str, hostname: Option<&str>) -> Vec<i64> {
+        let mut ids = Vec::new();
+        if rednet::host_matches(&self.rednet_hosts, protocol, hostname) {
+            ids.push(self.computer_id);
+        }
+        if self.rednet_open.is_empty() {
+            return ids;
+        }
+        let (sender_wireless, sender_wired) =
+            self.modem_kinds(self.pos, &self.facing.clone(), &self.rednet_open.clone());
+        if !sender_wireless && !sender_wired {
+            return ids;
+        }
+        let from = [
+            f64::from(self.pos[0]) + 0.5,
+            f64::from(self.pos[1]) + 0.5,
+            f64::from(self.pos[2]) + 0.5,
+        ];
+        for peer in self.rednet_peers() {
+            if !rednet::host_matches(&peer.hosts, protocol, hostname) {
+                continue;
+            }
+            let to = [
+                f64::from(peer.pos[0]) + 0.5,
+                f64::from(peer.pos[1]) + 0.5,
+                f64::from(peer.pos[2]) + 0.5,
+            ];
+            let (dx, dy, dz) = (to[0] - from[0], to[1] - from[1], to[2] - from[2]);
+            let travelled = (dx * dx + dy * dy + dz * dz).sqrt();
+            if rednet::delivery_eligible(
+                sender_wireless,
+                sender_wired,
+                peer.wireless,
+                peer.wired,
+                travelled,
+            ) {
+                ids.push(peer.id);
+            }
+        }
+        ids
     }
 }
 

@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.12` (the event queue).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.14` (rednet).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -47,6 +47,9 @@ message. `rednet` stays queued behind it. `runtime.rs` changes in this slice
 peripheral answers (`peripheral.getNames` included), which removes slice 13's
 `blocked(no-tables)`; `rednet` itself remains gated on its own surface.
 `runtime.rs` changes again (sha256 `ddf8fd47…9ce5f141dd3c0d68ad170c665ec32ed46d80fc52c9e7`);
+`0.2.14` is **slice 15 — rednet** (§"Slice 15" below): persistent per-computer ids
+(`os.getComputerID`) and the `rednet` surface over the modem network and event queue.
+`runtime.rs` changes again (sha256 `73cb979d…9ec81`);
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -1208,30 +1211,184 @@ older `sdk-test.log`/`sdk-fmt-test-clippy.log`, the fresh 149-test ladder is
 > `rednet.*` surface, computer ids and a suspending receive. Complete CCPL source
 > inside the package.
 
-## Next slice
+## Slice 15 (0.2.14) — rednet: persistent ids and the message surface
 
-**Family:** **`rednet`** — named computer groups exchanging messages over the modem
-network. **Gap line:** verbatim from this slice's table, §"Slice 14": *"`rednet` |
+**The gap line it comes from** (§"Slice 14", coverage table): *"`rednet` |
 **blocked(no-rednet-surface)** | re-gated below; tables no longer block it"*.
 
-**Why it fits the tier (`deep`):** further runtime/block-entity behaviour behind the
-existing computer, modem network and event queue — `rednet.open/send/receive/lookup`
-plus the persistent computer-id surface they address by. Tables (now present) carry
-`lookup`'s answer and message values; the suspending receive reuses slice 12's
-queue suspension rather than a generic `coroutine.yield`. Still no new content or
-renderer; cable-graph wired routing stays queued behind it.
+**The artefact, read from the jar** (`rom/apis/rednet.lua` and `rom/help/rednet.txt` in
+`cc-tweaked-1.21.1-forge-1.121.0.jar`): `rednet.open(side)` opens a modem on the
+computer's id channel (`id % 65500`) and on `CHANNEL_BROADCAST` (65535);
+`rednet.send(recipient, message[, protocol])` transmits a wrapper table
+(`nMessageID`, `nRecipient`, `nSender`, `message`, `sProtocol`) on the recipient's
+channel and `CHANNEL_REPEAT` (65533) and answers whether it sent;
+`rednet.broadcast(message[, protocol])` is `send(65535, …)`; a background `run()` loop
+converts `modem_message` packets into `rednet_message` events
+(`senderId, message, protocol`) for recipients matching the channel;
+`rednet.receive([protocol][, timeout])` suspends pulling those events, discarding
+other protocols, and answers `senderId, message, protocol`;
+`rednet.host(protocol, hostname)`/`unhost` register a name (`localhost` reserved,
+a name in use refused); `rednet.lookup(protocol[, hostname[, timeout]])` broadcasts a
+DNS packet and answers the hosting ids (unpacked, or one id/nil with a hostname).
 
-**In-game assertion:** give each arena computer a persistent id in its saved
-compound; the sender runs `rednet.send(<receiverId>, "hello")` (or the routed
-equivalent the slice designs) and the receiver's `local s, m = rednet.receive()
-print(s, m)` shows exactly `<senderId><TAB>hello` on its `/computercraft screen`
-`lines` after the tick, `rednet.lookup()` answers a table containing the receiver
-id, a third computer's `receive` stays silent, and `SELFTEST=rednet` inverts the
-expected line to end `FAIL`/`EXIT:1` — with phase V/W green in the same run.
+**Design (where each part lives, and what is substituted):**
+
+- **Persistent ids.** The pin has no saved-data allocator, so the counter lives in the
+  mod's per-world data file (`host.world_data_files()`, the `solcarrot` route):
+  `computer-ids.txt` holds the next id. A computer takes its id on its first powered
+  tick and keeps it in its own saved compound (`ComputerId`), so a stored id is never
+  reallocated even if the counter file is lost; `os.getComputerID()` answers it (-1
+  only before allocation). The screen readout carries it as the `id` field.
+- **Open sides, hosts, dedup** are likewise in the saved compound (`RednetOpen` side
+  names, `RednetHosts` protocol/hostname compounds, `RednetSent` keys), folded back
+  after each tick's run — the computer's own block entity is out of the world during
+  its tick, so a program's `open`/`host`/loopback lands there, while deliveries to
+  *other* computers are written to their block entities during the run (the modem
+  router's `receive` write). `rednet.open` refuses a side reaching no modem with the
+  artefact's `No such modem: <side>`; `isOpen` re-checks the modem is still there.
+- **Send/broadcast** deliver a `rednet_message` event directly (no wrapper packet
+  crosses the string-only modem payload): the sender must have a rednet-open modem
+  side, a peer must be rednet-open on a modem of the same kind within wireless range
+  (the pure `rednet::delivery_eligible` rule over the scan the modem router already
+  walks). Loopback to the sender's own id queues to itself after the tick. Because
+  the continuation is deterministic replay, a replayed run would re-send: the saved
+  dedup key answers "sent" again without delivering twice (cleared by load/run/power,
+  capped at 64 keys — so the same payload sent twice in one invocation arrives once,
+  a recorded deviation). The underlying `modem_message` is **not** also queued for
+  rednet traffic (upstream's background conversion consumes it the same way).
+- **Receive** suspends on the slice-12 queue: `events::pull_rednet` takes the first
+  `rednet_message` matching the protocol filter, discarding other protocols as the
+  artefact's receive does; no match suspends (`Awaiting` on `rednet_message`), and a
+  legacy numeric first argument is read as the timeout, as upstream reads it.
+- **Lookup/host** answer from the same peer scan instead of wire DNS packets: a
+  peer's registered hosts are read from its saved compound, this computer's own
+  registration answers first (localhost), and `host` refuses a name a peer already
+  holds (`Hostname in use`) or the reserved `localhost`, exactly as the artefact
+  words them. With no hostname, `lookup` answers **one table** of ids — the brief's
+  readout shape and slice 14's table semantics — where upstream unpacks them as
+  multiple returns (recorded deviation); with a hostname it answers the one id or
+  `nil`, as upstream does. Timeouts are accepted and ignored: the subset has no
+  timers, so a timed receive/lookup suspends/answers immediately rather than after
+  the timeout.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.14-rednet.log`).**
+Thirteen new tests (5 `rednet`, 2 `events`, 6 `runtime`) against missing bodies and
+missing builtins:
+
+```
+test result: FAILED. 150 passed; 12 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+
+Green: **162 tests** (149 before + 13), clippy `-D warnings` 0, `fmt --check` clean
+(`rednet-0.2.14-ladder.log`; the first green attempt needed the formatter and six
+`&mut`→`&` clippy fixes, recorded there). `runtime.rs` sha256
+`73cb979d6c32cce7ff5dc05bdaa756da358140cdc0ffa8ac47282f249339ec81`.
+
+**Coverage of the rednet family**
+
+| family | state | how |
+|---|---|---|
+| persistent ids (`os.getComputerID`, world counter file) | **tested** | unit: counter codec; in game phase X: distinct ids 7/8/9 in the readout, sender's `getComputerID()` prints its own 7, all three unchanged across a quit/relaunch of the same world |
+| `rednet.open` / `close` / `isOpen` | **tested** | unit (stub world, `No such modem: left`); in game: open on the modem side in every phase-X program, `isOpen` false after `close('right')` |
+| `rednet.send` → `rednet.receive` | **tested** | unit: suspension, protocol discard, sender/message/protocol; in game phase X: receiver suspended silent, then prints exactly `7<TAB>hello` |
+| `rednet.broadcast` | **tested** | unit (recipient 65535); in game phase X: the third computer prints `7<TAB>again`, the addressed receiver keeps only its unicast line |
+| `rednet.lookup` (table), `rednet.lookup(protocol, hostname)` | **tested** | unit; in game phase X: sender prints lookup `8<TAB>1` and hostname `8`; the wire-level DNS packet dance is not emitted (native scan instead) |
+| `rednet.host` / `unhost` (`localhost` reserved, name-in-use) | **tested** | unit (reserved refusal); in game: receiver hosts `testsvc`/`recvhost` before the sender's lookup; conflict refusal is unit-covered by the scan rule, not re-proven in game |
+| `rednet.receive`/`lookup` timeouts | **blocked(no-timer)** | accepted and ignored (no timers in the subset); an untimed receive suspends correctly |
+| `rednet.CHANNEL_BROADCAST`/`CHANNEL_REPEAT`/`MAX_ID_CHANNELS` as Lua values | **not ported** | constants exist in `src/rednet.rs` for the glue; reading them from Lua (`rednet.CHANNEL_BROADCAST`) is not carried |
+| the repeater (`CHANNEL_REPEAT` rebroadcast) + cable-graph wired routing | **blocked(cable-graph)** | wired rednet is bounded by the peer scan; no cable network exists to repeat over |
+| phase V (event queue) + phase W (tables) regression | **tested** | same default run, before X: `65536<TAB>hello`, `3<TAB>2` |
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–X, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.14`):
+
+```
+== X: rednet — persistent ids, send/receive, lookup, broadcast, a silent third ==
+  persistent ids: sender=7 receiver=8 third=9
+  the rednet receiver suspended silent:
+  the third computer suspended silent:
+  rednet receiver screen after the send: 7<TAB>hello
+  the rednet receiver's print(s, m): 7<TAB>hello
+  sender getComputerID, lookup table, lookup hostname, send: 7|8<TAB>1|8|true
+  the third computer stayed silent at the unicast:
+  the third computer's broadcast print(s, m): 7<TAB>again
+  the receiver unchanged by the broadcast: 7<TAB>hello
+  rednet.isOpen after close: false|false
+  ids unchanged across relaunch: sender=7 receiver=8 third=9
+  the receiver's screen survives relaunch: 7<TAB>hello
+PASS: (0.2.14) … (+ EXIT:0)
+```
+
+Phases V and W are green earlier in the same run. `SELFTEST=rednet` inverts the
+receiver's expected line and ends
+`FAIL: the rednet receiver's print(s, m): expected [7<TAB>goodbye], got [7<TAB>hello]`
++ `EXIT:1` at phase X (`e2e-selftest-rednet.log`; V/W green before it in that run).
+No screenshot leg was run (`--offscreen` chat/screen readouts only; the claim has no
+rendered output), so no visual check is claimed.
+
+**Delivered package 0.2.14:** **158,723 B**, sha256
+`1f58b630553ea1a8f16f83ff57f498546d4f9a1d155ac447c2eb4b6dd7b27249`, 184 entries, no
+packed `Cargo.lock`; two builds `cmp`-identical (`rednet-0.2.14-build.log`).
+`check` exit 0 (`computercraft 0.2.14 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
+`HORIZON_SDK_BASE` at the pin channel) (`rednet-0.2.14-check-fits.log`);
+`verify-sdk-package.py computercraft` exit 0 (1/1; its tests/clippy lines read the
+older `sdk-test.log`/`sdk-fmt-test-clippy.log`, the fresh 162-test ladder is
+`rednet-0.2.14-ladder.log`).
+
+### Changelog for the update (append to the 0.2.13 record)
+
+> Changes in 0.2.14 — **rednet**. Computers now hold persistent ids
+> (`os.getComputerID`, allocated from the world counter and kept in the computer's
+> saved data, so they survive a relaunch), and the `rednet` API runs over the modem
+> network: `rednet.open/close/isOpen` track the modem sides a program opens,
+> `rednet.send`/`broadcast` deliver a `rednet_message` (sender id, message, protocol)
+> to addressed or listening peers and `rednet.receive` suspends on the event queue
+> for it, and `rednet.host/unhost/lookup` register and find protocol hosts (with no
+> hostname, `lookup` answers one table of ids). Timed receives are not carried (the
+> subset has no timers), lookup/host conflicts are answered by the peer scan rather
+> than wire DNS packets, and a replayed run's send is deduped so it never delivers
+> twice. Complete CCPL source inside the package.
+
+## Next slice
+
+**Family:** **timers** — `os.startTimer`/`os.cancelTimer` and the `timer` event on
+the slice-12 queue. **Gap line:** verbatim from this slice's table, §"Slice 15":
+*"`rednet.receive`/`lookup` timeouts | **blocked(no-timer)** | accepted and ignored
+(no timers in the subset); an untimed receive suspends correctly"*.
+
+**Why it fits the tier (`deep`):** further runtime/block-entity behaviour behind the
+existing computer — the tick already resumes suspended programs per tick, so a
+timer is a due-tick field in the saved compound plus a `timer` event enqueue, and it
+unblocks the timeout halves of `rednet.receive`/`lookup` the artefact defines. Still
+no new content or renderer; functions/coroutines stay queued behind it.
+
+**In-game assertion:** load `local id = os.startTimer(1) local e, t =
+os.pullEvent("timer") print(e, t == id)` on a computer and require its
+`/computercraft screen` `lines` to be exactly `timer<TAB>true` after the due ticks
+(and silent before them), `rednet.receive(nil, 1)` with no message answering `nil`
+after the timeout, and `SELFTEST=timer` inverting the expected line to end
+`FAIL`/`EXIT:1` — with phases V/W/X green in the same run.
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.13, 147,915 B, sha256 `aa4df3e35cc3f97293137a6203b5ce34a3fc2d6351d7f85ab42106361e7fe6a9`, 183 entries, at the pin
+**Current — 0.2.14, 158,723 B, sha256 `1f58b630553ea1a8f16f83ff57f498546d4f9a1d155ac447c2eb4b6dd7b27249`, 184 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-15 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.14-rednet.log` (the red run,
+`150 passed; 12 failed`, `TEST_EXIT:101`), `rednet-0.2.14-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **162 passed**), `rednet-0.2.14-build.log` (two builds `cmp`-identical),
+`rednet-0.2.14-check-fits.log` (`check`/`fits` 0 at `11cd443` with `HORIZON_SDK_BASE` at
+the pin channel), `rednet-0.2.14-verify-package.log` (exit 0, 1/1),
+`rednet-0.2.14-launcher-build.log` (`Compiling computercraft (1 of 1)`, `0.2.14`), and
+`e2e-default.log` (phases A–X, G; phase X printing exactly `7<TAB>hello`, lookup
+`8<TAB>1`, ids 7/8/9 unchanged across relaunch) / `e2e-selftest-rednet.log` (`FAIL` +
+`EXIT:1` at phase X) — the same two logs are copied to
+`../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.14; `check-e2e-logs.py computercraft --strict` counts both copies.
+
+**Previous — 0.2.13, 147,915 B, sha256 `aa4df3e35cc3f97293137a6203b5ce34a3fc2d6351d7f85ab42106361e7fe6a9`, 183 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-14 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.13-tables.log` (the red compile run,
 `TEST_EXIT:101`), `tables-0.2.13-ladder.log` (fmt 0, clippy `-D warnings` 0, **149 passed**),

@@ -161,6 +161,56 @@ pub trait World {
         method: &str,
         arguments: &[LuaValue],
     ) -> Result<LuaValue, String>;
+
+    /// `os.getComputerID()`: this computer's persistent id, or -1 before one
+    /// was allocated (a fresh computer in its first tick).
+    fn computer_id(&mut self) -> i64 {
+        -1
+    }
+
+    /// `rednet.open(side)`: open the modem on `side` for rednet. `Err` is the
+    /// message the program sees (the artefact's `No such modem: <side>`).
+    fn rednet_open(&mut self, side: &str) -> Result<(), String> {
+        Err(format!("No such modem: {side}"))
+    }
+
+    /// `rednet.close([side])`: close one side, or every open side.
+    fn rednet_close(&mut self, side: Option<&str>) -> Result<(), String> {
+        match side {
+            Some(side) => Err(format!("No such modem: {side}")),
+            None => Ok(()),
+        }
+    }
+
+    /// `rednet.isOpen([side])`: whether rednet is open (on that side).
+    fn rednet_is_open(&mut self, _side: Option<&str>) -> bool {
+        false
+    }
+
+    /// `rednet.send(recipient, message, protocol)`: transmit, answering
+    /// whether a message was sent (the artefact's `sent` flag).
+    fn rednet_send(
+        &mut self,
+        _recipient: i64,
+        _message: &LuaValue,
+        _protocol: Option<&str>,
+    ) -> bool {
+        false
+    }
+
+    /// `rednet.host(protocol, hostname)`: register this computer as hosting.
+    fn rednet_host(&mut self, _protocol: &str, _hostname: &str) -> Result<(), String> {
+        Err("rednet is not available in this world".to_owned())
+    }
+
+    /// `rednet.unhost(protocol)`: stop hosting a protocol.
+    fn rednet_unhost(&mut self, _protocol: &str) {}
+
+    /// `rednet.lookup(protocol[, hostname])`: the ids hosting the protocol,
+    /// this computer first when it hosts it itself.
+    fn rednet_lookup(&mut self, _protocol: &str, _hostname: Option<&str>) -> Vec<i64> {
+        Vec::new()
+    }
 }
 
 /// A world with no peripherals beside it: the interpreter's own tests, and a program running where
@@ -1713,6 +1763,33 @@ impl Machine<'_> {
                 None => Err(Abort::Suspend(filter)),
             };
         }
+        if callee == "rednet.receive" {
+            // `rednet.receive([protocol][, timeout])` (a lone number is the
+            // legacy timeout). The timeout is accepted and ignored: the
+            // subset has no timers, so a timed receive suspends like an
+            // untimed one (recorded `blocked(no-timer)` in notes.md).
+            let legacy_timeout = matches!(arguments.first(), Some(Value::Number(_)))
+                && matches!(arguments.get(1), None | Some(Value::Nil));
+            let protocol_filter = if legacy_timeout {
+                None
+            } else {
+                self.optional_text_argument(callee, arguments, 0)?
+            };
+            let _timeout = if legacy_timeout {
+                self.optional_number_argument(callee, arguments, 0)?
+            } else {
+                self.optional_number_argument(callee, arguments, 1)?
+            };
+            let (next, taken) =
+                crate::events::pull_rednet(self.events, self.cursor, protocol_filter.as_deref());
+            self.cursor = next;
+            return match taken {
+                Some(event) => Ok(event.args),
+                None => Err(Abort::Suspend(Some(
+                    crate::events::REDNET_MESSAGE.to_owned(),
+                ))),
+            };
+        }
         Ok(vec![self.invoke(callee, arguments)?])
     }
 
@@ -1775,6 +1852,76 @@ impl Machine<'_> {
                         .map_err(|message| LuaError::runtime(self.line, message)),
                 }
             }
+            "os.getComputerID" => Ok(Value::Number(self.world.computer_id() as f64)),
+            "rednet.open" => {
+                let side = self.text_argument(callee, arguments, 0)?;
+                self.world
+                    .rednet_open(&side)
+                    .map_err(|message| LuaError::runtime(self.line, message))?;
+                Ok(Value::Nil)
+            }
+            "rednet.close" => {
+                let side = self.optional_text_argument(callee, arguments, 0)?;
+                self.world
+                    .rednet_close(side.as_deref())
+                    .map_err(|message| LuaError::runtime(self.line, message))?;
+                Ok(Value::Nil)
+            }
+            "rednet.isOpen" => {
+                let side = self.optional_text_argument(callee, arguments, 0)?;
+                Ok(Value::Bool(self.world.rednet_is_open(side.as_deref())))
+            }
+            "rednet.send" => {
+                let recipient = self.number_argument(callee, arguments, 0)?;
+                let message = arguments.get(1).cloned().unwrap_or(Value::Nil);
+                let protocol = self.optional_text_argument(callee, arguments, 2)?;
+                Ok(Value::Bool(self.world.rednet_send(
+                    recipient as i64,
+                    &message,
+                    protocol.as_deref(),
+                )))
+            }
+            "rednet.broadcast" => {
+                let message = arguments.first().cloned().unwrap_or(Value::Nil);
+                let protocol = self.optional_text_argument(callee, arguments, 1)?;
+                let _ = self.world.rednet_send(
+                    crate::rednet::CHANNEL_BROADCAST,
+                    &message,
+                    protocol.as_deref(),
+                );
+                Ok(Value::Nil)
+            }
+            "rednet.host" => {
+                let protocol = self.text_argument(callee, arguments, 0)?;
+                let hostname = self.text_argument(callee, arguments, 1)?;
+                self.world
+                    .rednet_host(&protocol, &hostname)
+                    .map_err(|message| LuaError::runtime(self.line, message))?;
+                Ok(Value::Nil)
+            }
+            "rednet.unhost" => {
+                let protocol = self.text_argument(callee, arguments, 0)?;
+                self.world.rednet_unhost(&protocol);
+                Ok(Value::Nil)
+            }
+            "rednet.lookup" => {
+                let protocol = self.text_argument(callee, arguments, 0)?;
+                let hostname = self.optional_text_argument(callee, arguments, 1)?;
+                let _timeout = self.optional_number_argument(callee, arguments, 2)?;
+                let ids = self.world.rednet_lookup(&protocol, hostname.as_deref());
+                // Brief deviation: with no hostname the artefact unpacks the
+                // ids as multiple returns; this subset answers one table of
+                // them (the shape slice 14's tables exist to carry). With a
+                // hostname the artefact's one id (or nil) is answered exactly.
+                match hostname {
+                    Some(_) => Ok(ids
+                        .first()
+                        .map_or(Value::Nil, |id| Value::Number(*id as f64))),
+                    None => Ok(Value::array(
+                        ids.into_iter().map(|id| Value::Number(id as f64)).collect(),
+                    )),
+                }
+            }
             _ => Err(LuaError::runtime(
                 self.line,
                 format!("attempt to call a nil value (global '{callee}')"),
@@ -1804,6 +1951,76 @@ impl Machine<'_> {
                 self.line,
                 format!(
                     "bad argument #{} to '{callee}' (string expected, got no value)",
+                    index + 1
+                ),
+            )),
+        }
+    }
+
+    /// An optional string argument: `None` when absent or `nil`, Lua's bad-argument
+    /// message for any other type.
+    fn optional_text_argument(
+        &self,
+        callee: &str,
+        arguments: &[Value],
+        index: usize,
+    ) -> Result<Option<String>, LuaError> {
+        match arguments.get(index) {
+            None | Some(Value::Nil) => Ok(None),
+            Some(Value::Str(text)) => Ok(Some(text.clone())),
+            Some(other) => Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "bad argument #{} to '{callee}' (string expected, got {})",
+                    index + 1,
+                    other.type_name()
+                ),
+            )),
+        }
+    }
+
+    /// An optional finite number argument: `None` when absent or `nil`.
+    fn optional_number_argument(
+        &self,
+        callee: &str,
+        arguments: &[Value],
+        index: usize,
+    ) -> Result<Option<f64>, LuaError> {
+        match arguments.get(index) {
+            None | Some(Value::Nil) => Ok(None),
+            Some(Value::Number(number)) if number.is_finite() => Ok(Some(*number)),
+            Some(other) => Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "bad argument #{} to '{callee}' (number expected, got {})",
+                    index + 1,
+                    other.type_name()
+                ),
+            )),
+        }
+    }
+
+    /// A required finite number argument, with Lua's bad-argument message.
+    fn number_argument(
+        &self,
+        callee: &str,
+        arguments: &[Value],
+        index: usize,
+    ) -> Result<f64, LuaError> {
+        match arguments.get(index) {
+            Some(Value::Number(number)) if number.is_finite() => Ok(*number),
+            Some(other) => Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "bad argument #{} to '{callee}' (number expected, got {})",
+                    index + 1,
+                    other.type_name()
+                ),
+            )),
+            None => Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "bad argument #{} to '{callee}' (number expected, got no value)",
                     index + 1
                 ),
             )),
@@ -2684,5 +2901,270 @@ mod tests {
         let (outcome, lines) = events_run("local e = os.pullEvent() print(e)", &events);
         assert_eq!(outcome, Outcome::Done);
         assert_eq!(lines, ["modem_message"]);
+    }
+
+    // --------------------------------------------------------------- rednet
+
+    /// A world whose computer is id 7, rednet opens on `right`, and sends are
+    /// recorded: the surface `rednet.*` builtins answer through.
+    #[derive(Default)]
+    struct RednetStub {
+        open: bool,
+        sent: Vec<(i64, LuaValue, Option<String>)>,
+        hosts: Vec<(String, String)>,
+    }
+
+    impl World for RednetStub {
+        fn peripheral_type(&mut self, side: &str) -> Option<String> {
+            (side == "right").then(|| "computercraft:modem".to_owned())
+        }
+
+        fn peripheral_methods(&mut self, _side: &str) -> Option<Vec<String>> {
+            None
+        }
+
+        fn peripheral_call(
+            &mut self,
+            _side: &str,
+            _method: &str,
+            _arguments: &[LuaValue],
+        ) -> Result<LuaValue, String> {
+            Ok(LuaValue::Nil)
+        }
+
+        fn computer_id(&mut self) -> i64 {
+            7
+        }
+
+        fn rednet_open(&mut self, side: &str) -> Result<(), String> {
+            if side == "right" {
+                self.open = true;
+                Ok(())
+            } else {
+                Err(format!("No such modem: {side}"))
+            }
+        }
+
+        fn rednet_close(&mut self, side: Option<&str>) -> Result<(), String> {
+            match side {
+                Some("right") => {
+                    self.open = false;
+                    Ok(())
+                }
+                Some(other) => Err(format!("No such modem: {other}")),
+                None => {
+                    self.open = false;
+                    Ok(())
+                }
+            }
+        }
+
+        fn rednet_is_open(&mut self, _side: Option<&str>) -> bool {
+            self.open
+        }
+
+        fn rednet_send(
+            &mut self,
+            recipient: i64,
+            message: &LuaValue,
+            protocol: Option<&str>,
+        ) -> bool {
+            if self.open {
+                self.sent
+                    .push((recipient, message.clone(), protocol.map(str::to_owned)));
+                true
+            } else {
+                false
+            }
+        }
+
+        fn rednet_host(&mut self, protocol: &str, hostname: &str) -> Result<(), String> {
+            if hostname == "localhost" {
+                return Err("Reserved hostname".to_owned());
+            }
+            self.hosts.retain(|(registered, _)| registered != protocol);
+            self.hosts.push((protocol.to_owned(), hostname.to_owned()));
+            Ok(())
+        }
+
+        fn rednet_unhost(&mut self, protocol: &str) {
+            self.hosts.retain(|(registered, _)| registered != protocol);
+        }
+
+        fn rednet_lookup(&mut self, protocol: &str, hostname: Option<&str>) -> Vec<i64> {
+            let own = self.hosts.iter().any(|(registered, host)| {
+                registered == protocol
+                    && hostname.is_none_or(|name| name == host || name == "localhost")
+            });
+            let mut ids: Vec<i64> = if own { vec![7] } else { Vec::new() };
+            if protocol == "testsvc" && hostname.is_none() {
+                ids.push(9);
+            }
+            ids
+        }
+    }
+
+    fn out_rednet(program: &str, world: &mut RednetStub) -> Vec<String> {
+        let mut terminal = Terminal::new(51, 19);
+        let result = run_with(program, &mut terminal, world);
+        assert_eq!(result, Ok(()), "program failed: {program}");
+        terminal.lines().to_vec()
+    }
+
+    #[test]
+    fn get_computer_id_answers_the_worlds_id() {
+        assert_eq!(
+            out_rednet("print(os.getComputerID())", &mut RednetStub::default()),
+            ["7"]
+        );
+    }
+
+    #[test]
+    fn rednet_open_is_open_and_close_answer_the_artefacts_way() {
+        let mut world = RednetStub::default();
+        assert_eq!(
+            out_rednet(
+                "rednet.open('right') print(rednet.isOpen()) print(rednet.isOpen('right')) rednet.close('right') print(rednet.isOpen())",
+                &mut world,
+            ),
+            ["true", "true", "false"]
+        );
+        let mut terminal = Terminal::new(51, 19);
+        let error = run_with(
+            "rednet.open('left')",
+            &mut terminal,
+            &mut RednetStub::default(),
+        )
+        .expect_err("no modem on the left");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "No such modem: left"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn rednet_send_and_broadcast_reach_the_world() {
+        let mut world = RednetStub::default();
+        assert_eq!(
+            out_rednet(
+                "rednet.open('right') print(rednet.send(9, 'hello')) print(rednet.send(9, 'hello', 'chat')) rednet.broadcast('all')",
+                &mut world,
+            ),
+            ["true", "true"]
+        );
+        assert_eq!(
+            world.sent,
+            vec![
+                (9, LuaValue::Str("hello".to_owned()), None),
+                (
+                    9,
+                    LuaValue::Str("hello".to_owned()),
+                    Some("chat".to_owned())
+                ),
+                (
+                    crate::rednet::CHANNEL_BROADCAST,
+                    LuaValue::Str("all".to_owned()),
+                    None
+                ),
+            ]
+        );
+        // Closed rednet sends nothing and says so.
+        let mut world = RednetStub::default();
+        assert_eq!(
+            out_rednet("print(rednet.send(9, 'hello'))", &mut world),
+            ["false"]
+        );
+        assert!(world.sent.is_empty());
+    }
+
+    #[test]
+    fn rednet_lookup_answers_a_table_and_a_hostname_answers_one_id() {
+        let mut world = RednetStub::default();
+        world.rednet_host("testsvc", "recvhost").expect("hosting");
+        assert_eq!(
+            out_rednet(
+                "local t = rednet.lookup('testsvc') print(t[1], t[2], #t) print(rednet.lookup('testsvc', 'recvhost')) print(rednet.lookup('testsvc', 'nope'))",
+                &mut world,
+            ),
+            ["7\t9\t2", "7", "nil"]
+        );
+        assert_eq!(
+            out_rednet(
+                "rednet.unhost('testsvc') local t = rednet.lookup('testsvc') print(#t)",
+                &mut world
+            ),
+            ["1"]
+        );
+    }
+
+    #[test]
+    fn rednet_host_refuses_the_reserved_hostname() {
+        let mut terminal = Terminal::new(51, 19);
+        let error = run_with(
+            "rednet.host('x', 'localhost')",
+            &mut terminal,
+            &mut RednetStub::default(),
+        )
+        .expect_err("localhost is reserved");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "Reserved hostname"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn rednet_receive_suspends_then_answers_sender_message_protocol() {
+        let mut terminal = Terminal::new(51, 19);
+        let outcome = run_events_with(
+            "local s, m, p = rednet.receive() print(s, m, p)",
+            &mut terminal,
+            &mut RednetStub::default(),
+            &[],
+        )
+        .expect("the program runs or suspends");
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("rednet_message".to_owned()),
+                cursor: 0,
+            }
+        );
+        assert!(terminal.lines().is_empty());
+
+        let events = vec![
+            crate::events::Event::rednet_message(3, LuaValue::Str("noise".to_owned()), Some("dns")),
+            crate::events::Event::rednet_message(7, LuaValue::Str("hello".to_owned()), None),
+        ];
+        let (outcome, lines) = {
+            let mut terminal = Terminal::new(51, 19);
+            let outcome = run_events_with(
+                "local s, m, p = rednet.receive('chat') print(s, m)",
+                &mut terminal,
+                &mut RednetStub::default(),
+                &events,
+            )
+            .expect("the program runs");
+            (outcome, terminal.lines().to_vec())
+        };
+        // The dns message does not match the chat filter and is discarded; the
+        // unprotocolled one does not match either, so this suspends.
+        assert!(matches!(outcome, Outcome::Awaiting { .. }));
+        assert!(lines.is_empty());
+
+        let events = vec![crate::events::Event::rednet_message(
+            7,
+            LuaValue::Str("hello".to_owned()),
+            Some("chat"),
+        )];
+        let mut terminal = Terminal::new(51, 19);
+        let outcome = run_events_with(
+            "local s, m, p = rednet.receive('chat') print(s, m, p)",
+            &mut terminal,
+            &mut RednetStub::default(),
+            &events,
+        )
+        .expect("the program runs");
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(terminal.lines(), ["7\thello\tchat"]);
     }
 }

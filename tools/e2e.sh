@@ -56,6 +56,9 @@
 #                        there (proving the pullEvent assertion can fail)
 #   SELFTEST=tables      (0.2.13) the table assertion inverted: `local t = {3, 4} print(t[1], #t)`
 #                        must print 3<TAB>9, so the run reaches phase W and fails there
+#   SELFTEST=rednet      (0.2.14) the rednet assertion inverted: the receiver's
+#                        `rednet.receive()` print must show the wrong message, so the
+#                        run reaches phase X and fails there
 
 #   GAME=$CONTROL_GAME   the same Nightly without the package: the first
 #                  assertion (the item exists) fails, which is the differential
@@ -111,6 +114,14 @@
 #      shows exactly `3<TAB>2`; nested indexed assignment and a table returned through
 #      `peripheral.call` (the harness `echo`) read back likewise; the third computer is
 #      unchanged
+#   X  REDNET (0.2.14): the sender/receiver/third computers of phase T each hold a
+#      persistent id (read through the screen readout, stable across a relaunch);
+#      the receiver opens rednet, hosts `testsvc`, and suspends at `rednet.receive()`;
+#      the sender opens rednet, prints `os.getComputerID()`, finds the receiver in
+#      `rednet.lookup('testsvc')` (a table) and by hostname, and `rednet.send` delivers
+#      so the receiver prints exactly `<senderId><TAB>hello` while the third, also
+#      receiving, stays silent; a broadcast then reaches the third; close/isOpen
+#      read back false
 #   G  a computer placed by hand from two yaws faces the player (the block moment)
 set -euo pipefail
 
@@ -867,6 +878,92 @@ ctl command "execute in minecraft:the_end run setblock $((RX + 1)) $Y $RZ minecr
 # The differential: the table programs ran only on the receiver.
 expect_lines "$NX" "$NZ" "$BOOT_EXPECTED" "the third computer after the table programs (still boot lines)"
 
+echo "== X: rednet — persistent ids, send/receive, lookup, broadcast, a silent third =="
+# 0.2.14 (slice 15). The three computers of phase T stand at TBX/RX/NX with wireless
+# modems facing north (sender right, receiver left, third right). Each holds a
+# persistent id allocated from the world counter on its first powered tick and kept
+# in its saved compound; the screen readout names it (`id` field), and the sender's
+# `os.getComputerID()` must agree with its own.
+SID=$(screen_field id "$TBX" "$TBZ")
+RID=$(screen_field id "$RX" "$RZ")
+NID=$(screen_field id "$NX" "$NZ")
+case "$SID/$RID/$NID" in
+    null/*|*/null/*|*/*/null) fail "a phase-T computer has no persistent id: sender=$SID receiver=$RID third=$NID" ;;
+esac
+[ "$SID" != "$RID" ] && [ "$SID" != "$NID" ] && [ "$RID" != "$NID" ] \
+    || fail "the three rednet ids are not distinct: sender=$SID receiver=$RID third=$NID"
+echo "  persistent ids: sender=$SID receiver=$RID third=$NID"
+REDNET_EXPECTED=$(printf '%s\thello' "$SID")
+if [ "$SELFTEST" = rednet ]; then
+    echo "  selftest rednet: asserting the receiver prints the wrong message (must FAIL)"
+    REDNET_EXPECTED=$(printf '%s\tgoodbye' "$SID")
+fi
+# The receiver opens rednet on its left modem, hosts testsvc as recvhost, and
+# suspends at receive() with an empty terminal.
+run_program "$RX" "$RZ" "rednet.open('left') rednet.host('testsvc','recvhost') local s,m = rednet.receive() print(s,m)"
+ctl wait 8 >/dev/null
+expect_lines "$RX" "$RZ" "" "the rednet receiver suspended silent"
+# The third computer also opens rednet and receives; a unicast to the receiver
+# must not reach it.
+run_program "$NX" "$NZ" "rednet.open('right') local s,m = rednet.receive() print(s,m)"
+ctl wait 8 >/dev/null
+expect_lines "$NX" "$NZ" "" "the third computer suspended silent"
+# The sender: own id in the screen sense, the lookup table containing the
+# receiver, the hostname answering the same id, and the send itself.
+run_program "$TBX" "$TBZ" "rednet.open('right') print(os.getComputerID()) local t = rednet.lookup('testsvc') print(t[1], #t) print(rednet.lookup('testsvc','recvhost')) print(rednet.send($RID,'hello'))"
+# The sender's tick scans the wireless radius per lookup/send, so replies lag:
+# poll for the JSON readout line itself, never the newest chat line.
+screen_lines_poll() { # screen_lines_poll X Z
+    ctl chat "/computercraft screen $1 $Y $2" >/dev/null
+    ctl wait 2 >/dev/null
+    ctl messages 8 | jq -r '
+        ([.chat[] | select(startswith("{\"block\""))][0] // "")
+        | if . == "" then "" else (fromjson | .lines | join("|")) end'
+}
+resumed=""
+for _ in $(seq 1 60); do
+    ctl wait 6 >/dev/null
+    resumed=$(screen_lines_poll "$RX" "$RZ")
+    [ -n "$resumed" ] && break
+done
+echo "  rednet receiver screen after the send: $resumed"
+expect_lines "$RX" "$RZ" "$REDNET_EXPECTED" "the rednet receiver's print(s, m)"
+expect_lines "$TBX" "$TBZ" "$(printf '%s|%s\t1|%s|true' "$SID" "$RID" "$RID")" \
+    "sender getComputerID, lookup table, lookup hostname, send"
+expect_lines "$NX" "$NZ" "" "the third computer stayed silent at the unicast"
+# Broadcast reaches every rednet-open computer, the third included; the receiver's
+# finished program keeps exactly its one printed line.
+run_program "$TBX" "$TBZ" "rednet.broadcast('again')"
+heard=""
+for _ in $(seq 1 60); do
+    ctl wait 6 >/dev/null
+    heard=$(screen_lines_poll "$NX" "$NZ")
+    [ -n "$heard" ] && break
+done
+expect_lines "$NX" "$NZ" "$(printf '%s\tagain' "$SID")" "the third computer's broadcast print(s, m)"
+expect_lines "$RX" "$RZ" "$(printf '%s\thello' "$SID")" "the receiver unchanged by the broadcast"
+# close/isOpen read back in game (the sender's open state persisted across programs).
+run_program "$TBX" "$TBZ" "rednet.close('right') print(rednet.isOpen('right')) print(rednet.isOpen())"
+expect_lines "$TBX" "$TBZ" "$(printf 'false|false')" "rednet.isOpen after close"
+# Ids survive a relaunch of the same world: quit, reopen, read the same three.
+ctl quit >/dev/null 2>&1 || true
+sleep 2
+rm -f "$SOCK"
+"$CTL" --socket "$SOCK" launch --game "$GAME" --world "$WORLD" --seed 20261104 \
+    --creative --offscreen --wait --resources "$RES" >"$SCRATCH/relaunch-console.log" 2>&1 \
+    || fail "the relaunch itself failed: $(tail -5 "$SCRATCH/relaunch-console.log")"
+ctl wait-ready 120 >/dev/null
+ctl wait 20 >/dev/null
+ctl command "execute in minecraft:the_end run tp @s $X0.5 104 0.5" >/dev/null
+ctl wait 10 >/dev/null
+SID2=$(screen_field id "$TBX" "$TBZ")
+RID2=$(screen_field id "$RX" "$RZ")
+NID2=$(screen_field id "$NX" "$NZ")
+[ "$SID2" = "$SID" ] && [ "$RID2" = "$RID" ] && [ "$NID2" = "$NID" ] \
+    || fail "ids changed across relaunch: before $SID/$RID/$NID, after $SID2/$RID2/$NID2"
+echo "  ids unchanged across relaunch: sender=$SID2 receiver=$RID2 third=$NID2"
+expect_lines "$RX" "$RZ" "$(printf '%s\thello' "$SID")" "the receiver's screen survives relaunch"
+
 echo "== G: a computer placed by hand faces the player (the block moment) =="
 # `state_for_placement` is a block moment, so `/setblock` never exercises it: the item has to be
 # placed by a player. The expected facing is `runtime::facing_for_placement`'s own table (yaw 0 =
@@ -893,4 +990,4 @@ hand_place() { # hand_place BLOCK BX BZ PX PZ YAW WANT
 hand_place "$ADVANCED" 200 -2 200.5 -3.5 0 north
 hand_place "$COMMAND" 203 -2 204.5 -1.5 90 east
 
-echo "PASS: (0.2.13) on three computers with wireless modems, the receiver opened channel 65536, read isOpen(left,65536) true, and after one /computercraft modemsend showed the artefact's modem_message line (channel, reply channel, message, distance) under its own READY line while a third computer a channel away kept exactly its boot lines; modemclose turned isOpen false, channel 0 was refused with the artefact's Invalid channel number, and the same send then reported no receivers; and all three computers (normal, advanced, command) exist and place with the jar's state property (blinking accepted, dancing refused), each boots its own terminal, a program loaded into the advanced one left the other two unchanged, the readout names the block and position it read, all sixteen carried recipes (three computers, two monitors, a disk drive, a floppy, a speaker, a printer, four modem blocks, the wired-modem item, both of its full conversions and the revisited redstone relay) crafted in a table with their ingredients consumed while the advanced pattern with a stone instead of gold made nothing, each block broke and dropped exactly one of itself, a stone block answered that there is no computer, an unregistered id was refused, a powered-off computer ran nothing through a load and ten ticks before power-on ran the loaded program, a computer facing north called peripheral.call('right','getType'), getNames('right'), echo and add on the harness block beside it through computercraft:peripheral and printed computercraft:harness, add echo, hi and 5 while the same calls on a plain stone neighbour and on the air above printed nil and a method the harness does not have raised an error, both of the jar's monitor blocks placed beside the computer, reported the exact sixteen-column-wrapped computercraft:mo|nitor type and left a plain stone neighbour answering exactly nil, both monitor recipes crafted (one normal and four advanced) with their ingredients consumed, each monitor dropped itself, a computer placed by hand from two different yaws faced the player both times, the jar's disk drive placed beside the computer and reported the exact sixteen-column-wrapped computercraft:dr|ive type while a stone neighbour answered exactly nil, and peripheral.call('right','isDiskPresent') read false empty and true at the jar's state=full (a floppy inserted), the jar's speaker placed beside the computer and reported the exact sixteen-column-wrapped computercraft:sp|eaker type while a stone neighbour answered exactly nil, and peripheral.call('right','getVolume') reported the artefact's real unknown-method error rather than a number, the jar's printer placed beside the computer and reported the exact sixteen-column-wrapped computercraft:pr|inter type while a stone neighbour answered exactly nil, and its top/bottom tray booleans were accepted and read back, and the jar's redstone relay placed beside the computer at facing=north and reported the exact sixteen-column-wrapped computercraft:re|dstone_relay type from javap's own getType literal while a plain stone neighbour on the left answered exactly nil, and the jar's four modem blocks placed beside the computer and reported the exact sixteen-column-wrapped computercraft:mo|dem type from ModemPeripheral.getType()'s own literal, with isWireless true for both wireless modems and false for the wired modem and a cable with a modem attached, an idle cable with modem=none answering nil, and a plain stone neighbour on the left answering exactly nil, and at 0.2.12 a receiver program suspended at os.pullEvent('modem_message') with an empty terminal resumed on the next tick after modemsend and printed exactly 65536<TAB>hello while the third computer kept exactly its boot lines, and at 0.2.13 a receiver program built local t = {3, 4} and printed exactly 3<TAB>2 from t[1] and #t, a nested indexed assignment read back 9, and a table echoed through peripheral.call indexed and lengthed to 3<TAB>2 while the third computer kept its boot lines"
+echo "PASS: (0.2.14) on three computers with wireless modems, the receiver opened channel 65536, read isOpen(left,65536) true, and after one /computercraft modemsend showed the artefact's modem_message line (channel, reply channel, message, distance) under its own READY line while a third computer a channel away kept exactly its boot lines; modemclose turned isOpen false, channel 0 was refused with the artefact's Invalid channel number, and the same send then reported no receivers; and all three computers (normal, advanced, command) exist and place with the jar's state property (blinking accepted, dancing refused), each boots its own terminal, a program loaded into the advanced one left the other two unchanged, the readout names the block and position it read, all sixteen carried recipes (three computers, two monitors, a disk drive, a floppy, a speaker, a printer, four modem blocks, the wired-modem item, both of its full conversions and the revisited redstone relay) crafted in a table with their ingredients consumed while the advanced pattern with a stone instead of gold made nothing, each block broke and dropped exactly one of itself, a stone block answered that there is no computer, an unregistered id was refused, a powered-off computer ran nothing through a load and ten ticks before power-on ran the loaded program, a computer facing north called peripheral.call('right','getType'), getNames('right'), echo and add on the harness block beside it through computercraft:peripheral and printed computercraft:harness, add echo, hi and 5 while the same calls on a plain stone neighbour and on the air above printed nil and a method the harness does not have raised an error, both of the jar's monitor blocks placed beside the computer, reported the exact sixteen-column-wrapped computercraft:mo|nitor type and left a plain stone neighbour answering exactly nil, both monitor recipes crafted (one normal and four advanced) with their ingredients consumed, each monitor dropped itself, a computer placed by hand from two different yaws faced the player both times, the jar's disk drive placed beside the computer and reported the exact sixteen-column-wrapped computercraft:dr|ive type while a stone neighbour answered exactly nil, and peripheral.call('right','isDiskPresent') read false empty and true at the jar's state=full (a floppy inserted), the jar's speaker placed beside the computer and reported the exact sixteen-column-wrapped computercraft:sp|eaker type while a stone neighbour answered exactly nil, and peripheral.call('right','getVolume') reported the artefact's real unknown-method error rather than a number, the jar's printer placed beside the computer and reported the exact sixteen-column-wrapped computercraft:pr|inter type while a stone neighbour answered exactly nil, and its top/bottom tray booleans were accepted and read back, and the jar's redstone relay placed beside the computer at facing=north and reported the exact sixteen-column-wrapped computercraft:re|dstone_relay type from javap's own getType literal while a plain stone neighbour on the left answered exactly nil, and the jar's four modem blocks placed beside the computer and reported the exact sixteen-column-wrapped computercraft:mo|dem type from ModemPeripheral.getType()'s own literal, with isWireless true for both wireless modems and false for the wired modem and a cable with a modem attached, an idle cable with modem=none answering nil, and a plain stone neighbour on the left answering exactly nil, and at 0.2.12 a receiver program suspended at os.pullEvent('modem_message') with an empty terminal resumed on the next tick after modemsend and printed exactly 65536<TAB>hello while the third computer kept exactly its boot lines, and at 0.2.13 a receiver program built local t = {3, 4} and printed exactly 3<TAB>2 from t[1] and #t, a nested indexed assignment read back 9, and a table echoed through peripheral.call indexed and lengthed to 3<TAB>2 while the third computer kept its boot lines, and at 0.2.14 three computers held persistent distinct ids (unchanged across a relaunch), the receiver hosted testsvc and suspended at rednet.receive() until the sender's rednet.send delivered, printing exactly <senderId><TAB>hello while a third receiving computer stayed silent, the sender's rednet.lookup('testsvc') table and hostname lookup both named the receiver, a broadcast reached the third, and rednet.close made isOpen read false"
