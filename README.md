@@ -1,4 +1,4 @@
-# CC: Tweaked for Horizon — slice 3: the peripheral surface
+# CC: Tweaked for Horizon — slice 9: the redstone relay
 
 The **three computers** of CC: Tweaked 1.121.0 on Horizon — Computer, Advanced
 Computer and Command Computer — each with a terminal that runs a program: place
@@ -37,6 +37,50 @@ of PR #788.
   answers `nil`. The package ships one probe block,
   `computercraft:peripheral_harness`, that answers the key so the path can be
   proved in game.
+- The jar's two **monitor blocks** (`computercraft:monitor_normal` and
+  `computercraft:monitor_advanced`) now answer that same key, so the answering
+  half is proved by real upstream blocks rather than only the probe: both report
+  the one type the artefact documents, and the computer's 16-column terminal
+  wraps it to exactly `computercraft:mo|nitor`. Their recipes (one normal, four
+  advanced), self-drop loot and generated panel art ship with the package.
+- The jar's **disk drive** (`computercraft:disk_drive`) now answers that same key
+  with the artefact's one type (`computercraft:drive`, wrapped to
+  `computercraft:dr|ive` by the 16-column terminal) and its exact eleven method
+  names from `rom/help/drives.txt`; `isDiskPresent` reads the jar's own
+  `state=empty|full|invalid` signal, so a floppy inserted makes it answer `true`.
+  The **floppy disk item** (`computercraft:disk`), the drive's block/recipe/loot
+  and generated slot-face art ship with the package. The drive's media/audio
+  methods and the physical GUI eject are recorded gaps, like the monitors'
+  colour terminal.
+- The jar's **speaker** (`computercraft:speaker`) answers that same key with only
+  the artefact's type: `peripheral.getType()` reports `computercraft:speaker` (wrapped
+  to `computercraft:sp|eaker` on the 16-column terminal), and a stone neighbour
+  answers `nil`. `SpeakerPeripheral.class` exposes `getType`, `playNote`, `playSound`,
+  `playAudio` and `stop` — there is **no** `getVolume`/`setVolume`; volume is an
+  internal default to the artefact's sound methods, not a Lua method. The four sound
+  methods and the DFPWM media events are `blocked(lua-disk-media)`. The block,
+  recipe (stone, note block, redstone), self-drop loot and generated grille art ship
+  with the package.
+- The jar's **printer** (`computercraft:printer`) answers that same key with only
+  the artefact's type: `peripheral.getType()` reports `computercraft:printer`
+  (wrapped to `computercraft:pr|inter` on the 16-column terminal), and a stone
+  neighbour answers `nil`. `PrinterPeripheral.class` and `rom/help/printers.txt`
+  agree on nine methods (`getInkLevel`, `getPaperLevel`, `newPage`,
+  `setPageTitle`, `getPageSize`, `setCursorPos`, `getCursorPos`, `write`,
+  `endPage`); all nine need the Lua item/table/terminal surface and are
+  `blocked(lua-item-surface)`. `startPrint`/`getPaper` are **not** artefact
+  methods and are not carried. The block's `facing` × `top` × `bottom` states,
+  recipe, self-drop loot and generated tray art ship with the package.
+- The jar's **redstone relay** (`computercraft:redstone_relay`) answers that same
+  key with `getType()`'s own javap literal: `peripheral.getType()` reports
+  `computercraft:redstone_relay` (wrapped to `computercraft:re|dstone_relay` on
+  the 16-column terminal), and a stone neighbour answers `nil`. It inherits ten
+  `RedstoneMethods` functions (thirteen Lua names with the `Analogue` aliases),
+  but each takes a `ComputerSide` the shared capability handler is never told,
+  so all are `blocked(no-computer-side-redstone-access)` and none is invented.
+  The block's `facing` state, self-drop loot and generated two-port art ship;
+  its jar recipe needs `computercraft:wired_modem`, a later family, so it is not
+  carried.
 - The terminal is kept in the block entity's saved compound and drawn on the
   block's front face with the font atlas; `/computercraft screen` returns it as
   one line of JSON naming the block it read, for machines.
@@ -44,11 +88,16 @@ of PR #788.
 ## Layout (SDK format)
 
 ```
-horizon-mod.toml   id, version 0.2.3, api = "0.2", [native] pins
+horizon-mod.toml   id, version 0.2.9, api = "0.2", [native] pins
 Cargo.toml         the port's own crate; horizon-mod-api from .horizon/sdk/
 src/lib.rs         the one impl Hooks + the family's BlockEntityPart
 src/family.rs      the three computers, by id and by registrar path (pure, tested)
 src/peripheral.rs  the side geometry, the Peripheral trait and its key, the probe block (pure, tested)
+src/monitor.rs     the two monitors' shared type, artefact method list and 16-column wrap (pure, tested)
+src/drive.rs       the disk drive's type, artefact method list, presence answers and wrap (pure, tested)
+src/speaker.rs     the speaker's artefact type only; all methods blocked (pure, tested)
+src/printer.rs     the printer's artefact type only; all methods blocked (pure, tested)
+src/relay.rs       the relay's artefact type only; all methods blocked (pure, tested)
 src/runtime.rs     the pure Lua subset and terminal (byte-identical to 0.1.0)
 src/commands.rs    the command surface and the JSON readout (pure, tested)
 src/screen.rs      the drawn terminal's geometry (pure, tested)
@@ -59,10 +108,14 @@ LICENSE, LICENSE-NOTICE.md   the CCPL text and where every notice was read
 ## What it does not implement (see `notes.md`)
 
 The ROM (105 Lua files), the shell, tables, functions, coroutines, `require`,
-modems/rednet, monitors, disk drives, printers, speakers, turtles, pocket
-computers, `os.pullEvent` and an event queue, the GUI, the advanced computer's
-colour palette, the command computer's command API, and the jar's other twelve
-block types. A second crate can only answer `computercraft:peripheral` through a
+modems/rednet, the monitors' colour terminal and `monitor_touch`/`monitor_resize`
+events, the drive's media/audio methods and GUI eject, the speaker's `playNote`/
+`playAudio`/`stop` and its DFPWM media events, the printer's ink/paper/page methods,
+turtles, pocket computers, `os.pullEvent` and an event queue, the GUI, the advanced
+computer's colour palette, the command computer's command API, and the jar's other
+seven block types (lectern, `turtle_normal`/`turtle_advanced`, `cable`,
+`wired_modem_full` and `wireless_modem_normal`/`wireless_modem_advanced`). A second
+crate can only answer `computercraft:peripheral` through a
 shared `[api]` crate publishing the trait (the pin refuses one capability name
 with two handler types), so that is a recorded gap for any add-on.
 
@@ -79,7 +132,7 @@ with two handler types), so that is a recorded gap for any add-on.
 ## Building and verifying
 
 ```sh
-cargo test --offline                     # 77 tests, no game needed
+cargo test --offline                     # 106 tests, no game needed
 cargo horizon-mod build                  # -> target/horizon-mod/computercraft.hmod
 cargo horizon-mod check computercraft.hmod
 cargo horizon-mod fits computercraft.hmod

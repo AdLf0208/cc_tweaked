@@ -30,6 +30,25 @@ pub enum Action {
         /// Whether the computer is switched on.
         on: bool,
     },
+    /// `modemopen <pos> <channel>`: open a modem channel on the computer's side modem.
+    ModemOpen {
+        /// The channel to open (65,536..=2,147,483,647).
+        channel: i64,
+    },
+    /// `modemclose <pos> <channel>`: close one of the computer's modem channels.
+    ModemClose {
+        /// The channel to close.
+        channel: i64,
+    },
+    /// `modemsend <pos> <side> <channel> <message>`: transmit a modem message from the computer.
+    ModemSend {
+        /// The side the sending modem stands on.
+        side: String,
+        /// The channel the message travels on.
+        channel: i64,
+        /// The message text.
+        message: String,
+    },
 }
 
 /// What one invocation of our command name asks for.
@@ -47,6 +66,15 @@ pub enum Asked {
 pub const LOAD_USAGE: &str = "Usage: /computercraft load <x> <y> <z> <program>";
 /// The usage line `/computercraft power` answers for a switch that is neither on nor off.
 pub const POWER_USAGE: &str = "Usage: /computercraft power <x> <y> <z> on|off";
+/// The message a channel number outside 65,536..=2,147,483,647 gets: the artefact's own
+/// `modem.open` refusal (`Invalid channel number`), not a usage line.
+pub const INVALID_CHANNEL: &str = "Invalid channel number";
+/// The usage line the two channel usages answer for a missing or non-numeric channel.
+pub const MODEM_CHANNEL_USAGE: &str =
+    "Usage: /computercraft modemopen|modemclose <x> <y> <z> <channel 65536…>";
+/// The usage line `/computercraft modemsend` answers when a part is missing.
+pub const MODEM_SEND_USAGE: &str =
+    "Usage: /computercraft modemsend <x> <y> <z> <side> <channel 65536…> <message>";
 
 /// The operator level every usage is registered at. The four commands act on a
 /// computer by coordinates with no ownership or reach rule of their own (a
@@ -55,9 +83,12 @@ pub const POWER_USAGE: &str = "Usage: /computercraft power <x> <y> <z> on|off";
 /// another player's computer through them.
 pub const OPERATOR_LEVEL: u8 = 2;
 
-/// The four usages and the level each is registered at.
+/// The usage lines and the level each is registered at: the four computer usages and, from
+/// 0.2.11, the three modem-network usages. The modem usages act on one computer by coordinates
+/// like the others (they are how the slice proves the transport in game); a program's own
+/// `modem.*` calls reach only the computer it runs on.
 #[must_use]
-pub fn usages() -> [(&'static str, u8); 5] {
+pub fn usages() -> [(&'static str, u8); 8] {
     [
         (
             "computercraft load <pos:block_pos> <program:text>",
@@ -73,15 +104,35 @@ pub fn usages() -> [(&'static str, u8); 5] {
             "computercraft power <pos:block_pos> <switch:word>",
             OPERATOR_LEVEL,
         ),
+        (
+            "computercraft modemopen <pos:block_pos> <channel:integer>",
+            OPERATOR_LEVEL,
+        ),
+        (
+            "computercraft modemclose <pos:block_pos> <channel:integer>",
+            OPERATOR_LEVEL,
+        ),
+        (
+            "computercraft modemsend <pos:block_pos> <side:word> <channel:integer> <message:text>",
+            OPERATOR_LEVEL,
+        ),
     ]
 }
 
 /// The subcommand and the arguments the dispatcher parsed, read as an [`Asked`].
 ///
-/// `program` is the `load` usage's greedy `text` argument and `switch` the `power` usage's
-/// `word`; both are `None` for the usages that do not take them.
+/// `program` is the `load` usage's greedy `text` argument, `switch` the `power` usage's `word`,
+/// and `channel`/`side`/`message` the modem usages'; each is `None` for the usages that do not
+/// take it.
 #[must_use]
-pub fn asked(sub: &str, program: Option<&str>, switch: Option<&str>) -> Asked {
+pub fn asked(
+    sub: &str,
+    program: Option<&str>,
+    switch: Option<&str>,
+    channel: Option<&str>,
+    side: Option<&str>,
+    message: Option<&str>,
+) -> Asked {
     match sub {
         "load" => match program.map(str::trim) {
             Some(source) if !source.is_empty() => Asked::Do(Action::Load {
@@ -101,7 +152,61 @@ pub fn asked(sub: &str, program: Option<&str>, switch: Option<&str>) -> Asked {
             Some("off") => Asked::Do(Action::Power { on: false }),
             _ => Asked::Refused(POWER_USAGE),
         },
+        // A number outside the channels a modem may hold is the artefact's own refusal, which the
+        // command answers in the modem's words; a missing or non-numeric one is its usage line.
+        "modemopen" | "modemclose" => match channel {
+            Some(text) if text.trim().parse::<i64>().is_ok() && parse_channel(text).is_none() => {
+                Asked::Refused(INVALID_CHANNEL)
+            }
+            Some(text) => match parse_channel(text) {
+                Some(channel) if sub == "modemopen" => Asked::Do(Action::ModemOpen { channel }),
+                Some(channel) => Asked::Do(Action::ModemClose { channel }),
+                None => Asked::Refused(MODEM_CHANNEL_USAGE),
+            },
+            None => Asked::Refused(MODEM_CHANNEL_USAGE),
+        },
+        "modemsend" => {
+            let side = side.map(str::trim).filter(|side| !side.is_empty());
+            let channel = channel.and_then(parse_channel);
+            let message = message.map(str::trim).filter(|text| !text.is_empty());
+            match (side, channel, message) {
+                (Some(side), Some(channel), Some(message)) => Asked::Do(Action::ModemSend {
+                    side: side.to_owned(),
+                    channel,
+                    message: message.to_owned(),
+                }),
+                _ => Asked::Refused(MODEM_SEND_USAGE),
+            }
+        }
         _ => Asked::Unknown,
+    }
+}
+
+/// A modem channel as the artefact numbers them: a decimal integer inside
+/// [`modem_net::FIRST_CHANNEL`](crate::modem_net::FIRST_CHANNEL)..=
+/// [`modem_net::LAST_CHANNEL`](crate::modem_net::LAST_CHANNEL). A reserved, negative or
+/// out-of-range number is `None`, as `modem.open` refuses it.
+#[must_use]
+pub fn parse_channel(text: &str) -> Option<i64> {
+    let channel: i64 = text.trim().parse().ok()?;
+    (crate::modem_net::FIRST_CHANNEL..=crate::modem_net::LAST_CHANNEL)
+        .contains(&channel)
+        .then_some(channel)
+}
+
+/// The modem method a [`Action::ModemOpen`]/[`Action::ModemClose`] asks, and the channel it
+/// names, so the server command and the answering peripheral share one rule
+/// ([`modem::Modem::apply`](crate::modem::Modem::apply)).
+#[must_use]
+pub fn channel_request(action: &Action) -> Option<(&'static str, f64, i32)> {
+    match action {
+        Action::ModemOpen { channel } => {
+            Some(("open", *channel as f64, i32::try_from(*channel).ok()?))
+        }
+        Action::ModemClose { channel } => {
+            Some(("close", *channel as f64, i32::try_from(*channel).ok()?))
+        }
+        _ => None,
     }
 }
 
@@ -176,7 +281,7 @@ mod tests {
     #[test]
     fn load_takes_the_typed_program() {
         assert_eq!(
-            asked("load", Some("print(\"hi\")"), None),
+            asked("load", Some("print(\"hi\")"), None, None, None, None),
             Asked::Do(Action::Load {
                 program: "print(\"hi\")".to_owned()
             })
@@ -186,7 +291,14 @@ mod tests {
     #[test]
     fn load_surrounding_spaces_are_trimmed_but_inner_text_is_kept() {
         assert_eq!(
-            asked("load", Some("  print(1); print(2)  "), None),
+            asked(
+                "load",
+                Some("  print(1); print(2)  "),
+                None,
+                None,
+                None,
+                None
+            ),
             Asked::Do(Action::Load {
                 program: "print(1); print(2)".to_owned()
             })
@@ -195,14 +307,26 @@ mod tests {
 
     #[test]
     fn load_with_no_program_is_refused_with_its_usage() {
-        assert_eq!(asked("load", None, None), Asked::Refused(LOAD_USAGE));
-        assert_eq!(asked("load", Some("   "), None), Asked::Refused(LOAD_USAGE));
+        assert_eq!(
+            asked("load", None, None, None, None, None),
+            Asked::Refused(LOAD_USAGE)
+        );
+        assert_eq!(
+            asked("load", Some("   "), None, None, None, None),
+            Asked::Refused(LOAD_USAGE)
+        );
     }
 
     #[test]
     fn run_and_screen_take_no_argument() {
-        assert_eq!(asked("run", None, None), Asked::Do(Action::Run));
-        assert_eq!(asked("screen", None, None), Asked::Do(Action::Screen));
+        assert_eq!(
+            asked("run", None, None, None, None, None),
+            Asked::Do(Action::Run)
+        );
+        assert_eq!(
+            asked("screen", None, None, None, None, None),
+            Asked::Do(Action::Screen)
+        );
     }
 
     #[test]
@@ -210,30 +334,40 @@ mod tests {
         // The operator spelling of "load and run": the program becomes the computer's stored one,
         // so `/computercraft run` without it runs the same source again.
         assert_eq!(
-            asked("run", Some("print(peripheral.getType('right'))"), None),
+            asked(
+                "run",
+                Some("print(peripheral.getType('right'))"),
+                None,
+                None,
+                None,
+                None
+            ),
             Asked::Do(Action::RunProgram {
                 program: "print(peripheral.getType('right'))".to_owned()
             })
         );
         // Spaces around it are the chat line's, not the program's.
         assert_eq!(
-            asked("run", Some("  print(1)  "), None),
+            asked("run", Some("  print(1)  "), None, None, None, None),
             Asked::Do(Action::RunProgram {
                 program: "print(1)".to_owned()
             })
         );
         // An empty one is the program-less usage, not a program that prints nothing.
-        assert_eq!(asked("run", Some("   "), None), Asked::Do(Action::Run));
+        assert_eq!(
+            asked("run", Some("   "), None, None, None, None),
+            Asked::Do(Action::Run)
+        );
     }
 
     #[test]
     fn power_reads_on_and_off() {
         assert_eq!(
-            asked("power", None, Some("on")),
+            asked("power", None, Some("on"), None, None, None),
             Asked::Do(Action::Power { on: true })
         );
         assert_eq!(
-            asked("power", None, Some("off")),
+            asked("power", None, Some("off"), None, None, None),
             Asked::Do(Action::Power { on: false })
         );
     }
@@ -241,16 +375,22 @@ mod tests {
     #[test]
     fn power_refuses_a_switch_that_is_neither_on_nor_off() {
         assert_eq!(
-            asked("power", None, Some("sideways")),
+            asked("power", None, Some("sideways"), None, None, None),
             Asked::Refused(POWER_USAGE)
         );
-        assert_eq!(asked("power", None, None), Asked::Refused(POWER_USAGE));
+        assert_eq!(
+            asked("power", None, None, None, None, None),
+            Asked::Refused(POWER_USAGE)
+        );
     }
 
     #[test]
     fn a_subcommand_this_slice_does_not_have_is_unknown() {
-        assert_eq!(asked("turtle", None, None), Asked::Unknown);
-        assert_eq!(asked("", None, None), Asked::Unknown);
+        assert_eq!(
+            asked("turtle", None, None, None, None, None),
+            Asked::Unknown
+        );
+        assert_eq!(asked("", None, None, None, None, None), Asked::Unknown);
     }
 
     #[test]
@@ -260,7 +400,8 @@ mod tests {
         // handlers, so the gate is the registration level.
         assert_eq!(OPERATOR_LEVEL, 2);
         let usages = usages();
-        assert_eq!(usages.len(), 5);
+        // Four computer usages and the three modem-network usages (0.2.11).
+        assert_eq!(usages.len(), 8);
         for (usage, level) in usages {
             assert_eq!(level, OPERATOR_LEVEL, "{usage}");
             assert!(usage.starts_with("computercraft "), "{usage}");
@@ -353,5 +494,79 @@ mod tests {
             &["a\tb\u{7f}".to_owned()],
         );
         assert!(json.contains("\"a\\tb\\u007f\""), "got {json}");
+    }
+
+    #[test]
+    fn the_modem_usages_parse_a_channel_and_refuse_a_reserved_one() {
+        // A channel the modem may hold.
+        assert_eq!(
+            asked("modemopen", None, None, Some("65536"), None, None),
+            Asked::Do(Action::ModemOpen { channel: 65_536 })
+        );
+        assert_eq!(
+            asked("modemclose", None, None, Some("70000"), None, None),
+            Asked::Do(Action::ModemClose { channel: 70_000 })
+        );
+        // 0..=65535 are the reply channels: the artefact's own message, not a usage line.
+        for channel in ["0", "65535", "-1"] {
+            assert_eq!(
+                asked("modemopen", None, None, Some(channel), None, None),
+                Asked::Refused(INVALID_CHANNEL),
+                "{channel}"
+            );
+        }
+        // A channel that is not a whole number at all is the usage line.
+        for channel in ["abc", "65536.5"] {
+            assert_eq!(
+                asked("modemopen", None, None, Some(channel), None, None),
+                Asked::Refused(MODEM_CHANNEL_USAGE),
+                "{channel}"
+            );
+        }
+        // A missing channel is the same refusal.
+        assert_eq!(
+            asked("modemclose", None, None, None, None, None),
+            Asked::Refused(MODEM_CHANNEL_USAGE)
+        );
+    }
+
+    #[test]
+    fn modemsend_needs_a_side_a_channel_and_a_message() {
+        assert_eq!(
+            asked(
+                "modemsend",
+                None,
+                None,
+                Some("65536"),
+                Some("right"),
+                Some("hi there")
+            ),
+            Asked::Do(Action::ModemSend {
+                side: "right".to_owned(),
+                channel: 65_536,
+                message: "hi there".to_owned()
+            })
+        );
+        for (side, channel, message) in [
+            (Some("right"), Some("65536"), Some("   ")),
+            (Some("right"), Some("0"), Some("hi")),
+            (Some("  "), Some("65536"), Some("hi")),
+            (None, Some("65536"), Some("hi")),
+        ] {
+            assert_eq!(
+                asked("modemsend", None, None, channel, side, message),
+                Asked::Refused(MODEM_SEND_USAGE),
+                "{side:?} {channel:?} {message:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_channel_numbers_the_artefacts_way() {
+        assert_eq!(parse_channel("65536"), Some(65_536));
+        assert_eq!(parse_channel(" 2147483647 "), Some(2_147_483_647));
+        for text in ["2147483648", "65535", "", "0x10000"] {
+            assert_eq!(parse_channel(text), None, "{text}");
+        }
     }
 }

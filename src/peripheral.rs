@@ -50,9 +50,14 @@ pub trait Peripheral {
     /// One method call (`IPeripheral.callMethod`): `None` when this peripheral has no such method,
     /// `Some(Err(…))` when the method ran and refused its arguments. The message is the one the
     /// program sees, as Lua's own errors are.
+    ///
+    /// `at` is the peripheral block's position: the handler is built per lookup and the pin hands
+    /// it out read-only, so a method that reads the computer's saved state (a modem's open
+    /// channels) needs the position to find it. A handler that reads nothing ignores it.
     fn call(
         &self,
         host: &mut dyn ServerHost,
+        at: [i32; 3],
         method: &str,
         arguments: &[LuaValue],
     ) -> Option<Result<LuaValue, String>>;
@@ -150,6 +155,7 @@ impl Peripheral for Harness {
     fn call(
         &self,
         _host: &mut dyn ServerHost,
+        _at: [i32; 3],
         method: &str,
         arguments: &[LuaValue],
     ) -> Option<Result<LuaValue, String>> {

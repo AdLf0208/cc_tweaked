@@ -6,8 +6,23 @@ id = "computercraft"
 name = "CC: Tweaked"
 # 0.2.0 was the SDK-format migration (superseding the retired `.hnmod` 0.1.0, PR #788, closed
 # because Horizon retired `.hnmod`); 0.2.1 was the registry review's fixes and 0.2.2 is the
-# computer block family. The registry entry, the file name and the release must agree.
-version = "0.2.3"
+# computer block family, 0.2.3 the peripheral asking half, 0.2.4 the two monitor blocks, 0.2.5
+# the disk drive and floppy disk, 0.2.6 the speaker, 0.2.7 the correction that removes the
+# speaker's invented getVolume/setVolume/playSound surface (only getType is answerable;
+# playNote/playSound/playAudio/stop and DFPWM events are blocked(lua-disk-media)), and 0.2.8 the
+# printer: the artefact's type is answerable and its nine ink/paper/page methods are
+# blocked(lua-item-surface). startPrint/getPaper are not artefact methods. 0.2.9 is the
+# redstone relay: javap's own getType literal is answerable; its ten inherited redstone methods
+# take a ComputerSide the shared handler is never told, so none is carried. 0.2.10 is the modem
+# family: the four artefact blocks answer javap's `modem` type and the honest `isWireless` flag;
+# the five channel/network methods are blocked(no-modem-network-events). The wired_modem item now
+# carried lets the relay's jar recipe ship too. 0.2.11 is the modem network at the 11cd443 pin:
+# isOpen answers from the computer's channel set (kept on its modem), modemopen/modemclose change it,
+# and modemsend transmits a modem_message on the pin's typed clientbound payload. 0.2.12 is the
+# event queue: a running program calls os.pullEvent('modem_message'), suspends, is resumed on the
+# next tick when the router has enqueued the event, and prints the artefact's arguments.
+# The registry entry, the file name and the release must agree.
+version = "0.2.12"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -16,9 +31,53 @@ in a documented Lua 5.2 subset; a program asks the six blocks beside its compute
 peripheral.getType, peripheral.getNames and peripheral.call over this package's own
 computercraft:peripheral capability, and five server commands (/computercraft load|run|screen|power)
 load or re-run a program, read the terminal back as one JSON line naming the block it read, and
-switch the computer on or off. The probe block computercraft:peripheral_harness answers the key so
-the path is provable in game. The ROM, tables/functions/coroutines, monitors, modems, turtles, pocket
-computers and the jar's other twelve block types are recorded gaps."""
+switch the computer on or off. The probe block computercraft:peripheral_harness and the jar's own
+monitor_normal/monitor_advanced blocks answer the key; both monitors report the one type the
+artefact documents and the 16-column terminal wraps it exactly. The disk drive now answers the same
+key with the artefact's drive type and its eleven method names; isDiskPresent reads the jar's own
+empty/full state property, and the floppy item, drive recipe, self-drop loot and generated art ship.
+The jar's speaker now answers the same key with only the artefact's getType answer: peripheral.getType()
+reports computercraft:speaker, wrapped to computercraft:sp|eaker on the computer's 16-column terminal,
+and a stone neighbour answers nil. The artefact's SpeakerPeripheral.class exposes getType, playNote,
+playSound, playAudio and stop — there is no getVolume/setVolume Lua method; volume is only an internal
+default to those sound methods. The speaker's block, recipe, self-drop loot and generated grille art
+ship. The jar's printer now answers the same key with only the artefact's getType answer:
+peripheral.getType() reports computercraft:printer, wrapped to computercraft:pr|inter on the
+computer's 16-column terminal, and a stone neighbour answers nil. PrinterPeripheral.class and
+rom/help/printers.txt agree on nine methods (getInkLevel, getPaperLevel, newPage, setPageTitle,
+getPageSize, setCursorPos, getCursorPos, write, endPage); all nine need the Lua item/table/terminal
+surface and are blocked(lua-item-surface), while startPrint/getPaper are not artefact methods at all.
+The printer's facing x top x bottom states, recipe, self-drop loot and generated tray art ship.
+The jar's redstone relay now answers the same key with RedstoneRelayPeripheral.getType()'s own
+literal computercraft:redstone_relay, wrapped to computercraft:re|dstone_relay on the computer's
+16-column terminal, while a stone neighbour answers nil. Its ten inherited RedstoneMethods
+(thirteen Lua names with the Analogue aliases) take a ComputerSide the shared capability handler
+is never told, so all are blocked(no-computer-side-redstone-access) and none is invented. The
+relay's facing state, self-drop loot and generated two-port art ship; its jar recipe now ships too,
+with computercraft:wired_modem carried by this version.
+The jar's four modem blocks (wireless_modem_normal, wireless_modem_advanced, wired_modem_full and
+cable) now answer the same key with ModemPeripheral.getType()'s own literal computercraft:modem,
+wrapped to computercraft:mo|dem on the computer's 16-column terminal, while a stone neighbour
+answers nil. isWireless answers the artefact's own wireless/wired distinction; open, isOpen, close,
+closeAll and transmit need a PacketNetwork, per-computer channel state and the modem_message event
+queue and are blocked(no-modem-network-events). The four blocks' states, recipes, self-drop loot and
+generated art ship, as does the wired_modem item that completes the redstone relay's recipe.
+The modem network now works at 0.2.11: an open channel set answers isOpen, /computercraft
+modemopen|modemclose change it (a channel below 65536 is the artefact's Invalid channel number), and
+/computercraft modemsend transmits a modem_message on this package's registered typed clientbound
+payload; a computer holding the channel within 64 blocks shows the modem_message line on its
+terminal while one on another channel shows nothing, and a wired packet is heard only by wired
+modems. The packet is a typed clientbound payload on computercraft:modem; the receiving terminal line
+is written by the server's router (a client cannot write a block entity at this pin), so no rendered
+client frame is claimed. At 0.2.12 a running program hears the network: os.pullEvent('modem_message') suspends the
+program, the router queues the event, and the next tick resumes it by deterministic replay
+so print(c, m) shows the channel and message; a program that is not waiting keeps the
+0.2.11 terminal line. rednet is not modelled, and cable-graph routing for wired-only links
+is not carried.
+The ROM, tables/functions/coroutines, rednet and the wider event kinds, the monitors' colour terminals, the drive's
+media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
+the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types
+are recorded gaps."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as
 # LICENSE; LICENSE-NOTICE.md records where every notice was read. Copyleft-style, rank 1:
@@ -32,5 +91,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "0a875da91dbb0fdcb7ba8c42c11341aa229af51a"
+horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

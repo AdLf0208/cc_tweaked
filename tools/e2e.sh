@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# In-game check for CC: Tweaked (SDK format, slice 3: the peripheral surface).
+# In-game check for CC: Tweaked (SDK format, slice 10: the modems).
 #
 # The claim: the jar's three computers — `computer_normal`, `computer_advanced` and
 # `computer_command` — are all real blocks in game; each carries its own terminal,
@@ -7,7 +7,9 @@
 # names the block it actually read. And a placed computer **asks its neighbours**
 # through `computercraft:peripheral`: `peripheral.call('right', 'getType')` on a block
 # that answers the key prints its type, while the same call on a plain stone neighbour
-# prints `nil`.
+# prints `nil`. Slice 4 replaces the port-only probe on `right` with the jar's own
+# `monitor_normal` and `monitor_advanced`: both report the one type the artefact
+# documents, wrapped at the computer's 16-column terminal.
 #
 # The readout is the port's own command, `/computercraft screen <x> <y> <z>`, which
 # answers one line of JSON with the block it read and the terminal's lines (the
@@ -24,11 +26,35 @@
 #
 # Legs
 #   default        the modded game: every phase below, all assertions true
-#   SELFTEST=1     the peripheral assertion inverted (the harness side must print
+#   SELFTEST=peripheral  the peripheral assertion inverted (the harness side must print
 #                  `nil`): the run must reach phase H and fail there, proving the
-#                  slice's own assertion can fail
+#                  slice's own assertion can fail. (0.2.11 moved `SELFTEST=1` to the
+#                  modem network's receive assertion, by the brief's own request.)
 #   SELFTEST=2     the recipe phase inverted (`craft_family.py`)
+#   SELFTEST=1     (0.2.11) the modem-network RECEIVE inverted: the receiver must show only its
+#                  boot lines, so the run reaches phase T and fails on a computer that received
+#                  nothing — the same `EXIT:1` leg the brief asks for
 #   SELFTEST=3     the advanced computer's terminal inverted (slice 2's pair)
+#   SELFTEST=peripheral-api  the monitor answer inverted (slice 4's pair): the run must
+#                  reach phase M and fail there, proving the monitor assertion can fail
+#   SELFTEST=disk-drive  the disk-drive answer inverted (slice 5's pair): the run must
+#                  reach phase N and fail there, proving the drive assertion can fail
+#   SELFTEST=speaker     the speaker answer inverted (slice 6's pair): the run must
+#                  reach phase P and fail there, proving the speaker assertion can fail
+#   SELFTEST=printer     the printer answer inverted (slice 8's pair): the run must
+#                  reach phase Q and fail there, proving the printer assertion can fail
+#   SELFTEST=relay       the redstone-relay answer inverted (slice 9's pair): the run must
+#                  reach phase R and fail there, proving the relay assertion can fail
+#   SELFTEST=modem       the modem answer inverted (slice 10's pair): the run must reach
+#                  phase S and fail there, proving the modem answer can fail
+#   SELFTEST=1           (0.2.11) the modem-network RECEIVE inverted: the third computer's
+#                  silence is asserted as a message, so the run must reach phase T and fail
+#                  on a computer that received nothing
+#   NETWORK=modem        run only the 0.2.11 modem-network leg (phases T/U) on a clean arena
+#   SELFTEST=event       (0.2.12) the event-queue assertion inverted: the receiver program
+#                        must print the wrong message, so the run reaches phase V and fails
+#                        there (proving the pullEvent assertion can fail)
+
 #   GAME=$CONTROL_GAME   the same Nightly without the package: the first
 #                  assertion (the item exists) fails, which is the differential
 #                  that the ids come from this package
@@ -39,7 +65,7 @@
 #   B  each computer boots its own terminal; a program loaded into the advanced
 #      computer leaves the normal and command terminals unchanged (differential)
 #   C  the readout names the block it read, for all three
-#   D  all three recipes craft in a crafting table with the ingredients consumed,
+#   D  all sixteen carried recipes craft in a crafting table with the ingredients consumed,
 #      and the advanced recipe with a stone in place of a gold ingot makes nothing
 #   E  each block breaks and drops one of itself (the 26.3 loot dialect)
 #   F  CONTROLS: a stone block is not a computer; a powered-off computer runs
@@ -48,12 +74,43 @@
 #      the harness block beside it and prints its type, its method names, an echoed
 #      string and a summed number; the same calls on a plain stone neighbour, and
 #      above the computer where there is air, print `nil` (the differential)
+#   M  MONITORS: the jar's own monitor blocks take the harness's place on `right`;
+#      `peripheral.getType('right')` prints the exact sixteen-column-wrapped type for
+#      both variants, while a plain stone neighbour on `left` still prints exactly nil
+#   N  DISK DRIVE: the jar's disk drive takes the same neighbour; its type is the exact
+#      wrapped `computercraft:dr|ive`, a stone neighbour is exactly nil, and
+#      `peripheral.call('right','isDiskPresent')` is false empty / true at `state=full`
+#      (the jar's own disk-present signal)
+#   P  SPEAKER: the jar's speaker takes the same neighbour; its type is the exact
+#      wrapped `computercraft:sp|eaker`, a stone neighbour is exactly nil, and
+#      `peripheral.call('right','getVolume')` is the artefact's real unknown-method
+#      error (there is no getVolume/setVolume in SpeakerPeripheral), never a number
+#   Q  PRINTER: the jar's printer takes the same neighbour; its type is the exact
+#      wrapped `computercraft:pr|inter`, a stone neighbour is exactly nil, and both
+#      of the artefact's tray booleans are accepted and read back from the block state
+#   R  REDSTONE RELAY: the jar's relay takes the same neighbour; its type is the exact
+#      wrapped `computercraft:re|dstone_relay` (javap's own getType literal) and a plain
+#      stone neighbour on `left` is exactly nil. The artefact's redstone methods take a
+#      ComputerSide the shared handler is never told, so none is carried.
+#   S  MODEMS: the jar's four modem blocks take the same neighbour; all report the exact
+#      wrapped `computercraft:mo|dem` type (javap's literal), `isWireless` is true for both
+#      wireless blocks and false for the wired modem and an attached cable, an idle cable
+#      (modem=none) answers nil, and a plain stone neighbour on `left` answers exactly nil.
+#   T  MODEM NETWORK (0.2.11): one computer transmits on channel 65536 from the wireless modem
+#      on its right; the computer six blocks away that has the channel open shows the exact
+#      `modem_message` line on its terminal, a third computer a channel away shows nothing (and
+#      its terminal keeps exactly its boot lines), and the transmitter reports one receiver
+#   U  MODEM CHANNELS (0.2.11): `modemopen` then `isOpen` true, `modemclose` then false, and a
+#      reserved channel 0 is the artefact's own `Invalid channel number`, refused
+#   V  EVENT QUEUE (0.2.12): the receiver runs `os.pullEvent('modem_message')`, suspends with
+#      an empty terminal, and after `modemsend` resumes on the next tick printing exactly
+#      `65536<TAB>hello`; the third computer keeps its boot lines
 #   G  a computer placed by hand from two yaws faces the player (the block moment)
 set -euo pipefail
 
 CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
 PORT=$CLONE/ports/computercraft
-CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-1d63e0a5/horizon-ctl}
+CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-11cd443/horizon-ctl}
 # The launcher-built game; there is no per-port `horizon.py build` any more.
 GAME=${GAME:-}
 RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.3}}
@@ -65,6 +122,24 @@ ADVANCED=computercraft:computer_advanced
 COMMAND=computercraft:computer_command
 # The port's peripheral probe (slice 3): the block that answers `computercraft:peripheral`.
 HARNESS=computercraft:peripheral_harness
+# The jar's own answering peripherals (slice 4).
+MONITOR_NORMAL=computercraft:monitor_normal
+MONITOR_ADVANCED=computercraft:monitor_advanced
+# The jar's disk drive and its floppy (slice 5).
+DRIVE=computercraft:disk_drive
+DISK=computercraft:disk
+# The jar's speaker (slice 6).
+SPEAKER=computercraft:speaker
+# The jar's printer (slice 8).
+PRINTER=computercraft:printer
+# The jar's redstone relay (slice 9).
+RELAY=computercraft:redstone_relay
+# The jar's four modem blocks and the wired-modem item (slice 10).
+MODEM_WIRELESS_NORMAL=computercraft:wireless_modem_normal
+MODEM_WIRELESS_ADVANCED=computercraft:wireless_modem_advanced
+MODEM_WIRED_FULL=computercraft:wired_modem_full
+CABLE=computercraft:cable
+WIRED_MODEM=computercraft:wired_modem
 # The arena: the End's void, far from the central island (a fill at 0,0 lands inside it).
 X0=200
 FLOOR=$((X0 - 4))
@@ -104,7 +179,7 @@ rm -f "$SOCK"
 cd "$SCRATCH"
 
 ctl() { "$CTL" --socket "$SOCK" "$@"; }
-fail() { echo "FAIL: $*" >&2; ctl logs --lines 40 >&2 || true; exit 1; }
+fail() { echo "FAIL: $*" >&2; ctl logs --lines 40 >&2 || true; echo "FAIL: $*" >&2; exit 1; }
 
 cleanup() {
     local status=$?
@@ -175,6 +250,11 @@ reply_lines() { # reply_lines N command
 }
 load_program() { # load_program X Z program
     ctl chat "/computercraft load $1 $Y $2 $3" >/dev/null
+    ctl wait 4 >/dev/null
+}
+# The dispatch's own command shape: load and run a program in one usage (`run <pos> <program>`).
+run_program() { # run_program X Z program
+    ctl chat "/computercraft run $1 $Y $2 $3" >/dev/null
     ctl wait 4 >/dev/null
 }
 expect_lines() { # expect_lines X Z expected what
@@ -259,7 +339,7 @@ readout_check "$COMMAND" "$CX" "$CZ"
 # And the address is the one asked for, not a neighbour's.
 [ "$(screen "$AX" "$AZ" | jq -c '.pos')" = "[$AX,$Y,$AZ]" ] || fail "the advanced readout names another position"
 
-echo "== D: all three recipes craft, and a wrong ingredient makes nothing =="
+echo "== D: all nine carried recipes craft, and a wrong ingredient makes nothing =="
 python3 "$PORT/tools/craft_family.py" "$SOCK" "$CTL" "$TABLE_X" "$Y" "$TABLE_Z" \
     || fail "the recipe phase failed"
 echo "  recipes PASS"
@@ -289,9 +369,17 @@ loot_leg() { # loot_leg BLOCK [STATE] -> sets DROPPED
     DROPPED=$((on_ground + held))
     echo "  $block: broke; $on_ground on the ground, $held picked up"
 }
-for block in "$NORMAL" "$ADVANCED" "$COMMAND" "$HARNESS"; do
+for block in "$NORMAL" "$ADVANCED" "$COMMAND" "$HARNESS" "$MONITOR_NORMAL" "$MONITOR_ADVANCED" "$DRIVE" "$SPEAKER" "$PRINTER" "$RELAY" "$MODEM_WIRELESS_NORMAL" "$MODEM_WIRELESS_ADVANCED" "$MODEM_WIRED_FULL" "$CABLE"; do
     case "$block" in
         "$HARNESS") loot_leg "$block" "" ;;
+        "$MONITOR_NORMAL"|"$MONITOR_ADVANCED") loot_leg "$block" "[facing=north,state=none]" ;;
+        "$DRIVE") loot_leg "$block" "[facing=north,state=empty]" ;;
+        "$SPEAKER") loot_leg "$block" "[facing=north]" ;;
+        "$PRINTER") loot_leg "$block" "[bottom=false,facing=north,top=false]" ;;
+        "$RELAY") loot_leg "$block" "[facing=north]" ;;
+        "$MODEM_WIRELESS_NORMAL"|"$MODEM_WIRELESS_ADVANCED") loot_leg "$block" "[facing=north,on=false]" ;;
+        "$MODEM_WIRED_FULL") loot_leg "$block" "[modem=false,peripheral=false]" ;;
+        "$CABLE") loot_leg "$block" "[cable=true,modem=none]" ;;
         *) loot_leg "$block" ;;
     esac
     [ "$DROPPED" = 1 ] \
@@ -307,12 +395,16 @@ case "$answer" in
     "No computer at"*) echo "  a stone block answers: $answer" ;;
     *) fail "a stone block answered the screen command: $answer" ;;
 esac
-# An id the jar has but this slice does not register is refused by the game.
-if ctl give computercraft:monitor_normal 1 >/dev/null 2>&1; then
-    fail "the game accepted computercraft:monitor_normal, which this slice does not register"
+# The monitors this slice registers are now real items; an id the jar has but this port does
+# not register is still refused (the same differential, moved off the newly ported family).
+for block in "$MONITOR_NORMAL" "$MONITOR_ADVANCED" "$DRIVE" "$DISK" "$SPEAKER" "$PRINTER" "$RELAY" "$MODEM_WIRELESS_NORMAL" "$MODEM_WIRELESS_ADVANCED" "$MODEM_WIRED_FULL" "$CABLE" "$WIRED_MODEM"; do
+    ctl give "$block" 1 >/dev/null || fail "the package did not provide $block"
+done
+if ctl give computercraft:lectern 1 >/dev/null 2>&1; then
+    fail "the game accepted computercraft:lectern, which this port does not register"
 fi
 ctl command "clear @s" >/dev/null
-echo "  an unregistered id is refused"
+echo "  both monitors, the drive, the floppy, the speaker, the printer and the relay exist; an unregistered jar id is refused"
 
 echo "== F2: a powered-off computer runs nothing, and power-on runs the loaded program =="
 ctl chat "/computercraft power $CX $Y $CZ off" >/dev/null
@@ -344,8 +436,8 @@ echo "  neighbours: $HARNESS at right, minecraft:stone at left, air at top"
 # The brief's own command: `peripheral.call('right', 'getType')` printed. The terminal is 16
 # columns wide, so the type name wraps at its width (the port's one-block screen, not a monitor).
 p1_expected="computercraft:ha|rness"
-if [ "$SELFTEST" = 1 ]; then
-    echo "  selftest: asserting the harness side answers nil (must FAIL)"
+if [ "$SELFTEST" = "peripheral" ]; then
+    echo "  selftest peripheral: asserting the harness side answers nil (must FAIL)"
     p1_expected="nil"
 fi
 load_program "$X" "$Z" "print(peripheral.call('right','getType'))"
@@ -376,6 +468,370 @@ load_program "$X" "$Z" "print(peripheral.call('right','explode'))"
 expect_lines "$X" "$Z" "error: line 1: a|ttempt to call a| nil value (meth|od 'explode' of |computercraft:ha|rness)" \
     "an unknown method is an error"
 
+echo "== M: the jar's monitors answer the same peripheral key (the answering half) =="
+# The artefact's `rom/help/monitors.txt` gives BOTH variants one type; the port namespaces it
+# `computercraft:monitor`. The one-block terminal is 16 columns, so the 21-character answer is
+# exactly two lines (the same wrap the harness type takes). This is the exact parsed assertion,
+# not a substring: a type that was renamed, unwrapped or prefixed would fail it.
+MONITOR_EXPECTED="computercraft:mo|nitor"
+if [ "$SELFTEST" = "peripheral-api" ]; then
+    echo "  selftest peripheral-api: asserting the monitor side answers nil (must FAIL)"
+    MONITOR_EXPECTED="nil"
+fi
+for monitor in "$MONITOR_NORMAL" "$MONITOR_ADVANCED"; do
+    ctl command "execute in minecraft:the_end run setblock $((X + 1)) $Y $Z ${monitor}[facing=west,state=none]" >/dev/null
+    ctl wait 4 >/dev/null
+    got_state=$(block_state "$((X + 1))" "$Y" "$Z")
+    [ "$got_state" = "${monitor}[facing=west,state=none]" ] \
+        || fail "$monitor did not place at the computer's right (got '$got_state')"
+    load_program "$X" "$Z" "print(peripheral.getType('right'))"
+    expect_lines "$X" "$Z" "$MONITOR_EXPECTED" "getType('right') on $monitor"
+    echo "  $monitor answers the exact sixteen-column-wrapped type ($MONITOR_EXPECTED)"
+done
+# The differential: a plain stone neighbour on the left is asserted to be there first, so the
+# `nil` cannot come from an empty side. Both variants have been asked by now.
+[ "$(block_state "$((X - 1))" "$Y" "$Z")" = "minecraft:stone" ] \
+    || fail "the stone control did not stay at the computer's left"
+load_program "$X" "$Z" "print(peripheral.getType('left'))"
+expect_lines "$X" "$Z" "nil" "getType on a stone neighbour beside a monitor"
+
+echo "== N: the jar's disk drive answers the key with its presence method =="
+# The drive takes the same right-hand neighbour. The artefact's `state` property is upstream's
+# disk-present signal (`empty`/`full`/`invalid`), so the provider reads the neighbour's own state:
+# flipping it is what "inserting a floppy" means here, and each program run re-asks the key.
+ctl command "execute in minecraft:the_end run setblock $((X + 1)) $Y $Z ${DRIVE}[facing=north,state=empty]" >/dev/null
+ctl wait 4 >/dev/null
+got_state=$(block_state "$((X + 1))" "$Y" "$Z")
+[ "$got_state" = "${DRIVE}[facing=north,state=empty]" ] \
+    || fail "$DRIVE did not place at the computer's right (got '$got_state')"
+DRIVE_EXPECTED="computercraft:dr|ive"
+if [ "$SELFTEST" = "disk-drive" ]; then
+    echo "  selftest disk-drive: asserting the drive side answers nil (must FAIL)"
+    DRIVE_EXPECTED="nil"
+fi
+load_program "$X" "$Z" "print(peripheral.getType('right'))"
+expect_lines "$X" "$Z" "$DRIVE_EXPECTED" "getType('right') on $DRIVE"
+echo "  $DRIVE answers the exact sixteen-column-wrapped type ($DRIVE_EXPECTED)"
+# The differential: the stone neighbour on `left` is asserted to be there before the call, so the
+# nil cannot come from an empty side.
+[ "$(block_state "$((X - 1))" "$Y" "$Z")" = "minecraft:stone" ] \
+    || fail "the stone control did not stay at the computer's left"
+load_program "$X" "$Z" "print(peripheral.getType('left'))"
+expect_lines "$X" "$Z" "nil" "getType on a stone neighbour beside a drive"
+# The artefact's presence method, read through peripheral.call: false empty, true once a floppy is
+# inserted (the jar's own `state=full`). This is the fail-capable proof of the drive's method.
+load_program "$X" "$Z" "print(peripheral.call('right','isDiskPresent'))"
+expect_lines "$X" "$Z" "false" "isDiskPresent with no floppy"
+ctl command "execute in minecraft:the_end run setblock $((X + 1)) $Y $Z ${DRIVE}[facing=north,state=full]" >/dev/null
+ctl wait 4 >/dev/null
+[ "$(block_state "$((X + 1))" "$Y" "$Z")" = "${DRIVE}[facing=north,state=full]" ] \
+    || fail "the floppy did not go in: $DRIVE is not at state=full"
+load_program "$X" "$Z" "print(peripheral.call('right','isDiskPresent'))"
+expect_lines "$X" "$Z" "true" "isDiskPresent after a floppy is inserted"
+echo "  $DRIVE: isDiskPresent false empty, true at state=full"
+
+echo "== P: the jar's speaker answers the key with only the artefact's getType =="
+# The artefact's blockstate carries only `facing`, so the provider needs no world read: it hands the
+# pure Speaker, whose one answer is its type. Its sound methods are blocked(lua-disk-media), and
+# getVolume/setVolume are not artefact methods at all (SpeakerPeripheral.class, javap).
+ctl command "execute in minecraft:the_end run setblock $((X + 1)) $Y $Z ${SPEAKER}[facing=north]" >/dev/null
+ctl wait 4 >/dev/null
+got_state=$(block_state "$((X + 1))" "$Y" "$Z")
+[ "$got_state" = "${SPEAKER}[facing=north]" ] \
+    || fail "$SPEAKER did not place at the computer's right (got '$got_state')"
+SPEAKER_EXPECTED="computercraft:sp|eaker"
+if [ "$SELFTEST" = "speaker" ]; then
+    echo "  selftest speaker: asserting the speaker side answers nil (must FAIL)"
+    SPEAKER_EXPECTED="nil"
+fi
+run_program "$X" "$Z" "print(peripheral.getType('right'))"
+expect_lines "$X" "$Z" "$SPEAKER_EXPECTED" "getType('right') on $SPEAKER"
+echo "  $SPEAKER answers the exact sixteen-column-wrapped type ($SPEAKER_EXPECTED)"
+# The differential: the plain stone neighbour on `left` is asserted to be there before the call, so
+# the nil cannot come from an empty side.
+[ "$(block_state "$((X - 1))" "$Y" "$Z")" = "minecraft:stone" ] \
+    || fail "the stone control did not stay at the computer's left"
+run_program "$X" "$Z" "print(peripheral.getType('left'))"
+expect_lines "$X" "$Z" "nil" "getType on a stone neighbour beside a speaker"
+# The artefact has no getVolume method (javap: SpeakerPeripheral exposes getType, playNote,
+# playSound, playAudio, stop). The call must be the program's unknown-method error, wrapped at the
+# computer's 16-column terminal, never a number as the superseded 0.2.6 package reported.
+run_program "$X" "$Z" "print(peripheral.call('right','getVolume'))"
+expect_lines "$X" "$Z" \
+    "error: line 1: a|ttempt to call a| nil value (meth|od 'getVolume' o|f computercraft:|speaker)" \
+    "getVolume is an unknown method on $SPEAKER"
+echo "  $SPEAKER: getVolume is an unknown-method error, not a number"
+
+echo "== Q: the jar's printer answers the key with only the artefact's getType =="
+# The artefact's blockstate carries `facing` x `top` x `bottom`, so the provider needs no world
+# read: it hands the pure Printer, whose one answer is its type. Every ink/paper/page method is
+# blocked(lua-item-surface); startPrint/getPaper are not artefact methods at all (javap + help).
+ctl command "execute in minecraft:the_end run setblock $((X + 1)) $Y $Z ${PRINTER}[bottom=false,facing=north,top=false]" >/dev/null
+ctl wait 4 >/dev/null
+got_state=$(block_state "$((X + 1))" "$Y" "$Z")
+[ "$got_state" = "${PRINTER}[bottom=false,facing=north,top=false]" ] \
+    || fail "$PRINTER did not place at the computer's right (got '$got_state')"
+PRINTER_EXPECTED="computercraft:pr|inter"
+if [ "$SELFTEST" = "printer" ]; then
+    echo "  selftest printer: asserting the printer side answers nil (must FAIL)"
+    PRINTER_EXPECTED="nil"
+fi
+run_program "$X" "$Z" "print(peripheral.getType('right'))"
+expect_lines "$X" "$Z" "$PRINTER_EXPECTED" "getType('right') on $PRINTER"
+echo "  $PRINTER answers the exact sixteen-column-wrapped type ($PRINTER_EXPECTED)"
+# The differential: the plain stone neighbour on `left` is asserted to be there before the call, so
+# the nil cannot come from an empty side.
+[ "$(block_state "$((X - 1))" "$Y" "$Z")" = "minecraft:stone" ] \
+    || fail "the stone control did not stay at the computer's left"
+run_program "$X" "$Z" "print(peripheral.getType('left'))"
+expect_lines "$X" "$Z" "nil" "getType on a stone neighbour beside a printer"
+# The jar's two tray booleans are real blockstate values: both accepted and read back in game.
+ctl command "execute in minecraft:the_end run setblock $((X + 1)) $Y $Z ${PRINTER}[bottom=true,facing=north,top=true]" >/dev/null
+ctl wait 4 >/dev/null
+[ "$(block_state "$((X + 1))" "$Y" "$Z")" = "${PRINTER}[bottom=true,facing=north,top=true]" ] \
+    || fail "the printer's top/bottom tray booleans were not accepted"
+echo "  $PRINTER: top=true,bottom=true accepted and read back"
+
+echo "== R: the jar's redstone relay answers the key with the artefact's getType =="
+# `javap -c -p RedstoneRelayPeripheral.class` returns the literal `redstone_relay` from getType();
+# the blockstate carries only `facing`, so the provider hands the pure Relay with no world read.
+# The ten inherited RedstoneMethods take a ComputerSide the shared handler is never told, so none
+# is carried; `getType` is answered by the wrapper's built-in exactly as in every prior slice.
+ctl command "execute in minecraft:the_end run setblock $((X + 1)) $Y $Z ${RELAY}[facing=north]" >/dev/null
+ctl wait 4 >/dev/null
+got_state=$(block_state "$((X + 1))" "$Y" "$Z")
+[ "$got_state" = "${RELAY}[facing=north]" ] \
+    || fail "$RELAY did not place at the computer's right (got '$got_state')"
+RELAY_EXPECTED="computercraft:re|dstone_relay"
+if [ "$SELFTEST" = "relay" ]; then
+    echo "  selftest relay: asserting the relay side answers nil (must FAIL)"
+    RELAY_EXPECTED="nil"
+fi
+run_program "$X" "$Z" "print(peripheral.getType('right'))"
+expect_lines "$X" "$Z" "$RELAY_EXPECTED" "getType('right') on $RELAY"
+echo "  $RELAY answers the exact sixteen-column-wrapped type ($RELAY_EXPECTED)"
+# The differential: the plain stone neighbour on `left` is asserted to be there, so the nil cannot
+# come from an empty side. It was placed in phase H and no phase has moved it since.
+[ "$(block_state "$((X - 1))" "$Y" "$Z")" = "minecraft:stone" ] \
+    || fail "the stone control did not stay at the computer's left"
+run_program "$X" "$Z" "print(peripheral.getType('left'))"
+expect_lines "$X" "$Z" "nil" "getType on a stone neighbour beside a relay"
+
+echo "== S: the jar's four modems answer the key with javap's getType literal =="
+# `javap -c -p ModemPeripheral.class` returns the literal `modem`; neither the wired nor the
+# wireless subclass overrides it, so all four blocks answer the one namespaced type. The one-block
+# terminal is 16 columns, so `computercraft:modem` is exactly `computercraft:mo|dem`.
+MODEM_EXPECTED="computercraft:mo|dem"
+if [ "$SELFTEST" = "modem" ]; then
+    echo "  selftest modem: asserting the modem side answers nil (must FAIL)"
+    MODEM_EXPECTED="nil"
+fi
+for modem in "$MODEM_WIRELESS_NORMAL" "$MODEM_WIRELESS_ADVANCED"; do
+    ctl command "execute in minecraft:the_end run setblock $((X + 1)) $Y $Z ${modem}[facing=north,on=false]" >/dev/null
+    ctl wait 4 >/dev/null
+    got_state=$(block_state "$((X + 1))" "$Y" "$Z")
+    [ "$got_state" = "${modem}[facing=north,on=false]" ] \
+        || fail "$modem did not place at the computer's right (got '$got_state')"
+    run_program "$X" "$Z" "print(peripheral.getType('right'))"
+    expect_lines "$X" "$Z" "$MODEM_EXPECTED" "getType('right') on $modem"
+    echo "  $modem answers the exact sixteen-column-wrapped type ($MODEM_EXPECTED)"
+    # `isWireless()` is the artefact's own honest answer (javap WirelessModemPeripheral): true
+    # for both wireless blocks. No channel method is carried (blocked(no-modem-network-events)).
+    run_program "$X" "$Z" "print(peripheral.call('right','isWireless'))"
+    expect_lines "$X" "$Z" "true" "isWireless on $modem"
+done
+# The wired modem and the cable answer the same type but isWireless() is false. The cable needs a
+# modem attached (the jar's `modem` property must not be `none`), as CableBlockEntity's
+# getPeripheral(Direction) does; an idle cable answers nothing.
+ctl command "execute in minecraft:the_end run setblock $((X + 1)) $Y $Z ${MODEM_WIRED_FULL}[modem=false,peripheral=false]" >/dev/null
+ctl wait 4 >/dev/null
+[ "$(block_state "$((X + 1))" "$Y" "$Z")" = "${MODEM_WIRED_FULL}[modem=false,peripheral=false]" ] \
+    || fail "$MODEM_WIRED_FULL did not place at the computer's right"
+run_program "$X" "$Z" "print(peripheral.getType('right'))"
+expect_lines "$X" "$Z" "$MODEM_EXPECTED" "getType('right') on $MODEM_WIRED_FULL"
+run_program "$X" "$Z" "print(peripheral.call('right','isWireless'))"
+expect_lines "$X" "$Z" "false" "isWireless on $MODEM_WIRED_FULL"
+ctl command "execute in minecraft:the_end run setblock $((X + 1)) $Y $Z ${CABLE}[cable=true,modem=north_on]" >/dev/null
+ctl wait 4 >/dev/null
+[ "$(block_state "$((X + 1))" "$Y" "$Z")" = "${CABLE}[cable=true,modem=north_on]" ] \
+    || fail "$CABLE did not place at the computer's right with a modem attached"
+run_program "$X" "$Z" "print(peripheral.getType('right'))"
+expect_lines "$X" "$Z" "$MODEM_EXPECTED" "getType('right') on $CABLE"
+run_program "$X" "$Z" "print(peripheral.call('right','isWireless'))"
+expect_lines "$X" "$Z" "false" "isWireless on $CABLE"
+ctl command "execute in minecraft:the_end run setblock $((X + 1)) $Y $Z ${CABLE}[cable=true,modem=none]" >/dev/null
+ctl wait 4 >/dev/null
+run_program "$X" "$Z" "print(peripheral.getType('right'))"
+expect_lines "$X" "$Z" "nil" "an idle cable without an attached modem answers nil"
+# The differential: the plain stone neighbour on `left` was placed in phase H and never moved.
+[ "$(block_state "$((X - 1))" "$Y" "$Z")" = "minecraft:stone" ] \
+    || fail "the stone control did not stay at the computer's left"
+run_program "$X" "$Z" "print(peripheral.getType('left'))"
+expect_lines "$X" "$Z" "nil" "getType on a stone neighbour beside a modem"
+
+echo "== T: the modem network — one computer transmits, a second hears, a third does not =="
+# 0.2.11 (slice 11). Three computers stand on the arena floor:
+#   S  the transmitter at 209,102,-6  — a wireless modem on its RIGHT (east), facing north;
+#   R  the receiver    at 213,102,-6  — a wireless modem on its LEFT  (west), four blocks away;
+#   N  the third one   at 209,102,-11 — a wireless modem on its RIGHT (east), a channel away.
+# A computer facing north looks out of its screen to the north, so its right is east. The
+# receiver's own right is east at 206, so its modem sits on the *left* (205) to face the sender.
+# The sender keeps its own side of the arenas: 200..206 and z=-2..2 are where the slices before
+# this one (H..S) send and read, so the network's three computers stand clear of them.
+TBX=209; TBZ=-6; RX=213; RZ=-6; NX=209; NZ=-11
+CHANNEL=65536
+# The exact line the receiver shows: the artefact's `modem_message` arguments, tab-separated,
+# wrapped at the one-block terminal's 16 columns. `print` inserts no spaces, so `jq` reads the
+# tabs as JSON `\t`. The reply channel `modemsend` names is the channel + 1.
+READ_EXPECTED=$(printf 'modem_message\t65|536\t65537\thello\t|3.0')
+BOOT_EXPECTED="CraftOS 1.9|no ROM: see|/computercraft"
+# `SELFTEST=1` inverts the RECEIVE assertion: the receiver must hold the artefact's line
+# (default), and must show only its boot lines when inverted — nothing to receive.
+RECEIVED_EXPECTED="READY|$READ_EXPECTED"
+THIRD_EXPECTED="$BOOT_EXPECTED"
+if [ "$SELFTEST" = 1 ]; then
+    echo "  selftest 1: asserting the receiver received NOTHING (must FAIL)"
+    RECEIVED_EXPECTED="$BOOT_EXPECTED"
+fi
+# Clear the modem leg's three columns (the loot phase left blocks around) and place the family.
+for spec in "209 -6" "213 -6" "209 -11"; do
+    set -- $spec
+    ctl command "execute in minecraft:the_end run fill $1 101 $2 $1 107 $2 minecraft:air" >/dev/null
+done
+ctl command "execute in minecraft:the_end run setblock $TBX $Y $TBZ ${NORMAL}[facing=north,state=off]" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $((TBX + 1)) $Y $TBZ ${MODEM_WIRELESS_NORMAL}[facing=east,on=false]" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $RX $Y $RZ ${NORMAL}[facing=north,state=off]" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $((RX - 1)) $Y $RZ ${MODEM_WIRELESS_NORMAL}[facing=west,on=false]" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $NX $Y $NZ ${NORMAL}[facing=north,state=off]" >/dev/null
+ctl command "execute in minecraft:the_end run setblock $((NX + 1)) $Y $NZ ${MODEM_WIRELESS_NORMAL}[facing=east,on=false]" >/dev/null
+ctl wait 8 >/dev/null
+for pair in "$TBX:$TBZ" "$RX:$RZ" "$NX:$NZ"; do
+    [ "$(block_state "${pair%%:*}" "$Y" "${pair##*:}")" = "${NORMAL}[facing=north,state=on]" ] \
+        || fail "a modem-network computer at ${pair%%:*},${pair##*:} did not place and boot (got '$(block_state "${pair%%:*}" "$Y" "${pair##*:}")')"
+done
+[ "$(block_state $((TBX + 1)) "$Y" "$TBZ")" = "${MODEM_WIRELESS_NORMAL}[facing=east,on=false]" ] \
+    || fail "the sender's wireless modem did not place (got '$(block_state $((TBX + 1)) "$Y" "$TBZ")')"
+[ "$(block_state $((RX - 1)) "$Y" "$RZ")" = "${MODEM_WIRELESS_NORMAL}[facing=west,on=false]" ] \
+    || fail "the receiver's wireless modem did not place (got '$(block_state $((RX - 1)) "$Y" "$RZ")')"
+echo "  three computers booted; wireless modems at 210,102,-6 (sender right) and 212,102,-6 (receiver left), 210,102,-11 (third)"
+
+# The receiver opens the channel its own modem faces the sender on (`left`), then confirms it.
+open_reply=$(reply "/computercraft modemopen $RX $Y $RZ $CHANNEL")
+case "$open_reply" in
+    "Modem channel $CHANNEL opened; open: [$CHANNEL].") echo "  receiver opened $CHANNEL: $open_reply" ;;
+    *) fail "the receiver did not open channel $CHANNEL: $open_reply" ;;
+esac
+run_program "$RX" "$RZ" "print(peripheral.call('left','isOpen',$CHANNEL))"
+expect_lines "$RX" "$RZ" "true" "isOpen(left,$CHANNEL) on the receiver"
+# The receiver goes back to a one-line program, so what it shows after the packet is the packet.
+run_program "$RX" "$RZ" 'print("READY")'
+expect_lines "$RX" "$RZ" "READY" "receiver terminal cleared to READY"
+
+# `reply` answers the first chat line of the newest message: a vanilla `fill`/`setblock` answer
+# can arrive between, so the packet's answer is read by its own shape.
+# The packet's own answer is read by its shape: /computercraft screen and a program's `run`
+# also answer in chat, and a plain "newest line" would pick whichever arrived last.
+send_reply=""
+ctl wait 2 >/dev/null
+ctl chat "/computercraft modemsend $TBX $Y $TBZ right $CHANNEL hello" >/dev/null
+for _ in $(seq 1 10); do
+    ctl wait 2 >/dev/null
+    got=$(ctl messages 6 | jq -r '.chat[]' | grep -m1 -E 'Packet sent on channel|No computercraft modem' || true)
+    if [ -n "$got" ]; then send_reply=$got; break; fi
+done
+case "$send_reply" in
+    "Packet sent on channel $CHANNEL: 1 receiver(s): $TBX,$Y,$TBZ"*|"Packet sent on channel $CHANNEL: 2 receiver(s):"*)
+        fail "the packet reached the sender's own computer: $send_reply" ;;
+    "Packet sent on channel $CHANNEL: 1 receiver(s): $RX,$Y,$RZ"*) echo "  modemsend: $send_reply" ;;
+    *) fail "modemsend did not report exactly the receiver six blocks away: $send_reply" ;;
+esac
+# The receiver's terminal shows the artefact's `modem_message` line under its own READY line:
+# channel, reply channel, the message and the distance the packet travelled, wrapped at the
+# one-block terminal's 16 columns. The line is drawn from the packet the router delivered; the
+# router found the receiver through the modem's mirrored channel set.
+expect_lines "$RX" "$RZ" "$RECEIVED_EXPECTED" "the receiver's modem_message line"
+# The differential that proves the router read the receiver's channel: with the same three
+# computers and the same packet, the command names exactly the receiver and nobody else.
+case "$send_reply" in
+    *"1 receiver(s): $RX,$Y,$RZ at "*) echo "  the router read exactly the receiver's channel" ;;
+    *) fail "the router did not name exactly the receiver: $send_reply" ;;
+esac
+# The third computer holds another channel, so it heard nothing: its terminal is its boot lines.
+expect_lines "$NX" "$NZ" "$THIRD_EXPECTED" "the third computer on another channel"
+# The receiver's channel list holds only the one it opened.
+run_program "$RX" "$RZ" "print(peripheral.call('left','isOpen',$((CHANNEL + 1))))"
+expect_lines "$RX" "$RZ" "false" "the receiver did not open the next channel"
+
+echo "== U: the channel methods (open/close via the command, isOpen via the peripheral) =="
+close_reply=$(reply "/computercraft modemclose $RX $Y $RZ $CHANNEL")
+case "$close_reply" in
+    "Modem channel $CHANNEL closed; open: [].") echo "  receiver closed $CHANNEL: $close_reply" ;;
+    *) fail "the receiver did not close channel $CHANNEL: $close_reply" ;;
+esac
+run_program "$RX" "$RZ" "print(peripheral.call('left','isOpen',$CHANNEL))"
+expect_lines "$RX" "$RZ" "false" "isOpen(left,$CHANNEL) after modemclose"
+# A reserved channel is the artefact's own refusal, in game.
+reserved=$(reply "/computercraft modemopen $RX $Y $RZ 0")
+case "$reserved" in
+    "Invalid channel number") echo "  channel 0 refused: $reserved" ;;
+    *) fail "channel 0 was not refused with the artefact's message: $reserved" ;;
+esac
+# And a closed channel hears nothing: the same send now reports silence.
+# A closed channel hears nothing: with its channel closed the receiver no longer hears, and
+# the third computer never held this channel either, so the packet reaches nobody. The assertion
+# can fail: while the receiver held the channel, the same send named it (above).
+silent_reply=""
+ctl chat "/computercraft modemsend $TBX $Y $TBZ right $CHANNEL hello" >/dev/null
+for _ in $(seq 1 10); do
+    ctl wait 2 >/dev/null
+    got=$(ctl messages 6 | jq -r '.chat[]' | grep -m1 -E 'Packet sent on channel|No computercraft modem' || true)
+    if [ -n "$got" ]; then silent_reply=$got; break; fi
+done
+sr_expected="Packet sent on channel $CHANNEL: no receivers"
+reason=${silent_reply#"$sr_expected"}
+case "$reason" in
+    " (modems beside it: computercraft:wireless_modem_normal)."|" (no modem beside the computer).")
+        echo "  after modemclose: $silent_reply" ;;
+    *) fail "a closed channel still received the packet: $silent_reply" ;;
+esac
+
+
+echo "== V: the event queue — a suspended program hears the modem network =="
+# 0.2.12 (slice 12). The receiver (channel reopened) runs a program that pulls
+# modem_message and prints its channel and message. It must suspend — printing nothing —
+# until the sender transmits, then resume on the next tick. The router enqueues the event
+# instead of writing the 0.2.11 line while a program is waiting.
+EVENT_EXPECTED=$(printf '65536\thello')
+if [ "$SELFTEST" = event ]; then
+    echo "  selftest event: asserting the receiver prints the wrong message (must FAIL)"
+    EVENT_EXPECTED=$(printf '65536\tgoodbye')
+fi
+open_reply=$(reply "/computercraft modemopen $RX $Y $RZ $CHANNEL")
+case "$open_reply" in
+    "Modem channel $CHANNEL opened; open: [$CHANNEL].") echo "  receiver reopened $CHANNEL: $open_reply" ;;
+    *) fail "the receiver did not reopen channel $CHANNEL: $open_reply" ;;
+esac
+run_program "$RX" "$RZ" "local t,c,r,m = os.pullEvent('modem_message') print(c, m)"
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "" "the suspended receiver prints nothing yet"
+[ "$(screen_field running "$RX" "$RZ")" = "true" ] \
+    || fail "the suspended receiver did not report running"
+echo "  receiver suspended at os.pullEvent('modem_message') with an empty terminal"
+ctl chat "/computercraft modemsend $TBX $Y $TBZ right $CHANNEL hello" >/dev/null
+# Poll the receiver's screen, not the chat: the router's reply can lag the send by more
+# than a few polls (it scans the wireless radius), and a stale "no receivers" line from
+# phase U still sits in the last chat lines. The resumed print is the assertion.
+resumed=""
+for _ in $(seq 1 40); do
+    ctl wait 4 >/dev/null
+    resumed=$(screen_lines "$RX" "$RZ")
+    [ -n "$resumed" ] && break
+done
+send_reply=$(ctl messages 6 | jq -r '.chat[]' | grep -m1 -E 'Packet sent on channel' || true)
+echo "  modemsend: $send_reply (receiver screen after the send: $resumed)"
+expect_lines "$RX" "$RZ" "$EVENT_EXPECTED" "the resumed receiver's pullEvent print"
+expect_lines "$NX" "$NZ" "$BOOT_EXPECTED" "the third computer heard no event (still boot lines)"
+
 echo "== G: a computer placed by hand faces the player (the block moment) =="
 # `state_for_placement` is a block moment, so `/setblock` never exercises it: the item has to be
 # placed by a player. The expected facing is `runtime::facing_for_placement`'s own table (yaw 0 =
@@ -402,4 +858,4 @@ hand_place() { # hand_place BLOCK BX BZ PX PZ YAW WANT
 hand_place "$ADVANCED" 200 -2 200.5 -3.5 0 north
 hand_place "$COMMAND" 203 -2 204.5 -1.5 90 east
 
-echo "PASS: all three computers (normal, advanced, command) exist and place with the jar's state property (blinking accepted, dancing refused), each boots its own terminal, a program loaded into the advanced one left the other two unchanged, the readout names the block and position it read, all three recipes crafted in a table with their ingredients consumed while the advanced pattern with a stone instead of gold made nothing, each block broke and dropped exactly one of itself, a stone block answered that there is no computer, an unregistered id was refused, a powered-off computer ran nothing through a load and ten ticks before power-on ran the loaded program, a computer facing north called peripheral.call('right','getType'), getNames('right'), echo and add on the harness block beside it through computercraft:peripheral and printed computercraft:harness, add echo, hi and 5 while the same calls on a plain stone neighbour and on the air above printed nil and a method the harness does not have raised an error, and a computer placed by hand from two different yaws faced the player both times"
+echo "PASS: (0.2.12) on three computers with wireless modems, the receiver opened channel 65536, read isOpen(left,65536) true, and after one /computercraft modemsend showed the artefact's modem_message line (channel, reply channel, message, distance) under its own READY line while a third computer a channel away kept exactly its boot lines; modemclose turned isOpen false, channel 0 was refused with the artefact's Invalid channel number, and the same send then reported no receivers; and all three computers (normal, advanced, command) exist and place with the jar's state property (blinking accepted, dancing refused), each boots its own terminal, a program loaded into the advanced one left the other two unchanged, the readout names the block and position it read, all sixteen carried recipes (three computers, two monitors, a disk drive, a floppy, a speaker, a printer, four modem blocks, the wired-modem item, both of its full conversions and the revisited redstone relay) crafted in a table with their ingredients consumed while the advanced pattern with a stone instead of gold made nothing, each block broke and dropped exactly one of itself, a stone block answered that there is no computer, an unregistered id was refused, a powered-off computer ran nothing through a load and ten ticks before power-on ran the loaded program, a computer facing north called peripheral.call('right','getType'), getNames('right'), echo and add on the harness block beside it through computercraft:peripheral and printed computercraft:harness, add echo, hi and 5 while the same calls on a plain stone neighbour and on the air above printed nil and a method the harness does not have raised an error, both of the jar's monitor blocks placed beside the computer, reported the exact sixteen-column-wrapped computercraft:mo|nitor type and left a plain stone neighbour answering exactly nil, both monitor recipes crafted (one normal and four advanced) with their ingredients consumed, each monitor dropped itself, a computer placed by hand from two different yaws faced the player both times, the jar's disk drive placed beside the computer and reported the exact sixteen-column-wrapped computercraft:dr|ive type while a stone neighbour answered exactly nil, and peripheral.call('right','isDiskPresent') read false empty and true at the jar's state=full (a floppy inserted), the jar's speaker placed beside the computer and reported the exact sixteen-column-wrapped computercraft:sp|eaker type while a stone neighbour answered exactly nil, and peripheral.call('right','getVolume') reported the artefact's real unknown-method error rather than a number, the jar's printer placed beside the computer and reported the exact sixteen-column-wrapped computercraft:pr|inter type while a stone neighbour answered exactly nil, and its top/bottom tray booleans were accepted and read back, and the jar's redstone relay placed beside the computer at facing=north and reported the exact sixteen-column-wrapped computercraft:re|dstone_relay type from javap's own getType literal while a plain stone neighbour on the left answered exactly nil, and the jar's four modem blocks placed beside the computer and reported the exact sixteen-column-wrapped computercraft:mo|dem type from ModemPeripheral.getType()'s own literal, with isWireless true for both wireless modems and false for the wired modem and a cable with a modem attached, an idle cable with modem=none answering nil, and a plain stone neighbour on the left answering exactly nil, and at 0.2.12 a receiver program suspended at os.pullEvent('modem_message') with an empty terminal resumed on the next tick after modemsend and printed exactly 65536<TAB>hello while the third computer kept exactly its boot lines"

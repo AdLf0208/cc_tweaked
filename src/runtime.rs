@@ -198,6 +198,44 @@ pub fn run_with(
     terminal: &mut Terminal,
     world: &mut dyn World,
 ) -> Result<(), LuaError> {
+    match run_events_with(program, terminal, world, &[])? {
+        Outcome::Done | Outcome::Awaiting { .. } => Ok(()),
+    }
+}
+
+/// How a run that may pull events stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The chunk ran to its end (or its `return`).
+    Done,
+    /// The chunk suspended at an `os.pullEvent` with no matching event queued: `filter` is
+    /// the event it asked for (`None` for any event) and `cursor` is where the queue scan
+    /// stopped — the place a later matching event must stand past for the run to resume.
+    Awaiting {
+        /// The event name asked for, or `None` for any event.
+        filter: Option<String>,
+        /// The queue position the suspended scan started from.
+        cursor: usize,
+    },
+}
+
+/// Runs `program` against the queued `events`, suspending at an `os.pullEvent` no queued
+/// event answers.
+///
+/// The continuation is deterministic replay: the queue is the program's only stateful
+/// input and the interpreter has no time, no randomness and no world writes of its own, so
+/// re-running the chunk with the same event prefix reaches the same suspended call with the
+/// same scopes. The caller keeps the queue, and only re-runs a suspended program when
+/// [`crate::events::ready_to_run`] says a matching event arrived since it suspended.
+///
+/// # Errors
+/// A syntax error in the chunk, or a runtime error the program raised.
+pub fn run_events_with(
+    program: &str,
+    terminal: &mut Terminal,
+    world: &mut dyn World,
+    events: &[crate::events::Event],
+) -> Result<Outcome, LuaError> {
     let tokens = lex(program)?;
     let chunk = Parser::new(tokens).parse_chunk()?;
     let mut machine = Machine {
@@ -206,8 +244,17 @@ pub fn run_with(
         scopes: vec![BTreeMap::new()],
         steps: 0,
         line: 1,
+        events,
+        cursor: 0,
     };
-    machine.run(&chunk)
+    match machine.run(&chunk) {
+        Ok(()) => Ok(Outcome::Done),
+        Err(Abort::Suspend(filter)) => Ok(Outcome::Awaiting {
+            filter,
+            cursor: machine.cursor,
+        }),
+        Err(Abort::Error(error)) => Err(error),
+    }
 }
 
 // ---------------------------------------------------------------- tokens
@@ -1070,33 +1117,50 @@ fn format_number(value: f64) -> String {
     format!("{value}")
 }
 
+/// How an evaluation stops early: a Lua error, or a suspension at `os.pullEvent`.
+enum Abort {
+    Error(LuaError),
+    Suspend(Option<String>),
+}
+
+impl From<LuaError> for Abort {
+    fn from(error: LuaError) -> Self {
+        Self::Error(error)
+    }
+}
+
+type FlowResult<T> = Result<T, Abort>;
+
 struct Machine<'a> {
     terminal: &'a mut Terminal,
     world: &'a mut dyn World,
     scopes: Vec<BTreeMap<String, Value>>,
     steps: u32,
     line: usize,
+    events: &'a [crate::events::Event],
+    cursor: usize,
 }
 
 impl Machine<'_> {
-    fn tick(&mut self) -> Result<(), LuaError> {
+    fn tick(&mut self) -> FlowResult<()> {
         self.steps = self.steps.saturating_add(1);
         if self.steps > RUN_STEP_LIMIT {
             return Err(LuaError::runtime(
                 self.line,
                 format!("too long running (the subset stops after {RUN_STEP_LIMIT} steps)"),
-            ));
+            )
+            .into());
         }
         Ok(())
     }
 
-    fn run(&mut self, chunk: &[Stmt]) -> Result<(), LuaError> {
+    fn run(&mut self, chunk: &[Stmt]) -> FlowResult<()> {
         self.exec_block(chunk).map(|_returned| ())
     }
 
     /// Runs statements in the current scope; `true` when one of them ended the
     /// chunk (`return`).
-    fn exec_block(&mut self, chunk: &[Stmt]) -> Result<bool, LuaError> {
+    fn exec_block(&mut self, chunk: &[Stmt]) -> FlowResult<bool> {
         for statement in chunk {
             if self.execute(statement)? {
                 return Ok(true);
@@ -1106,15 +1170,28 @@ impl Machine<'_> {
     }
 
     /// Runs one statement; `true` when it ended the chunk (`return`).
-    fn execute(&mut self, statement: &Stmt) -> Result<bool, LuaError> {
+    fn execute(&mut self, statement: &Stmt) -> FlowResult<bool> {
         self.tick()?;
         match statement {
             Stmt::Local { names, values } => {
+                // Lua's explist: only the last expression expands a call's multiple
+                // returns, which is how `local t,c,r,m = os.pullEvent(...)` binds.
+                let mut resolved: Vec<Value> = Vec::new();
+                for (index, expression) in values.iter().enumerate() {
+                    if index + 1 == values.len()
+                        && let Expr::Call { callee, args } = expression
+                    {
+                        let mut arguments = Vec::with_capacity(args.len());
+                        for argument in args {
+                            arguments.push(self.evaluate(argument)?);
+                        }
+                        resolved.extend(self.invoke_multi(callee, &arguments)?);
+                        continue;
+                    }
+                    resolved.push(self.evaluate(expression)?);
+                }
                 for (index, name) in names.iter().enumerate() {
-                    let value = match values.get(index) {
-                        Some(expression) => self.evaluate(expression)?,
-                        None => Value::Nil,
-                    };
+                    let value = resolved.get(index).cloned().unwrap_or(Value::Nil);
                     if let Some(scope) = self.scopes.last_mut() {
                         scope.insert(name.clone(), value);
                     }
@@ -1129,7 +1206,7 @@ impl Machine<'_> {
                 for argument in args {
                     values.push(self.evaluate(argument)?);
                 }
-                self.invoke(name, &values)?;
+                self.invoke_multi(name, &values)?;
             }
             Stmt::If {
                 branches,
@@ -1170,7 +1247,7 @@ impl Machine<'_> {
                     None => 1.0,
                 };
                 if step == 0.0 {
-                    return Err(LuaError::runtime(self.line, "'for' step is zero"));
+                    return Err(LuaError::runtime(self.line, "'for' step is zero").into());
                 }
                 self.scopes.push(BTreeMap::new());
                 let mut value = start;
@@ -1194,7 +1271,7 @@ impl Machine<'_> {
     }
 
     /// Runs a nested block in its own scope; `true` when it ended with `return`.
-    fn run_body(&mut self, body: &[Stmt]) -> Result<bool, LuaError> {
+    fn run_body(&mut self, body: &[Stmt]) -> FlowResult<bool> {
         self.scopes.push(BTreeMap::new());
         let result = self.exec_block(body);
         self.scopes.pop();
@@ -1220,6 +1297,35 @@ impl Machine<'_> {
             }
         }
         Value::Nil
+    }
+
+    /// Calls a global and keeps every value it answers: `os.pullEvent` answers its event
+    /// name plus the event's arguments, and suspends the run when no queued event matches.
+    fn invoke_multi(&mut self, callee: &str, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        if callee == "os.pullEvent" {
+            let filter = match arguments.first() {
+                None => None,
+                Some(Value::Str(text)) => Some(text.clone()),
+                Some(other) => {
+                    return Err(LuaError::runtime(
+                        self.line,
+                        format!(
+                            "bad argument #1 to 'os.pullEvent' (string expected, got {})",
+                            other.type_name()
+                        ),
+                    )
+                    .into());
+                }
+            };
+            return match crate::events::pull(self.events, self.cursor, filter.as_deref()) {
+                Some((next, event)) => {
+                    self.cursor = next;
+                    Ok(event.values())
+                }
+                None => Err(Abort::Suspend(filter)),
+            };
+        }
+        Ok(vec![self.invoke(callee, arguments)?])
     }
 
     /// Calls a global: `print`, or one of the three peripheral builtins, which the world answers.
@@ -1327,7 +1433,7 @@ impl Machine<'_> {
         }
     }
 
-    fn evaluate(&mut self, expression: &Expr) -> Result<Value, LuaError> {
+    fn evaluate(&mut self, expression: &Expr) -> FlowResult<Value> {
         self.tick()?;
         match expression {
             Expr::Nil => Ok(Value::Nil),
@@ -1345,7 +1451,8 @@ impl Machine<'_> {
                 other => Err(LuaError::runtime(
                     self.line,
                     format!("attempt to get length of a {} value", other.type_name()),
-                )),
+                )
+                .into()),
             },
             Expr::Binary {
                 operator,
@@ -1357,12 +1464,18 @@ impl Machine<'_> {
                 for argument in args {
                     values.push(self.evaluate(argument)?);
                 }
-                self.invoke(callee, &values)
+                // In a single-value context a call answers its first value (Lua's rule
+                // for every explist slot but the last).
+                Ok(self
+                    .invoke_multi(callee, &values)?
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Nil))
             }
         }
     }
 
-    fn binary(&mut self, operator: Operator, left: &Expr, right: &Expr) -> Result<Value, LuaError> {
+    fn binary(&mut self, operator: Operator, left: &Expr, right: &Expr) -> FlowResult<Value> {
         if operator == Operator::And {
             let value = self.evaluate(left)?;
             return if value.truthy() {
@@ -1406,7 +1519,8 @@ impl Machine<'_> {
                                 format!(
                                     "string is too long (the subset stops at {MAX_STRING_BYTES} bytes)"
                                 ),
-                            ));
+                            )
+                            .into());
                         }
                         Ok(Value::Str(left + &right))
                     }
@@ -1415,7 +1529,8 @@ impl Machine<'_> {
                         Err(LuaError::runtime(
                             self.line,
                             format!("attempt to concatenate a {} value", bad.type_name()),
-                        ))
+                        )
+                        .into())
                     }
                 }
             }
@@ -1879,5 +1994,74 @@ mod tests {
             matches!(&error, LuaError::Runtime { message, .. } if message.contains("nil value")),
             "unexpected error: {error}"
         );
+    }
+
+    fn events_run(program: &str, events: &[crate::events::Event]) -> (Outcome, Vec<String>) {
+        let mut terminal = Terminal::new(51, 19);
+        let outcome = run_events_with(program, &mut terminal, &mut NoPeripherals, events)
+            .expect("the program runs or suspends");
+        (outcome, terminal.lines().to_vec())
+    }
+
+    #[test]
+    fn pull_event_with_no_matching_event_suspends_and_prints_nothing_more() {
+        let (outcome, lines) = events_run(
+            "print(\"before\") local t,c,r,m = os.pullEvent('modem_message') print(c, m)",
+            &[],
+        );
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+            }
+        );
+        assert_eq!(lines, ["before"]);
+    }
+
+    #[test]
+    fn pull_event_delivers_the_modem_message_as_a_multiple_return() {
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(
+            "local t,c,r,m = os.pullEvent('modem_message') print(c, m)",
+            &events,
+        );
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["65536\thello"]);
+    }
+
+    #[test]
+    fn replay_reaches_the_same_suspension_with_the_same_prefix() {
+        let program =
+            "print(\"before\") local t,c = os.pullEvent('modem_message') print(\"got\", c)";
+        let first = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &first);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["before", "got\t65536"]);
+        // A second pull with no second event suspends again at the same prefix, once.
+        let program = "print(\"before\") local t,c = os.pullEvent('modem_message') local t2,c2 = os.pullEvent('modem_message') print(c2)";
+        let (outcome, lines) = events_run(program, &first);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 1,
+            }
+        );
+        assert_eq!(lines, ["before"]);
+    }
+
+    #[test]
+    fn pull_event_without_a_filter_takes_the_next_event() {
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run("local e = os.pullEvent() print(e)", &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["modem_message"]);
     }
 }
