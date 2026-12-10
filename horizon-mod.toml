@@ -26,9 +26,11 @@ name = "CC: Tweaked"
 # 0.2.14 is rednet: persistent per-computer ids (os.getComputerID, allocated from the world
 # counter file into the computer's saved compound), rednet.open/close/isOpen/send/broadcast/
 # receive/host/unhost/lookup over the modem network and the event queue, and lookup answering
-# a table of hosting ids.
+# a table of hosting ids. 0.2.15 is timers: os.startTimer/os.cancelTimer and the timer event
+# (plus os.setAlarm/cancelAlarm and the alarm event) on the event queue, with timed
+# rednet.receive/rednet.lookup forms answering nil at their timeout.
 # The registry entry, the file name and the release must agree.
-version = "0.2.14"
+version = "0.2.15"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -89,9 +91,13 @@ rednet.open/close/isOpen track the modem sides a program opens, rednet.send/broa
 a rednet_message event (sender id, message, protocol) to addressed or listening peers in modem
 range and rednet.receive suspends on the queue for it, and rednet.host/unhost/lookup register
 and find protocol hosts (lookup with no hostname answering one table of ids, a recorded
-deviation from the artefact's unpacked multiple returns). A timed receive is not carried
-(the subset has no timers), the wire-level DNS packet dance is replaced by the same scan the
-modem router uses, and a replayed run's send is deduped by a saved key so it never delivers twice.
+deviation from the artefact's unpacked multiple returns); the wire-level DNS packet dance is
+replaced by the same scan the modem router uses, and a replayed run's send is deduped by a saved
+key so it never delivers twice. At 0.2.15 timers work: os.startTimer/os.cancelTimer deliver the
+timer event (and os.setAlarm/cancelAlarm the alarm event) on the same queue, with deadlines kept
+as remaining ticks in the computer's saved compound so a suspended program resumes by the same
+deterministic replay, and the timed rednet.receive/rednet.lookup forms answer nil when their
+timeout fires instead of suspending forever.
 The ROM, functions/coroutines and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types

@@ -34,6 +34,7 @@ pub mod relay;
 pub mod runtime;
 pub mod screen;
 pub mod speaker;
+pub mod timers;
 
 /// The computer's block entity's type, declared in code: the client sees this id, as it did
 /// upstream. One type covers the whole family (`family::PATHS`).
@@ -74,6 +75,9 @@ struct Computer {
     waiting: Option<Option<String>>,
     /// Where the suspended scan stopped: a matching event at or after here resumes it.
     wait_cursor: usize,
+    /// A timed wait's own timer id (`rednet.receive`/`lookup` with a timeout):
+    /// the run also resumes when that timer's event arrives.
+    wait_timer: Option<i64>,
     /// This computer's persistent rednet id ([`os.getComputerID`]), allocated
     /// once from the world counter file and kept in the saved compound, so it
     /// survives a relaunch. `None` until its first powered tick allocates one.
@@ -85,6 +89,9 @@ struct Computer {
     /// Dedup keys of rednet sends this computer already made, so a replayed
     /// run does not deliver the same send twice.
     rednet_sent: Vec<String>,
+    /// This invocation's timers and alarms ([`timers::Timers`]): pending
+    /// remainders in ticks, started/cancelled ids for replay, next ids.
+    timers: timers::Timers,
 }
 
 impl Computer {
@@ -98,10 +105,12 @@ impl Computer {
             events: Vec::new(),
             waiting: None,
             wait_cursor: 0,
+            wait_timer: None,
             id: None,
             rednet_open: Vec::new(),
             rednet_hosts: Vec::new(),
             rednet_sent: Vec::new(),
+            timers: timers::Timers::default(),
         }
     }
 
@@ -142,6 +151,10 @@ impl Computer {
             Some(Tag::Int(value)) => (*value).max(0) as usize,
             _ => 0,
         };
+        let wait_timer = match nbt.get(&"WaitTimer".into()) {
+            Some(Tag::Int(value)) if *value >= 0 => Some(i64::from(*value)),
+            _ => None,
+        };
         let id = match nbt.get(&"ComputerId".into()) {
             Some(Tag::Int(value)) if *value >= 0 => Some(i64::from(*value)),
             _ => None,
@@ -172,6 +185,55 @@ impl Computer {
                 .collect(),
             _ => Vec::new(),
         };
+        let int_list = |name: &str| match nbt.get(&name.into()) {
+            Some(Tag::List(entries)) => entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Tag::Int(value) => Some(i64::from(*value)),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut timers = timers::Timers::default();
+        timers.pending = match nbt.get(&"TimersPending".into()) {
+            Some(Tag::List(entries)) => entries
+                .iter()
+                .filter_map(|entry| {
+                    let Tag::Compound(saved) = entry else {
+                        return None;
+                    };
+                    let id = match saved.get(&"I".into()) {
+                        Some(Tag::Int(value)) => i64::from(*value),
+                        _ => return None,
+                    };
+                    let left = match saved.get(&"L".into()) {
+                        Some(Tag::Long(value)) => (*value).max(0),
+                        _ => return None,
+                    };
+                    let alarm = matches!(saved.get(&"A".into()), Some(Tag::Byte(1)));
+                    #[allow(clippy::cast_sign_loss)]
+                    Some(timers::Pending {
+                        id,
+                        left: left as u64,
+                        alarm,
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        timers.started = int_list("TimersStarted");
+        timers.cancelled = int_list("TimersCancelled");
+        timers.next_timer = match nbt.get(&"TimersNext".into()) {
+            Some(Tag::Int(value)) => i64::from(*value).max(0),
+            _ => 0,
+        };
+        timers.alarms_started = int_list("AlarmsStarted");
+        timers.alarms_cancelled = int_list("AlarmsCancelled");
+        timers.next_alarm = match nbt.get(&"AlarmsNext".into()) {
+            Some(Tag::Int(value)) => i64::from(*value).max(0),
+            _ => 0,
+        };
         Self {
             program,
             buffer,
@@ -180,10 +242,12 @@ impl Computer {
             events,
             waiting,
             wait_cursor,
+            wait_timer,
             id,
             rednet_open: string_list("RednetOpen"),
             rednet_hosts,
             rednet_sent: string_list("RednetSent"),
+            timers,
         }
     }
 
@@ -217,6 +281,17 @@ impl Computer {
             "WaitCursor".into(),
             Tag::Int(i32::try_from(self.wait_cursor).unwrap_or(i32::MAX)),
         );
+        match self.wait_timer {
+            Some(id) => {
+                nbt.insert(
+                    "WaitTimer".into(),
+                    Tag::Int(i32::try_from(id).unwrap_or(i32::MAX)),
+                );
+            }
+            None => {
+                nbt.remove(&"WaitTimer".into());
+            }
+        }
         match self.id {
             Some(id) => {
                 nbt.insert(
@@ -251,6 +326,51 @@ impl Computer {
                     })
                     .collect(),
             ),
+        );
+        let ints = |values: &[i64]| {
+            Tag::List(
+                values
+                    .iter()
+                    .map(|value| Tag::Int(i32::try_from(*value).unwrap_or(i32::MAX)))
+                    .collect(),
+            )
+        };
+        nbt.insert(
+            "TimersPending".into(),
+            Tag::List(
+                self.timers
+                    .pending
+                    .iter()
+                    .map(|entry| {
+                        let mut saved = Compound::new();
+                        saved.insert(
+                            "I".into(),
+                            Tag::Int(i32::try_from(entry.id).unwrap_or(i32::MAX)),
+                        );
+                        saved.insert(
+                            "L".into(),
+                            Tag::Long(i64::try_from(entry.left).unwrap_or(i64::MAX)),
+                        );
+                        saved.insert("A".into(), Tag::Byte(i8::from(entry.alarm)));
+                        Tag::Compound(saved)
+                    })
+                    .collect(),
+            ),
+        );
+        nbt.insert("TimersStarted".into(), ints(&self.timers.started));
+        nbt.insert("TimersCancelled".into(), ints(&self.timers.cancelled));
+        nbt.insert(
+            "TimersNext".into(),
+            Tag::Int(i32::try_from(self.timers.next_timer).unwrap_or(i32::MAX)),
+        );
+        nbt.insert("AlarmsStarted".into(), ints(&self.timers.alarms_started));
+        nbt.insert(
+            "AlarmsCancelled".into(),
+            ints(&self.timers.alarms_cancelled),
+        );
+        nbt.insert(
+            "AlarmsNext".into(),
+            Tag::Int(i32::try_from(self.timers.next_alarm).unwrap_or(i32::MAX)),
         );
     }
 
@@ -466,7 +586,34 @@ impl BlockEntityPart for ComputerPart {
         {
             computer.id = Some(id);
         }
+        // Timers advance one tick per powered tick, before the resume gate, so a
+        // due timer's event is in the queue the same tick it fires and can wake
+        // the program now. Remainders are persisted (written back below on every
+        // path), so a timer survives a save/reload mid-flight; a powered-off or
+        // unloaded computer's timers simply do not advance.
+        computer.timers.begin_run();
+        let timers_were_pending = !computer.timers.pending.is_empty();
+        let mut due_events = Vec::new();
+        for due in computer.timers.tick() {
+            due_events.push(match due {
+                timers::Due::Timer(id) => events::Event::timer(id),
+                timers::Due::Alarm(id) => events::Event::alarm(id),
+            });
+        }
+        let timers_changed = timers_were_pending || !due_events.is_empty();
+        for due in due_events {
+            events::enqueue(&mut computer.events, due);
+        }
+        // The tick's own writes, when no run follows: the decremented remainders
+        // and any fired events must reach the saved compound even though this
+        // tick runs nothing (clients are not synced — their tag carries no timers).
+        let mut persist_timers = |computer: &Computer| {
+            if timers_changed {
+                computer.write(&mut event.entity.nbt);
+            }
+        };
         if computer.running && computer.waiting.is_none() {
+            persist_timers(&computer);
             return;
         }
         // The resume gate (the brief's stop condition, answered): a suspended program whose
@@ -475,8 +622,14 @@ impl BlockEntityPart for ComputerPart {
         // happen is bounded by `RUN_STEP_LIMIT` like every other run — a per-tick resume,
         // not a step budget shared across ticks.
         if let Some(filter) = &computer.waiting
-            && !events::ready_to_run(&computer.events, computer.wait_cursor, filter.as_deref())
+            && !events::ready_to_run(
+                &computer.events,
+                computer.wait_cursor,
+                filter.as_deref(),
+                computer.wait_timer,
+            )
         {
+            persist_timers(&computer);
             return;
         }
         let mut terminal = runtime::Terminal::new(runtime::TERM_WIDTH, runtime::TERM_LINES);
@@ -493,6 +646,7 @@ impl BlockEntityPart for ComputerPart {
                     rednet_open: computer.rednet_open.clone(),
                     rednet_hosts: computer.rednet_hosts.clone(),
                     rednet_sent: computer.rednet_sent.clone(),
+                    timers: computer.timers.clone(),
                     loopback: Vec::new(),
                 };
                 let outcome = runtime::run_events_with(
@@ -509,6 +663,7 @@ impl BlockEntityPart for ComputerPart {
                 computer.rednet_open = std::mem::take(&mut world.rednet_open);
                 computer.rednet_hosts = std::mem::take(&mut world.rednet_hosts);
                 computer.rednet_sent = std::mem::take(&mut world.rednet_sent);
+                computer.timers = std::mem::take(&mut world.timers);
                 loopback = std::mem::take(&mut world.loopback);
                 outcome
             }
@@ -530,14 +685,23 @@ impl BlockEntityPart for ComputerPart {
             Ok(runtime::Outcome::Done) => {
                 computer.waiting = None;
                 computer.wait_cursor = 0;
+                computer.wait_timer = None;
+                computer.timers.clear_invocation();
             }
-            Ok(runtime::Outcome::Awaiting { filter, cursor }) => {
+            Ok(runtime::Outcome::Awaiting {
+                filter,
+                cursor,
+                timer,
+            }) => {
                 computer.waiting = Some(filter);
                 computer.wait_cursor = cursor;
+                computer.wait_timer = timer;
             }
             Err(_) => {
                 computer.waiting = None;
                 computer.wait_cursor = 0;
+                computer.wait_timer = None;
+                computer.timers.clear_invocation();
             }
         }
         for queued in loopback {
@@ -1053,6 +1217,8 @@ fn act(
             computer.events.clear();
             computer.waiting = None;
             computer.wait_cursor = 0;
+            computer.wait_timer = None;
+            computer.timers.clear_invocation();
             // A fresh program invocation may send the same rednet message again.
             computer.rednet_sent.clear();
             "Program loaded; it runs on the next tick.".to_owned()
@@ -1063,6 +1229,8 @@ fn act(
             computer.events.clear();
             computer.waiting = None;
             computer.wait_cursor = 0;
+            computer.wait_timer = None;
+            computer.timers.clear_invocation();
             // A fresh program invocation may send the same rednet message again.
             computer.rednet_sent.clear();
             "Running again.".to_owned()
@@ -1074,6 +1242,8 @@ fn act(
             computer.events.clear();
             computer.waiting = None;
             computer.wait_cursor = 0;
+            computer.wait_timer = None;
+            computer.timers.clear_invocation();
             // A fresh program invocation may send the same rednet message again.
             computer.rednet_sent.clear();
             "Program loaded and running; the terminal updates on the next tick.".to_owned()
@@ -1085,6 +1255,8 @@ fn act(
             computer.events.clear();
             computer.waiting = None;
             computer.wait_cursor = 0;
+            computer.wait_timer = None;
+            computer.timers.clear_invocation();
             // A fresh program invocation may send the same rednet message again.
             computer.rednet_sent.clear();
             if *on {
@@ -1516,6 +1688,9 @@ struct Lookup<'a> {
     rednet_hosts: Vec<(String, String)>,
     /// Dedup keys of sends already delivered (replay must not re-deliver).
     rednet_sent: Vec<String>,
+    /// This invocation's timers/alarms, seeded from the saved compound and
+    /// folded back after the run.
+    timers: timers::Timers,
     /// Rednet messages this program queued to itself (loopback), applied to
     /// its own event queue after the tick's run.
     loopback: Vec<events::Event>,
@@ -1848,6 +2023,28 @@ impl runtime::World for Lookup<'_> {
             .retain(|(registered, _)| registered != protocol);
     }
 
+    fn start_timer(&mut self, seconds: f64) -> Result<i64, String> {
+        self.timers.start(seconds)
+    }
+
+    fn cancel_timer(&mut self, id: i64) -> bool {
+        self.timers.cancel(id)
+    }
+
+    fn set_alarm(&mut self, time: f64) -> Result<i64, String> {
+        // The remaining ticks are read from the level's clock once, when the
+        // alarm is set; a later `/time set` does not retarget it (recorded).
+        let now = self
+            .level
+            .day_time(&*self.host)
+            .ok_or_else(|| "the world clock is not available".to_owned())?;
+        self.timers.set_alarm(time, now)
+    }
+
+    fn cancel_alarm(&mut self, id: i64) -> bool {
+        self.timers.cancel_alarm(id)
+    }
+
     fn rednet_lookup(&mut self, protocol: &str, hostname: Option<&str>) -> Vec<i64> {
         let mut ids = Vec::new();
         if rednet::host_matches(&self.rednet_hosts, protocol, hostname) {
@@ -1906,6 +2103,29 @@ mod tests {
             args: vec![table, runtime::LuaValue::Number(2.0)],
         };
         assert_eq!(decode_event(&encode_event(&event)), Some(event));
+    }
+
+    #[test]
+    fn timer_state_survives_the_saved_compound() {
+        let mut computer = Computer::fresh();
+        let mut timers = timers::Timers::default();
+        let first = timers.start(2.0).expect("a timer starts");
+        let second = timers.start(1.0).expect("a timer starts");
+        assert!(timers.cancel(second));
+        timers.set_alarm(6.1, 0).expect("an alarm sets");
+        for _ in 0..7 {
+            timers.tick();
+        }
+        timers.begin_run();
+        computer.timers = timers;
+        computer.wait_timer = Some(first);
+        let mut nbt = Compound::new();
+        computer.write(&mut nbt);
+        let back = Computer::read(&nbt);
+        assert_eq!(back.timers, computer.timers);
+        assert_eq!(back.wait_timer, Some(first));
+        // The remaining ticks are the deadline that survives: 40 - 7 left.
+        assert_eq!(back.timers.pending[0].left, 33);
     }
 
     #[test]

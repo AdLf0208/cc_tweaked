@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.14` (rednet).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.15` (timers).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -50,6 +50,10 @@ peripheral answers (`peripheral.getNames` included), which removes slice 13's
 `0.2.14` is **slice 15 — rednet** (§"Slice 15" below): persistent per-computer ids
 (`os.getComputerID`) and the `rednet` surface over the modem network and event queue.
 `runtime.rs` changes again (sha256 `73cb979d…9ec81`);
+`0.2.15` is **slice 16 — timers** (§"Slice 16" below): `os.startTimer`/`os.cancelTimer`
+and the `timer` event, `os.setAlarm`/`os.cancelAlarm` and the `alarm` event, and the
+timed `rednet.receive`/`lookup` forms slice 15 left `blocked(no-timer)`.
+`runtime.rs` changes again (sha256 `f07eb3db…c47`);
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -1352,29 +1356,173 @@ older `sdk-test.log`/`sdk-fmt-test-clippy.log`, the fresh 162-test ladder is
 > than wire DNS packets, and a replayed run's send is deduped so it never delivers
 > twice. Complete CCPL source inside the package.
 
+## Slice 16 (0.2.15) — timers: `os.startTimer`/`cancelTimer`, timed rednet, alarms
+
+**The gap line it comes from** (§"Slice 15", coverage table): *"`rednet.receive`/`lookup`
+timeouts | **blocked(no-timer)** | accepted and ignored (no timers in the subset); an
+untimed receive suspends correctly"*. This slice retires that row.
+
+**The artefact, read from the jar** (`rom/apis/rednet.lua`, `rom/help/os.txt`,
+`rom/apis/textutils.lua` in `cc-tweaked-1.21.1-forge-1.121.0.jar`): `os.startTimer(timeout)`
+answers a token and queues `timer` with that token after the timeout in seconds;
+`os.cancelTimer(token)` answers whether a pending timer was cancelled;
+`os.setAlarm(time)`/`os.cancelAlarm(token)` do the same for the `alarm` event at a
+decimal-hours clock time (`formatTime` in `textutils.lua` fixes the scale: the
+fractional part is hundredths of an hour × 60 minutes, and CC 6.0 is dawn — day tick
+0 — so one CC hour is 1000 ticks). There is no `startAlarm` alias. `rednet.receive`
+with a timeout starts its own timer first, then returns the first matching message
+(cancelling the timer) or `nil` when its timer event arrives; `rednet.lookup` with a
+timeout broadcasts, then waits for DNS responses until its timer (`timeout or 2`)
+fires, answering the ids or `nil`/nothing.
+
+**Design (deadlines, replay, snapshots):**
+
+- **Remaining ticks, not absolute deadlines.** `src/timers.rs` (pure) keeps each
+  pending timer/alarm as ticks left, decremented once per powered computer tick in
+  the block-entity tick (before the resume gate, so a due event is queued the tick
+  it fires, in creation order). The remainder persists in the saved compound
+  (`TimersPending`/`…Started`/`…Cancelled`/`TimersNext`, the alarm twins), so a
+  timer survives save/reload mid-flight with no tick-counter persistence needed;
+  a powered-off or unloaded computer's timers simply do not advance (recorded).
+  Ids come from per-computer counters that are never reused, cleared only as
+  *started/cancelled records* on load/run/power/Done/error.
+- **Replay by call order.** A resumed run re-executes its `os.startTimer` calls.
+  The *n*-th start of a run answers the *n*-th started id and touches nothing
+  pending (no resurrection of fired/cancelled timers, no deadline reset); a cancel
+  answers `true` once per run for a recorded cancel (its replay) and `false` for a
+  second cancel in the same run — so the terminal a program printed before
+  suspending is byte-identical after it resumes. A timed receive/lookup consumes
+  a start slot the same way, in program order.
+- **Timed receive** suspends with the slice-12 wake extended by its timer id
+  (`Outcome::Awaiting.timer`, persisted as `WaitTimer`): `events::pull_timed_rednet`
+  scans in queue order discarding other protocols, answering whichever of message
+  or its own `timer` event comes first; a winning message cancels the timer, as
+  the artefact does. **Timed lookup** keeps slice 15's scan: a found host answers
+  at once (no timer started); no host + a timeout suspends on its timer and then
+  answers the empty table/`nil`. Deviations: an *untimed* lookup still answers
+  immediately (the artefact's 2-second default wait is not carried); an alarm's
+  remaining ticks are computed once from `level_day_time` at set time, so a later
+  `/time set` does not retarget it; pending timers/alarms are bounded at 256 per
+  invocation (`too many timers`); `startTimer` truncates `seconds × 20` to ticks.
+  A timer started where the level is not in place errors like rednet does there
+  (the parked-level path has no world to answer through).
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/`):**
+the pure tests against `todo!()` bodies (`red-0.2.15-timers.log`:
+`6 passed; 12 failed`, `TEST_EXIT:101`), then the runtime tests against trait
+defaults without builtins (`red-0.2.15-runtime.log`: `176 passed; 6 failed`,
+`TEST_EXIT:101` — `attempt to call a nil value (global 'os.startTimer')`).
+Green: **183 tests** (162 before + 10 `timers`, 2 `events`, 8 `runtime`, 1 saved-
+compound round-trip), clippy `-D warnings` 0, `fmt --check` clean
+(`timers-0.2.15-ladder.log`). `runtime.rs` sha256 `f07eb3db…c47` (full
+`f07eb3db2ac17cf759f473c2116293ab7cade32855aec742549861cace922c47`).
+
+**Coverage of the timer family**
+
+| family | state | how |
+|---|---|---|
+| `os.startTimer` → `timer` event with the same id | **tested** | unit (pure + runtime replay); in game phase Y: silent before its second, then exactly `timer<TAB>true` |
+| `os.cancelTimer` (a cancelled timer never fires) | **tested** | unit (incl. replay-stable result); in game: `true` then the sentinel timer's event `timer<TAB>true<TAB>false` |
+| timed `rednet.receive(p, timeout)` → `nil` at timeout | **tested** | unit (incl. message-wins cancelling its timer); in game phase Y: suspended silent, then `nil` |
+| timed `rednet.lookup(p, h, timeout)` with no host | **tested** | unit; in game phase Y: `0|nil` after the timeouts |
+| timed `rednet.lookup` with a host | **tested** | unit (no timer started); in game phase Y: the receiver's own id `8` at once |
+| `os.setAlarm`/`cancelAlarm` → `alarm` event | **tested** | unit (day-wrap arithmetic, separate id space); in game phase Y: `alarm<TAB>true` (overworld `/time set 1000`, target CC 7.3; probe `alarm-clock-probe.log`) |
+| `rednet.receive`/`lookup` timeouts | **tested** (was `blocked(no-timer)`) | the two rows above; the block is retired |
+| timer state across save/reload (`TimersPending` remainders) | **tested** (unit) | the saved-compound round-trip test; in game the queue/compounds already ride the phase-X relaunch pattern, and timers are reloaded by the same read |
+| `os.sleep`, `os.queueEvent`, `os.clock`/`time` | **not ported** | not in this slice's gap line; `sleep` is expressible as startTimer+pull in Lua |
+| phase V (events) + W (tables) + X (rednet) regression | **tested** | same default run, before Y: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello` |
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–Y, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.15`):
+
+```
+== Y: timers — os.startTimer/cancelTimer, timed rednet forms, alarms ==
+  the timer program suspended silent before its second:
+  the timer program's screen after its due ticks: timer<TAB>true
+  the timer program's print(e, t == id): timer<TAB>true
+  the cancelled-timer program's screen after the sentinel fired: true|timer<TAB>true<TAB>false
+  the cancelled timer never fired (the sentinel did): true|timer<TAB>true<TAB>false
+  the timed receiver suspended silent before its timeout:
+  the timed receiver's screen after its timeout: nil
+  the timed lookup's screen after its timeouts: 0|nil
+  the timed hostname lookup answered the host at once: 8
+  the alarm program's screen after its due ticks: alarm<TAB>true
+PASS: (0.2.15) … (+ EXIT:0)
+```
+
+Phases V, W and X are green earlier in the same run. `SELFTEST=timer` inverts the
+due-timer expectation and ends
+`FAIL: the timer program's print(e, t == id): expected [timer<TAB>false], got [timer<TAB>true]`
++ `EXIT:1` at phase Y (`e2e-selftest-timer.log`; V/W/X green before it in that run).
+No screenshot leg was run (`--offscreen` chat/screen readouts only; the claim has no
+rendered output), so no visual check is claimed.
+
+**Delivered package 0.2.15:** **168,464 B**, sha256
+`a1da40dcde3d76d6c0a0a3a458c8d2822bcc2d72f4b0a5c9cff50e5e97d63f70`, 185 entries, no
+packed `Cargo.lock`; two builds `cmp`-identical (`timers-0.2.15-build.log` — its
+first lines still show the build writing under `target/`; the stale 0.2.14 root copy
+was replaced from that build and the confirming build is in the same log).
+`check` exit 0 (`computercraft 0.2.15 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
+`HORIZON_SDK_BASE` at the pin channel) (`timers-0.2.15-check-fits.log`);
+`verify-sdk-package.py computercraft` exit 0 (1/1; its clippy line reads the older
+sdk logs, the fresh 183-test ladder is `timers-0.2.15-ladder.log`).
+
+### Changelog for the update (append to the 0.2.14 record)
+
+> Changes in 0.2.15 — **timers**. Programs can now call `os.startTimer`/
+> `os.cancelTimer` and pull the `timer` event (and `os.setAlarm`/`os.cancelAlarm`
+> for the `alarm` event): deadlines are remaining ticks kept in the computer's
+> saved compound, counted down once per powered tick, so a suspended program
+> resumes by the same deterministic replay with the same ids it started, and a
+> cancelled timer never fires. The timed forms arrive with them: `rednet.receive`
+> with a timeout answers `nil` when its timer fires (and cancels the timer when a
+> message wins), and a timed `rednet.lookup` with no host waits out its timeout
+> instead of suspending forever. An untimed lookup still answers at once (the
+> artefact's 2-second default wait is not carried), and an alarm set once is not
+> retargeted by a later `/time set`. Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **timers** — `os.startTimer`/`os.cancelTimer` and the `timer` event on
-the slice-12 queue. **Gap line:** verbatim from this slice's table, §"Slice 15":
-*"`rednet.receive`/`lookup` timeouts | **blocked(no-timer)** | accepted and ignored
-(no timers in the subset); an untimed receive suspends correctly"*.
+**Family:** **functions and closures** in the Lua subset — the largest language
+surface still missing. **Gap line:** verbatim from §"Gaps" ("Language features"):
+*"tables, functions and closures, `break`, `repeat`, `in`/generic `for`, multiple
+returns and multiple assignment, metamethods, `pcall`/`error`, …"* — tables landed
+in slice 14; functions are the next item on that line.
 
-**Why it fits the tier (`deep`):** further runtime/block-entity behaviour behind the
-existing computer — the tick already resumes suspended programs per tick, so a
-timer is a due-tick field in the saved compound plus a `timer` event enqueue, and it
-unblocks the timeout halves of `rednet.receive`/`lookup` the artefact defines. Still
-no new content or renderer; functions/coroutines stay queued behind it.
+**Why it fits the tier (`deep`):** further runtime behaviour behind the existing
+computer, no new content or renderer. Deterministic replay is the constraint to
+design against first: a function value must rebuild identically on every replay
+(owned value like `Table`, capturing its defining scopes by value), and calls of
+locals/globals must take the same suspension path the builtins take. Gate it on
+that design before writing the parser changes.
 
-**In-game assertion:** load `local id = os.startTimer(1) local e, t =
-os.pullEvent("timer") print(e, t == id)` on a computer and require its
-`/computercraft screen` `lines` to be exactly `timer<TAB>true` after the due ticks
-(and silent before them), `rednet.receive(nil, 1)` with no message answering `nil`
-after the timeout, and `SELFTEST=timer` inverting the expected line to end
-`FAIL`/`EXIT:1` — with phases V/W/X green in the same run.
+**In-game assertion:** load `local function twice(x) return x * 2 end print(twice(21))`
+on a computer and require its `/computercraft screen` `lines` to be exactly `42`,
+with a closure counter (`local function counter() local n = 0 return function() n = n + 1 return n end end local c = counter() print(c(), c())` → `1<TAB>2`)
+proving capture under replay, `SELFTEST=functions` inverting the expected line to
+`FAIL`/`EXIT:1`, and phases V/W/X/Y green in the same run.
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.14, 158,723 B, sha256 `1f58b630553ea1a8f16f83ff57f498546d4f9a1d155ac447c2eb4b6dd7b27249`, 184 entries, at the pin
+**Current — 0.2.15, 168,464 B, sha256 `a1da40dcde3d76d6c0a0a3a458c8d2822bcc2d72f4b0a5c9cff50e5e97d63f70`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-16 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.15-timers.log` (the pure red run,
+`6 passed; 12 failed`, `TEST_EXIT:101`), `red-0.2.15-runtime.log` (the runtime red run,
+`176 passed; 6 failed`), `timers-0.2.15-ladder.log` (fmt 0, clippy `-D warnings` 0,
+**183 passed**), `timers-0.2.15-build.log` (two builds `cmp`-identical),
+`timers-0.2.15-check-fits.log` (`check`/`fits` 0 at `11cd443` with `HORIZON_SDK_BASE` at
+the pin channel), `timers-0.2.15-verify-package.log` (exit 0, 1/1),
+`alarm-clock-probe.log` (the overworld-clock probe behind phase Y's alarm leg), and
+`e2e-default.log` (phases A–Y, G; phase Y printing `timer<TAB>true`, the cancelled
+sentinel `true|timer<TAB>true<TAB>false`, timed receive `nil`, timed lookup `0|nil`,
+host lookup `8`, alarm `alarm<TAB>true`) / `e2e-selftest-timer.log` (`FAIL` + `EXIT:1`
+at phase Y) — the same two logs are copied to `../_shared/evidence/computercraft/`.
+The older `SELFTEST` legs were not re-run at 0.2.15; `check-e2e-logs.py computercraft
+--strict` counts both copies.
+
+**Previous — 0.2.14, 158,723 B, sha256 `1f58b630553ea1a8f16f83ff57f498546d4f9a1d155ac447c2eb4b6dd7b27249`, 184 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-15 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.14-rednet.log` (the red run,
 `150 passed; 12 failed`, `TEST_EXIT:101`), `rednet-0.2.14-ladder.log` (fmt 0, clippy

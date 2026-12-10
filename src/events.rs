@@ -20,6 +20,12 @@ pub const MODEM_MESSAGE: &str = "modem_message";
 /// The event a rednet message delivers (`rednet.receive` pulls these).
 pub const REDNET_MESSAGE: &str = "rednet_message";
 
+/// The event a due `os.startTimer` timer delivers, carrying its id.
+pub const TIMER: &str = "timer";
+
+/// The event a reached `os.setAlarm` alarm delivers, carrying its id.
+pub const ALARM: &str = "alarm";
+
 /// One queued event: its name and the arguments `os.pullEvent` returns after the name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
@@ -60,6 +66,32 @@ impl Event {
                 protocol.map_or(LuaValue::Nil, |text| LuaValue::Str(text.to_owned())),
             ],
         }
+    }
+
+    /// The `timer` event a due `os.startTimer` delivers: the artefact's arguments
+    /// are `event, timerId`.
+    #[must_use]
+    pub fn timer(id: i64) -> Self {
+        Self {
+            name: TIMER.to_owned(),
+            args: vec![LuaValue::Number(id as f64)],
+        }
+    }
+
+    /// The `alarm` event a reached `os.setAlarm` delivers: the artefact's
+    /// arguments are `event, alarmId`.
+    #[must_use]
+    pub fn alarm(id: i64) -> Self {
+        Self {
+            name: ALARM.to_owned(),
+            args: vec![LuaValue::Number(id as f64)],
+        }
+    }
+
+    /// Whether this is the `timer` event carrying `id`.
+    #[must_use]
+    pub fn is_timer(&self, id: i64) -> bool {
+        self.name == TIMER && self.args.first() == Some(&LuaValue::Number(id as f64))
     }
 
     /// Whether this event is the one `filter` asks for (`None` asks for any event).
@@ -129,15 +161,70 @@ pub fn pull_rednet(
     (cursor, None)
 }
 
-/// Whether a program suspended at `cursor` asking for `filter` may run again: a matching
-/// event stands in the queue at or after the place it suspended. A waiting program whose
-/// queue has not grown does not run at all, which is what bounds the tick.
+/// What a timed `rednet.receive` scan found: the message it waited for, its own
+/// timeout firing first, or neither yet.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimedPull {
+    /// The first matching `rednet_message` in queue order.
+    Message(Event),
+    /// The receive's own timer fired before any matching message.
+    Timeout,
+    /// Neither is queued yet: the receive suspends.
+    Pending,
+}
+
+/// Pulls for a timed `rednet.receive` (`protocol` as in [`pull_rednet`], `timer_id`
+/// the receive's own `os.startTimer` id): scans in queue order, discarding
+/// non-matching rednet messages as the artefact's receive does, and answers
+/// whichever comes first — a matching message or the timeout's `timer` event.
+/// Returns the cursor just past the event that decided it (or past every rednet
+/// message scanned, when pending).
 #[must_use]
-pub fn ready_to_run(events: &[Event], cursor: usize, filter: Option<&str>) -> bool {
+pub fn pull_timed_rednet(
+    events: &[Event],
+    cursor: usize,
+    protocol: Option<&str>,
+    timer_id: i64,
+) -> (usize, TimedPull) {
+    let mut cursor = cursor;
+    while let Some(event) = events.get(cursor) {
+        cursor += 1;
+        if event.is_timer(timer_id) {
+            return (cursor, TimedPull::Timeout);
+        }
+        if event.name != REDNET_MESSAGE {
+            continue;
+        }
+        let sent_protocol = event.args.get(2);
+        let matches = match (protocol, sent_protocol) {
+            (None, _) => true,
+            (Some(wanted), Some(LuaValue::Str(text))) => wanted == text,
+            (Some(_), _) => false,
+        };
+        if matches {
+            return (cursor, TimedPull::Message(event.clone()));
+        }
+        // A rednet message for another protocol is discarded, as upstream's
+        // receive discards it.
+    }
+    (cursor, TimedPull::Pending)
+}
+
+/// Whether a program suspended at `cursor` asking for `filter` may run again: a matching
+/// event stands in the queue at or after the place it suspended, or — for a timed
+/// wait — the `timer` event carrying `wake_timer` does. A waiting program whose
+/// queue has not gained either does not run at all, which is what bounds the tick.
+#[must_use]
+pub fn ready_to_run(
+    events: &[Event],
+    cursor: usize,
+    filter: Option<&str>,
+    wake_timer: Option<i64>,
+) -> bool {
     events
         .iter()
         .skip(cursor)
-        .any(|event| event.matches(filter))
+        .any(|event| event.matches(filter) || wake_timer.is_some_and(|id| event.is_timer(id)))
 }
 
 /// Adds `event` to the queue, dropping the oldest when the queue is at [`MAX_EVENTS`].
@@ -203,8 +290,8 @@ mod tests {
     fn a_waiting_program_is_ready_only_once_a_match_arrives_after_it_suspended() {
         let events = vec![modem()];
         // Suspended past the modem event already consumed: not ready on the same queue.
-        assert!(!ready_to_run(&events, 1, Some(MODEM_MESSAGE)));
-        assert!(ready_to_run(&events, 0, Some(MODEM_MESSAGE)));
+        assert!(!ready_to_run(&events, 1, Some(MODEM_MESSAGE), None));
+        assert!(ready_to_run(&events, 0, Some(MODEM_MESSAGE), None));
         // A later arrival of the asked-for kind makes it ready; another kind does not.
         let mut events = events;
         enqueue(
@@ -214,9 +301,16 @@ mod tests {
                 args: Vec::new(),
             },
         );
-        assert!(!ready_to_run(&events, 1, Some(MODEM_MESSAGE)));
+        assert!(!ready_to_run(&events, 1, Some(MODEM_MESSAGE), None));
         enqueue(&mut events, modem());
-        assert!(ready_to_run(&events, 1, Some(MODEM_MESSAGE)));
+        assert!(ready_to_run(&events, 1, Some(MODEM_MESSAGE), None));
+        // A timed wait also wakes on its own timer event — and only its own.
+        let mut timed = vec![Event::timer(9)];
+        assert!(ready_to_run(&timed, 0, Some(REDNET_MESSAGE), Some(9)));
+        assert!(!ready_to_run(&timed, 0, Some(REDNET_MESSAGE), Some(8)));
+        assert!(!ready_to_run(&timed, 0, Some(REDNET_MESSAGE), None));
+        timed.clear();
+        assert!(!ready_to_run(&timed, 0, Some(REDNET_MESSAGE), Some(9)));
     }
 
     #[test]
@@ -272,5 +366,43 @@ mod tests {
         }
         assert_eq!(events.len(), MAX_EVENTS);
         assert_eq!(events[0].name, "e2");
+    }
+
+    #[test]
+    fn a_timer_and_an_alarm_carry_their_id() {
+        let timer = Event::timer(7);
+        assert_eq!(timer.name, TIMER);
+        assert_eq!(timer.args, [LuaValue::Number(7.0)]);
+        let alarm = Event::alarm(3);
+        assert_eq!(alarm.name, ALARM);
+        assert_eq!(alarm.args, [LuaValue::Number(3.0)]);
+    }
+
+    #[test]
+    fn a_timed_receive_answers_whichever_comes_first_in_the_queue() {
+        let noise = Event::rednet_message(1, LuaValue::Str("d".to_owned()), Some("dns"));
+        let timeout = Event::timer(9);
+        let wanted = Event::rednet_message(2, LuaValue::Str("hi".to_owned()), Some("chat"));
+        // The timeout stands before the wanted message: the receive times out,
+        // discarding the dns noise on the way (the artefact's order).
+        let events = vec![noise.clone(), timeout.clone(), wanted.clone()];
+        let (cursor, outcome) = pull_timed_rednet(&events, 0, Some("chat"), 9);
+        assert_eq!(outcome, TimedPull::Timeout);
+        assert_eq!(cursor, 2);
+        // Another timer is not this receive's timeout: the scan runs on and
+        // takes the message.
+        let (cursor, outcome) = pull_timed_rednet(&events, 0, Some("chat"), 8);
+        assert_eq!(outcome, TimedPull::Message(wanted.clone()));
+        assert_eq!(cursor, 3);
+        // A message before its timeout wins.
+        let events = vec![wanted.clone(), timeout];
+        let (cursor, outcome) = pull_timed_rednet(&events, 0, Some("chat"), 9);
+        assert_eq!(outcome, TimedPull::Message(wanted));
+        assert_eq!(cursor, 1);
+        // Neither queued: pending, with the cursor past the discarded noise.
+        let events = vec![noise];
+        let (cursor, outcome) = pull_timed_rednet(&events, 0, Some("chat"), 9);
+        assert_eq!(outcome, TimedPull::Pending);
+        assert_eq!(cursor, 1);
     }
 }

@@ -1,11 +1,11 @@
-# Package receipt — computercraft 0.2.14
+# Package receipt — computercraft 0.2.15
 
 | field | value |
 |---|---|
-| version | `0.2.14` |
+| version | `0.2.15` |
 | file | `computercraft.hmod` |
-| bytes | 158,723 |
-| sha256 | `1f58b630553ea1a8f16f83ff57f498546d4f9a1d155ac447c2eb4b6dd7b27249` |
+| bytes | 168,464 |
+| sha256 | `a1da40dcde3d76d6c0a0a3a458c8d2822bcc2d72f4b0a5c9cff50e5e97d63f70` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` |

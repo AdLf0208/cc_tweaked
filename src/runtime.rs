@@ -211,6 +211,29 @@ pub trait World {
     fn rednet_lookup(&mut self, _protocol: &str, _hostname: Option<&str>) -> Vec<i64> {
         Vec::new()
     }
+
+    /// `os.startTimer(seconds)`: starts a timer, answering its id. `Err` is the
+    /// message the program sees. Replay-stable by call order (see
+    /// [`crate::timers`]): a resumed run's repeat call answers the same id.
+    fn start_timer(&mut self, _seconds: f64) -> Result<i64, String> {
+        Err("timers are not available in this world".to_owned())
+    }
+
+    /// `os.cancelTimer(id)`: whether a pending timer was cancelled.
+    fn cancel_timer(&mut self, _id: i64) -> bool {
+        false
+    }
+
+    /// `os.setAlarm(time)`: starts an alarm for the artefact clock time,
+    /// answering its id.
+    fn set_alarm(&mut self, _time: f64) -> Result<i64, String> {
+        Err("alarms are not available in this world".to_owned())
+    }
+
+    /// `os.cancelAlarm(id)`: whether a pending alarm was cancelled.
+    fn cancel_alarm(&mut self, _id: i64) -> bool {
+        false
+    }
 }
 
 /// A world with no peripherals beside it: the interpreter's own tests, and a program running where
@@ -271,6 +294,9 @@ pub enum Outcome {
         filter: Option<String>,
         /// The queue position the suspended scan started from.
         cursor: usize,
+        /// For a timed wait, the id of the wait's own timer: the run also
+        /// resumes when that timer's event arrives, and only then.
+        timer: Option<i64>,
     },
 }
 
@@ -304,9 +330,10 @@ pub fn run_events_with(
     };
     match machine.run(&chunk) {
         Ok(()) => Ok(Outcome::Done),
-        Err(Abort::Suspend(filter)) => Ok(Outcome::Awaiting {
+        Err(Abort::Suspend { filter, timer }) => Ok(Outcome::Awaiting {
             filter,
             cursor: machine.cursor,
+            timer,
         }),
         Err(Abort::Error(error)) => Err(error),
     }
@@ -1512,7 +1539,12 @@ fn format_number(value: f64) -> String {
 /// How an evaluation stops early: a Lua error, or a suspension at `os.pullEvent`.
 enum Abort {
     Error(LuaError),
-    Suspend(Option<String>),
+    Suspend {
+        /// The event name asked for, or `None` for any event.
+        filter: Option<String>,
+        /// A timed wait's own timer id, when it has one.
+        timer: Option<i64>,
+    },
 }
 
 impl From<LuaError> for Abort {
@@ -1760,14 +1792,18 @@ impl Machine<'_> {
                     self.cursor = next;
                     Ok(event.values())
                 }
-                None => Err(Abort::Suspend(filter)),
+                None => Err(Abort::Suspend {
+                    filter,
+                    timer: None,
+                }),
             };
         }
         if callee == "rednet.receive" {
             // `rednet.receive([protocol][, timeout])` (a lone number is the
-            // legacy timeout). The timeout is accepted and ignored: the
-            // subset has no timers, so a timed receive suspends like an
-            // untimed one (recorded `blocked(no-timer)` in notes.md).
+            // legacy timeout), the artefact's own shape (`rom/apis/rednet.lua`):
+            // with a timeout it starts its own timer first, then takes whichever
+            // comes first in the queue — a matching message (cancelling the
+            // timer) or its own `timer` event (answering `nil`).
             let legacy_timeout = matches!(arguments.first(), Some(Value::Number(_)))
                 && matches!(arguments.get(1), None | Some(Value::Nil));
             let protocol_filter = if legacy_timeout {
@@ -1775,19 +1811,94 @@ impl Machine<'_> {
             } else {
                 self.optional_text_argument(callee, arguments, 0)?
             };
-            let _timeout = if legacy_timeout {
+            let timeout = if legacy_timeout {
                 self.optional_number_argument(callee, arguments, 0)?
             } else {
                 self.optional_number_argument(callee, arguments, 1)?
             };
-            let (next, taken) =
-                crate::events::pull_rednet(self.events, self.cursor, protocol_filter.as_deref());
+            let Some(timeout) = timeout else {
+                let (next, taken) = crate::events::pull_rednet(
+                    self.events,
+                    self.cursor,
+                    protocol_filter.as_deref(),
+                );
+                self.cursor = next;
+                return match taken {
+                    Some(event) => Ok(event.args),
+                    None => Err(Abort::Suspend {
+                        filter: Some(crate::events::REDNET_MESSAGE.to_owned()),
+                        timer: None,
+                    }),
+                };
+            };
+            let timer_id = self
+                .world
+                .start_timer(timeout)
+                .map_err(|message| LuaError::runtime(self.line, message))?;
+            let (next, outcome) = crate::events::pull_timed_rednet(
+                self.events,
+                self.cursor,
+                protocol_filter.as_deref(),
+                timer_id,
+            );
             self.cursor = next;
-            return match taken {
-                Some(event) => Ok(event.args),
-                None => Err(Abort::Suspend(Some(
-                    crate::events::REDNET_MESSAGE.to_owned(),
-                ))),
+            return match outcome {
+                crate::events::TimedPull::Message(event) => {
+                    self.world.cancel_timer(timer_id);
+                    Ok(event.args)
+                }
+                crate::events::TimedPull::Timeout => Ok(vec![Value::Nil]),
+                crate::events::TimedPull::Pending => Err(Abort::Suspend {
+                    filter: Some(crate::events::REDNET_MESSAGE.to_owned()),
+                    timer: Some(timer_id),
+                }),
+            };
+        }
+        if callee == "rednet.lookup" {
+            // `rednet.lookup(protocol[, hostname[, timeout]])`. The scan answers
+            // at once when a host is found (this port's recorded substitution
+            // for the artefact's DNS packet round-trip); with a timeout and no
+            // host it waits on its own timer, then answers empty/`nil` as the
+            // artefact does when its timer expires. Untimed keeps the immediate
+            // answer (the artefact's 2-second default wait is not carried).
+            let protocol = self.text_argument(callee, arguments, 0)?;
+            let hostname = self.optional_text_argument(callee, arguments, 1)?;
+            let timeout = self.optional_number_argument(callee, arguments, 2)?;
+            let ids = self.world.rednet_lookup(&protocol, hostname.as_deref());
+            // Brief deviation: with no hostname the artefact unpacks the ids as
+            // multiple returns; this subset answers one table of them (the shape
+            // slice 14's tables exist to carry). With a hostname the artefact's
+            // one id (or nil) is answered exactly.
+            let answer = |ids: Vec<i64>| match &hostname {
+                Some(_) => ids
+                    .first()
+                    .map_or(Value::Nil, |id| Value::Number(*id as f64)),
+                None => Value::array(ids.into_iter().map(|id| Value::Number(id as f64)).collect()),
+            };
+            if !ids.is_empty() || timeout.is_none() {
+                return Ok(vec![answer(ids)]);
+            }
+            let timer_id = self
+                .world
+                .start_timer(timeout.expect("a timed lookup"))
+                .map_err(|message| LuaError::runtime(self.line, message))?;
+            // The timer may already have fired into the queue (a replay after
+            // the due tick): its event at/after the cursor ends the wait.
+            let fired_at = self
+                .events
+                .iter()
+                .skip(self.cursor)
+                .position(|event| event.is_timer(timer_id))
+                .map(|at| at + self.cursor);
+            return match fired_at {
+                Some(at) => {
+                    self.cursor = at + 1;
+                    Ok(vec![answer(ids)])
+                }
+                None => Err(Abort::Suspend {
+                    filter: Some(crate::events::TIMER.to_owned()),
+                    timer: Some(timer_id),
+                }),
             };
         }
         Ok(vec![self.invoke(callee, arguments)?])
@@ -1853,6 +1964,32 @@ impl Machine<'_> {
                 }
             }
             "os.getComputerID" => Ok(Value::Number(self.world.computer_id() as f64)),
+            "os.startTimer" => {
+                let seconds = self.number_argument(callee, arguments, 0)?;
+                let id = self
+                    .world
+                    .start_timer(seconds)
+                    .map_err(|message| LuaError::runtime(self.line, message))?;
+                Ok(Value::Number(id as f64))
+            }
+            "os.cancelTimer" => {
+                let id = self.number_argument(callee, arguments, 0)?;
+                #[allow(clippy::cast_possible_truncation)]
+                Ok(Value::Bool(self.world.cancel_timer(id as i64)))
+            }
+            "os.setAlarm" => {
+                let time = self.number_argument(callee, arguments, 0)?;
+                let id = self
+                    .world
+                    .set_alarm(time)
+                    .map_err(|message| LuaError::runtime(self.line, message))?;
+                Ok(Value::Number(id as f64))
+            }
+            "os.cancelAlarm" => {
+                let id = self.number_argument(callee, arguments, 0)?;
+                #[allow(clippy::cast_possible_truncation)]
+                Ok(Value::Bool(self.world.cancel_alarm(id as i64)))
+            }
             "rednet.open" => {
                 let side = self.text_argument(callee, arguments, 0)?;
                 self.world
@@ -1904,24 +2041,8 @@ impl Machine<'_> {
                 self.world.rednet_unhost(&protocol);
                 Ok(Value::Nil)
             }
-            "rednet.lookup" => {
-                let protocol = self.text_argument(callee, arguments, 0)?;
-                let hostname = self.optional_text_argument(callee, arguments, 1)?;
-                let _timeout = self.optional_number_argument(callee, arguments, 2)?;
-                let ids = self.world.rednet_lookup(&protocol, hostname.as_deref());
-                // Brief deviation: with no hostname the artefact unpacks the
-                // ids as multiple returns; this subset answers one table of
-                // them (the shape slice 14's tables exist to carry). With a
-                // hostname the artefact's one id (or nil) is answered exactly.
-                match hostname {
-                    Some(_) => Ok(ids
-                        .first()
-                        .map_or(Value::Nil, |id| Value::Number(*id as f64))),
-                    None => Ok(Value::array(
-                        ids.into_iter().map(|id| Value::Number(id as f64)).collect(),
-                    )),
-                }
-            }
+            // `rednet.lookup` lives in `invoke_multi`: a timed lookup suspends,
+            // which the single-value `invoke` cannot express.
             _ => Err(LuaError::runtime(
                 self.line,
                 format!("attempt to call a nil value (global '{callee}')"),
@@ -2837,6 +2958,7 @@ mod tests {
             Outcome::Awaiting {
                 filter: Some("modem_message".to_owned()),
                 cursor: 0,
+                timer: None,
             }
         );
         assert_eq!(lines, ["before"]);
@@ -2873,6 +2995,7 @@ mod tests {
             Outcome::Awaiting {
                 filter: Some("modem_message".to_owned()),
                 cursor: 1,
+                timer: None,
             }
         );
         assert_eq!(lines, ["before"]);
@@ -2912,6 +3035,8 @@ mod tests {
         open: bool,
         sent: Vec<(i64, LuaValue, Option<String>)>,
         hosts: Vec<(String, String)>,
+        timers: crate::timers::Timers,
+        day_ticks: i64,
     }
 
     impl World for RednetStub {
@@ -3001,6 +3126,22 @@ mod tests {
                 ids.push(9);
             }
             ids
+        }
+
+        fn start_timer(&mut self, seconds: f64) -> Result<i64, String> {
+            self.timers.start(seconds)
+        }
+
+        fn cancel_timer(&mut self, id: i64) -> bool {
+            self.timers.cancel(id)
+        }
+
+        fn set_alarm(&mut self, time: f64) -> Result<i64, String> {
+            self.timers.set_alarm(time, self.day_ticks)
+        }
+
+        fn cancel_alarm(&mut self, id: i64) -> bool {
+            self.timers.cancel_alarm(id)
         }
     }
 
@@ -3127,6 +3268,7 @@ mod tests {
             Outcome::Awaiting {
                 filter: Some("rednet_message".to_owned()),
                 cursor: 0,
+                timer: None,
             }
         );
         assert!(terminal.lines().is_empty());
@@ -3166,5 +3308,177 @@ mod tests {
         .expect("the program runs");
         assert_eq!(outcome, Outcome::Done);
         assert_eq!(terminal.lines(), ["7\thello\tchat"]);
+    }
+
+    // --------------------------------------------------------------- timers
+
+    /// Runs `program` against `world` and `events` the way the computer tick
+    /// does: a fresh run counters reset, one run, terminal lines kept.
+    fn tick_run(
+        program: &str,
+        world: &mut RednetStub,
+        events: &[crate::events::Event],
+    ) -> (Outcome, Vec<String>) {
+        world.timers.begin_run();
+        let mut terminal = Terminal::new(51, 19);
+        let outcome = run_events_with(program, &mut terminal, world, events)
+            .expect("the program runs or suspends");
+        (outcome, terminal.lines().to_vec())
+    }
+
+    /// Advances the stub world's timers `ticks` times, appending what fired to
+    /// `events` as queue events.
+    fn advance(world: &mut RednetStub, events: &mut Vec<crate::events::Event>, ticks: u64) {
+        for _ in 0..ticks {
+            for due in world.timers.tick() {
+                events.push(match due {
+                    crate::timers::Due::Timer(id) => crate::events::Event::timer(id),
+                    crate::timers::Due::Alarm(id) => crate::events::Event::alarm(id),
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn start_timer_answers_an_id_and_the_due_timer_event_carries_it() {
+        let program =
+            "local id = os.startTimer(1) local e, t = os.pullEvent('timer') print(e, t == id)";
+        let mut world = RednetStub::default();
+        let mut events = Vec::new();
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("timer".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(lines.is_empty());
+        advance(&mut world, &mut events, 19);
+        assert!(events.is_empty(), "nothing fires before its second");
+        advance(&mut world, &mut events, 1);
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["timer\ttrue"]);
+    }
+
+    #[test]
+    fn a_cancelled_timer_never_fires_and_the_sentinel_timer_proves_it() {
+        let program = "local bad = os.startTimer(1) print(os.cancelTimer(bad)) \
+            local good = os.startTimer(1) \
+            local e, t = os.pullEvent('timer') print(e, t == good, t == bad)";
+        let mut world = RednetStub::default();
+        let mut events = Vec::new();
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert!(matches!(outcome, Outcome::Awaiting { .. }));
+        assert_eq!(lines, ["true"], "the cancel answers true in the first run");
+        advance(&mut world, &mut events, 25);
+        assert_eq!(events.len(), 1, "only the sentinel timer fired");
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true", "timer\ttrue\tfalse"]);
+    }
+
+    #[test]
+    fn an_alarm_answers_its_id_on_the_alarm_event() {
+        let program =
+            "local id = os.setAlarm(6.1) local e, t = os.pullEvent('alarm') print(e, t == id)";
+        let mut world = RednetStub::default();
+        let mut events = Vec::new();
+        let (outcome, _) = tick_run(program, &mut world, &events);
+        assert!(matches!(outcome, Outcome::Awaiting { .. }));
+        advance(&mut world, &mut events, 100);
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["alarm\ttrue"]);
+    }
+
+    #[test]
+    fn a_timed_receive_answers_nil_after_its_timeout_instead_of_hanging() {
+        let program = "local s = rednet.receive(nil, 1) print(s)";
+        let mut world = RednetStub::default();
+        let mut events = Vec::new();
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("rednet_message".to_owned()),
+                cursor: 0,
+                timer: Some(world.timers.started[0]),
+            }
+        );
+        assert!(lines.is_empty());
+        advance(&mut world, &mut events, 20);
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["nil"]);
+        assert!(world.timers.pending.is_empty());
+    }
+
+    #[test]
+    fn a_timed_receive_takes_a_message_before_its_timeout_and_cancels_the_timer() {
+        let program = "local s, m = rednet.receive('chat', 5) print(s, m)";
+        let mut world = RednetStub::default();
+        let events = vec![crate::events::Event::rednet_message(
+            3,
+            LuaValue::Str("hi".to_owned()),
+            Some("chat"),
+        )];
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["3\thi"]);
+        assert!(
+            world.timers.pending.is_empty(),
+            "the receive cancels its timer when a message arrives"
+        );
+    }
+
+    #[test]
+    fn a_timed_lookup_with_no_host_waits_for_its_timeout_then_answers() {
+        let program = "local t = rednet.lookup('nosuch', nil, 1) print(#t) \
+            print(rednet.lookup('nosuch', 'nohost', 1))";
+        let mut world = RednetStub::default();
+        let mut events = Vec::new();
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert!(matches!(outcome, Outcome::Awaiting { timer: Some(_), .. }));
+        assert!(lines.is_empty());
+        advance(&mut world, &mut events, 20);
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert_eq!(lines, ["0"], "the table lookup times out to an empty table");
+        assert!(matches!(outcome, Outcome::Awaiting { timer: Some(_), .. }));
+        advance(&mut world, &mut events, 20);
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["0", "nil"]);
+    }
+
+    #[test]
+    fn a_timed_lookup_with_a_host_answers_at_once_without_a_timer() {
+        let mut world = RednetStub::default();
+        world.rednet_host("testsvc", "recvhost").expect("hosting");
+        let (outcome, lines) = tick_run(
+            "print(rednet.lookup('testsvc', 'recvhost', 1))",
+            &mut world,
+            &[],
+        );
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["7"]);
+        assert!(world.timers.started.is_empty(), "no timer was started");
+    }
+
+    #[test]
+    fn start_timer_refuses_a_negative_timeout() {
+        let mut terminal = Terminal::new(51, 19);
+        let error = run_with(
+            "os.startTimer(-1)",
+            &mut terminal,
+            &mut RednetStub::default(),
+        )
+        .expect_err("a negative timeout is an error");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("non-negative")),
+            "unexpected error: {error}"
+        );
     }
 }
