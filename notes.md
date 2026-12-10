@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.18` (`repeat`/`until` in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.19` (multiple assignment in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -69,6 +69,11 @@ a `repeat … until <cond>` loop whose body runs at least once, whose `until`
 condition is evaluated at the end of each pass in the body scope, whose `break`
 exits without evaluating `until`, and whose `return` unwinds the function, not
 the loop — replay-identical like every other loop. `runtime.rs` changes again;
+`0.2.19` is **slice 20 — multiple assignment** (§"Slice 20" below): `a, b = b, a`
+evaluates every right-hand value before any target is written, pads missing
+values with `nil`, discards extras, takes locals, globals and table-index
+targets, and abandons the pass whole when a right-hand call suspends, for
+deterministic replay to re-derive. `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -120,7 +125,9 @@ One block, one program, one observable:
 3. A **Lua 5.2 subset** in `runtime.rs`: `print`, numbers (int/float, `e`
    exponent), strings (single/double quotes, `\n \t \r \a \b \f \v \\ \" \'`),
    `..`, `+ - * / % ^`, `< <= > >= == ~=`, `and`/`or`/`not`, `#` (bytes),
-   `local`, assignment (nearest scope, else global), `if`/`elseif`/`else`,
+   `local`, assignment and multiple assignment (0.2.19; nearest scope, else
+   global; every RHS value evaluated before any target is written),
+   `if`/`elseif`/`else`,
    `while`, numeric `for` with step, `do … end`, `return`, `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -321,8 +328,9 @@ recorded above, not by reproducing a broken behaviour.
   `horizon-launcher native-lock .` for registry dependencies — but that tool is
   not installed here and adding a VM is a slice of its own.
 - **Language features**: tables, functions and closures, `break` (0.2.17 done),
-  `repeat`/`until` (0.2.18 done),
-  `in`/generic `for`, multiple returns and multiple assignment, metamethods,
+  `repeat`/`until` (0.2.18 done), multiple assignment (0.2.19 done),
+  `in`/generic `for`, multiple returns (user functions still return one
+  value), metamethods,
   `pcall`/`error`, string/table/math/os libraries, `require`/`dofile`,
   coroutines (the basis of every CC API), varargs, `#` on tables, integer
   division `//`, `goto`, long strings `[[…]]`, hex literals, `\ddd` escapes.
@@ -1849,25 +1857,161 @@ native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`
 > a suspension abandons the pass whole so deterministic replay re-derives it
 > identically. Complete CCPL source inside the package.
 
+## Slice 20 (0.2.19) — multiple assignment in the Lua subset
+
+**The gap line it comes from** (§"Slice 19", `## Next slice`): *"Multiple
+assignment — the next self-contained item on the §Gaps language-features
+line (generic `for` stays behind the missing iterator-library surface)."*
+This slice retires the multiple-assignment item on that line.
+
+**The design, stated before the parser changed.**
+
+- **All RHS values are evaluated before any target is written.** The parser
+  now takes a comma-separated target list (each a name or an indexed name
+  rooted at one — `t[1]`, `t.x`, `t[1][2]`, as Lua's own rule, refused
+  otherwise), then `=`, then the right-hand expression list. Execution
+  evaluates the whole list **in order** into one value vector, and only
+  then writes the targets **in order** — so `a, b = b, a` swaps the old
+  pair, and `t[1], t[2] = t[2], t[1]` swaps the old entries. A
+  write-as-you-go order would print `1<TAB>1` for the swap; the assertion
+  below is exactly `2<TAB>1`.
+- **Arity is Lua's rule.** Fewer RHS values than targets pad the remaining
+  targets with `nil`; extra RHS values are still evaluated (their side
+  effects happen — unit-tested with a counter) and then discarded.
+  Duplicate targets write in order, so the last write wins.
+- **Scope, honestly stated.** Targets may be locals (nearest scope),
+  globals (no live frame declares the name), or table indexes — dotted,
+  bracketed and nested, mixed freely in one list. Index **keys are
+  evaluated at write time, in target order** — the timing single indexed
+  assignment in this subset has always had — not pre-evaluated before the
+  RHS as real Lua does; a key expression that reads a target written
+  earlier in the same assignment therefore sees the new value. A later
+  target that errors at write time (indexing `nil`) stops the program with
+  earlier writes already made, as any sequence of single assignments
+  would.
+- **Call RHS expansion is exactly the model `local` already had.** The
+  explist logic moved into one shared `evaluate_list`: only a **named**
+  call (`Expr::Call`) in the **last** RHS slot expands through
+  `call_named_multi` — so `a, b = os.pullEvent('modem_message')` binds the
+  event name and channel just as the `local` form does, and a program
+  function contributes its one return. A call in any other slot answers
+  its first value only. A computed callee (`t.f()`, `(function() … end)()`)
+  contributes its function's single return — there are still **no multiple
+  returns from user functions**, which stays on the Gaps line.
+- **A mid-assignment suspension abandons the pass whole.** If any RHS
+  evaluation suspends (`Abort::Suspend` at `os.pullEvent`/`rednet.receive`)
+  or errors, the abort propagates before the write loop starts: no target
+  has been written in that pass. The suspended machine is discarded by the
+  caller, and deterministic replay re-derives the identical assignment
+  from the identical AST (unit-tested: with no event queued the pass
+  prints nothing and awaits; replayed with the event, the same pair).
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.19-assignment.log`).**
+The seven new runtime tests against the parser that refused the comma:
+`0 passed; 7 failed`, `TEST_EXIT:101` — every failure is
+`expected a call or an assignment, found 'Comma'`. Green: **216 tests**
+(209 before + 7 `runtime`), clippy `-D warnings` 0, `fmt --check` clean
+(`assignment-0.2.19-ladder.log`; the first ladder run caught four test
+layout diffs, fixed and re-run). `runtime.rs`
+sha256 `c1a6332bfb373879986cd3c60f648e1c63574caf4f300e507b01af966d6e6331`.
+
+**Coverage of the multiple-assignment slice**
+
+| family | state | how |
+|---|---|---|
+| `a, b = b, a` swaps old locals; globals likewise | **tested** | unit; in game phase AC: screen exactly `2<TAB>1` |
+| fewer RHS pads `nil`; extras evaluated then discarded | **tested** | unit (extra's side effect counted); in game phase AC: exactly `9<TAB>nil` and `7<TAB>8` |
+| table-index targets (`t[1], t[2]`, dotted `t.x` mixed with a name) | **tested** | unit; in game phase AC: exactly `2<TAB>1` |
+| named call in last RHS slot expands (pullEvent); non-last truncates to one | **tested** | unit (both slots, event values parsed) |
+| computed-callee call RHS (`t.f()`, immediate function) | **tested (single value)** | the subset's one-return function model; contributes its one return — multiple returns stay a gap (see Next slice) |
+| non-assignable target in the list refused | **tested** | unit: syntax error `cannot assign there` |
+| mid-RHS suspension abandons the pass, replay identical | **tested** | unit: awaits with no lines, then prints `2<TAB>modem_message` once the event is present |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) regression | **tested** | same default run, before AC: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello`, `timer<TAB>true`, `alarm<TAB>true`, `42`, `1<TAB>2`, `1\|2\|3`, `1\|2\|3` |
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AC, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.19`). The harness's parsed line format is the screen
+readout's `lines` array joined with `|` — one terminal line per `print`:
+
+```
+== AC: multiple assignment — all RHS evaluated before any write ==
+  the swap program's print(a, b): 2	1
+  the fewer-RHS program's print(a, b) (nil pads): 9	nil
+  the extra-RHS program's print(a, b) (extras discarded): 7	8
+  the table-index swap program's print(t[1], t[2]): 2	1
+  the third computer unchanged by the assignment programs: nil
+PASS: (0.2.19) … (+ EXIT:0)
+```
+
+Phases V, W, X, Y, Z, AA and AB are green earlier in the same run.
+`SELFTEST=assignment` expects the unswapped `1<TAB>2` and ends
+`FAIL: the swap program's print(a, b): expected [1<TAB>2], got [2<TAB>1] …`
++ `EXIT:1` at phase AC (`e2e-selftest-assignment.log`; V/W/X/Y/Z/AA/AB
+green before it in that run). No screenshot leg was run (`--offscreen`
+chat/screen readouts only; the claim has no rendered output), so no visual
+check is claimed. The older `SELFTEST` legs were not re-run at 0.2.19;
+their logs remain the earlier runs and are not claimed here.
+
+**Delivered package 0.2.19:** **176,739 B**, sha256
+`c58d1416f2ae77b2ca09375395459a74942c96e67fc45d800b6a558834f7745a`, 185 entries, no
+packed `Cargo.lock`; two builds `cmp`-identical (`assignment-0.2.19-build.log`).
+`check` exit 0 (`computercraft 0.2.19 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
+`HORIZON_SDK_BASE` at the pin channel and `--build` naming the full pin sha)
+(`assignment-0.2.19-check-fits.log`); `verify-sdk-package.py computercraft` exit 0
+(1/1; its tests/clippy lines read older sdk logs, the fresh 216-test ladder is
+`assignment-0.2.19-ladder.log`).
+
+### Changelog for the update (append to the 0.2.18 record)
+
+> Changes in 0.2.19 — **multiple assignment in the Lua subset**. Programs can
+> now write `a, b = b, a`: every right-hand value is evaluated before any
+> target is written, so the swap reads the old pair; fewer values than
+> targets pad with `nil`, extra values are evaluated and discarded, and
+> locals, globals and table-index targets (`t[1], t[2] = t[2], t[1]`) all
+> take part. A named call in the last right-hand slot expands exactly as it
+> already did in a `local` list, and a suspension mid-assignment abandons
+> the pass whole so deterministic replay re-derives it identically.
+> Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **multiple assignment** in the Lua subset — the next item on the
-§"Gaps" language-features line that is self-contained in the subset
-(*"`in`/generic `for`, multiple returns and multiple assignment, …"*; generic
-`for` stays behind the missing iterator-library surface, so it is not the
-next slice). **Why it fits the tier (`deep`):** further runtime behaviour
-behind the existing computer, no new content or renderer; the design
-constraint is the same replay model — all right-hand values are evaluated
-before any target is written, so a swap `a, b = b, a` reads the old values,
-and a suspension mid-assignment abandons the pass whole for replay to
-re-derive. **In-game assertion:** load
-`local a, b = 1, 2 a, b = b, a print(a, b)` and require screen lines exactly
-`2<TAB>1`, `SELFTEST=assignment` inverting to `FAIL`/`EXIT:1`, and phases
-V/W/X/Y/Z/AA/AB green in the same run.
+**Family:** **multiple returns** from user functions in the Lua subset —
+the next item on the §"Gaps" language-features line that this slice's
+measurement left precisely scoped (*"multiple returns (user functions
+still return one value)"*; generic `for` stays behind the missing
+iterator-library surface, so it is not the next slice). **What was found:**
+`call_function` answers one `Value` and `Flow::Return` carries one value,
+so a `return 1, 2` today is unparseable and `call_named_multi` wraps a
+user function's single answer in a one-element list; only the multi-value
+builtins (`os.pullEvent`, `rednet.receive`) actually expand. **Why it fits
+the tier (`deep`):** further runtime behaviour behind the existing
+computer, no new content or renderer; the design is the same explist model
+as multiple assignment — `return` takes an expression list, a call in
+last explist position (named **or** computed callee) expands to all of
+them, and truncation/padding follow assignment's arity rules, all
+replay-identical. **In-game assertion:** load
+`local function pair() return 1, 2 end local a, b = pair() print(a, b)` and
+require screen lines exactly `1<TAB>2`, `SELFTEST=returns` inverting to
+`FAIL`/`EXIT:1`, and phases V/W/X/Y/Z/AA/AB/AC green in the same run.
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.18, 174,988 B, sha256 `36bf258f0b55dcd2aa3bd45bdaf8a662f081da18d6c481de0d84caef4dc78500`, 185 entries, at the pin
+**Current — 0.2.19, 176,739 B, sha256 `c58d1416f2ae77b2ca09375395459a74942c96e67fc45d800b6a558834f7745a`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-20 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.19-assignment.log` (the runtime red run,
+`0 passed; 7 failed`, `TEST_EXIT:101`), `assignment-0.2.19-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **216 passed**), `assignment-0.2.19-build.log`
+(two lock-free builds `cmp`-identical), `assignment-0.2.19-check-fits.log` (`check` 0, `fits` 0
+with `--build` naming the full pin sha), `assignment-0.2.19-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.19`), and `e2e-default.log` (phases A–AC, G;
+phase AC printing exactly `2<TAB>1`, `9<TAB>nil`, `7<TAB>8` and `2<TAB>1`, phases
+V/W/X/Y/Z/AA/AB green earlier in the same run) /
+`e2e-selftest-assignment.log` (`FAIL` + `EXIT:1` at phase AC) — the same two logs are copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.19; `check-e2e-logs.py computercraft --strict` counts both copies.
+
+**Previous — 0.2.18, 174,988 B, sha256 `36bf258f0b55dcd2aa3bd45bdaf8a662f081da18d6c481de0d84caef4dc78500`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-19 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.18-repeat.log` (the runtime red run,
 `0 passed; 6 failed`, `TEST_EXIT:101`), `repeat-0.2.18-ladder.log` (fmt 0, clippy

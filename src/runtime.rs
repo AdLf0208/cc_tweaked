@@ -717,10 +717,13 @@ enum Stmt {
         function: Box<Expr>,
     },
     Assign {
-        /// A [`Expr::Name`] or an indexed name (`t[1]`, `t.x`, `t[1][2]`): the parser
-        /// refuses every other root, as Lua does.
-        target: Expr,
-        value: Expr,
+        /// [`Expr::Name`]s and indexed names (`t[1]`, `t.x`, `t[1][2]`): the
+        /// parser refuses every other target, as Lua does. A function
+        /// declaration (`function t.f(...) … end`) is a one-element list.
+        targets: Vec<Expr>,
+        /// The right-hand expression list, evaluated in full — in order —
+        /// before any target is written (see [`Machine::execute`]).
+        values: Vec<Expr>,
     },
     /// A call used as a statement (`print(1)`, `os.pullEvent()`): its answers are
     /// dropped, but a suspension still suspends.
@@ -1083,7 +1086,10 @@ impl Parser {
                 return Err(self.error("method definitions are not in this port's Lua subset"));
             }
             let value = self.function_tail()?;
-            return Ok(Stmt::Assign { target, value });
+            return Ok(Stmt::Assign {
+                targets: vec![target],
+                values: vec![value],
+            });
         }
         if self.eat_keyword(Keyword::Break) {
             return Ok(Stmt::Break);
@@ -1091,26 +1097,37 @@ impl Parser {
         if self.check_keyword(Keyword::Until) {
             return Err(self.error("'until' without a 'repeat'"));
         }
-        // The remaining statements are an assignment to a name or an indexed name
-        // (`t[1] = 9`, `t.x = 9`) or a call used as a statement. Parse the head as
-        // an expression first, then let what follows decide which it is.
-        let target = self.simple_expression()?;
+        // The remaining statements are an assignment to one or more names or
+        // indexed names (`t[1] = 9`, `a, t.x = 9, 8`) or a call used as a
+        // statement. Parse the comma-separated heads as simple expressions
+        // first (a call's own commas are consumed inside it), then let what
+        // follows — `=` or neither — decide which it is.
+        let mut targets = vec![self.simple_expression()?];
+        while self.eat(Symbol::Comma) {
+            targets.push(self.simple_expression()?);
+        }
         if self.eat(Symbol::Assign) {
-            if !assignable(&target) {
+            if targets.iter().any(|target| !assignable(target)) {
                 return Err(self.error(
                     "cannot assign there: only a name or an indexed name can be assigned to",
                 ));
             }
-            let value = self.expression()?;
-            return Ok(Stmt::Assign { target, value });
+            let mut values = vec![self.expression()?];
+            while self.eat(Symbol::Comma) {
+                values.push(self.expression()?);
+            }
+            return Ok(Stmt::Assign { targets, values });
         }
-        match target {
-            Expr::Call { .. } | Expr::CallValue { .. } => Ok(Stmt::Call(target)),
-            _ => Err(self.error(&format!(
-                "expected a call or an assignment, found {}",
-                self.describe()
-            ))),
+        if targets.len() == 1 {
+            let target = targets.into_iter().next().expect("exactly one target");
+            if matches!(target, Expr::Call { .. } | Expr::CallValue { .. }) {
+                return Ok(Stmt::Call(target));
+            }
         }
+        Err(self.error(&format!(
+            "expected a call or an assignment, found {}",
+            self.describe()
+        )))
     }
 
     fn if_statement(&mut self) -> Result<Stmt, LuaError> {
@@ -1800,27 +1817,41 @@ impl Machine<'_> {
         Ok(Flow::Normal)
     }
 
+    /// Evaluates an expression list in order, keeping every answer: Lua's
+    /// explist rule is that only the **last** expression expands a call's
+    /// multiple returns, which is how `local t,c,r,m = os.pullEvent(...)`
+    /// binds — and, since this slice, how a plain multiple assignment binds
+    /// the same way. A named call in the last slot goes through
+    /// [`Self::call_named_multi`] (the multi-value builtins expand; a
+    /// program function contributes its one return, there being no multiple
+    /// returns from user functions in this subset); a call in any other
+    /// slot is evaluated as a single value, its first return. Every
+    /// expression is evaluated even when the caller will discard extras,
+    /// so their side effects happen, as in Lua.
+    fn evaluate_list(&mut self, values: &[Expr]) -> FlowResult<Vec<Value>> {
+        let mut resolved: Vec<Value> = Vec::new();
+        for (index, expression) in values.iter().enumerate() {
+            if index + 1 == values.len()
+                && let Expr::Call { callee, args } = expression
+            {
+                let mut arguments = Vec::with_capacity(args.len());
+                for argument in args {
+                    arguments.push(self.evaluate(argument)?);
+                }
+                resolved.extend(self.call_named_multi(callee, &arguments)?);
+                continue;
+            }
+            resolved.push(self.evaluate(expression)?);
+        }
+        Ok(resolved)
+    }
+
     /// Runs one statement and reports how it ended the block.
     fn execute(&mut self, statement: &Stmt) -> FlowResult<Flow> {
         self.tick()?;
         match statement {
             Stmt::Local { names, values } => {
-                // Lua's explist: only the last expression expands a call's multiple
-                // returns, which is how `local t,c,r,m = os.pullEvent(...)` binds.
-                let mut resolved: Vec<Value> = Vec::new();
-                for (index, expression) in values.iter().enumerate() {
-                    if index + 1 == values.len()
-                        && let Expr::Call { callee, args } = expression
-                    {
-                        let mut arguments = Vec::with_capacity(args.len());
-                        for argument in args {
-                            arguments.push(self.evaluate(argument)?);
-                        }
-                        resolved.extend(self.call_named_multi(callee, &arguments)?);
-                        continue;
-                    }
-                    resolved.push(self.evaluate(expression)?);
-                }
+                let resolved = self.evaluate_list(values)?;
                 for (index, name) in names.iter().enumerate() {
                     let value = resolved.get(index).cloned().unwrap_or(Value::Nil);
                     if let Some(scope) = self.scopes.last() {
@@ -1839,9 +1870,24 @@ impl Machine<'_> {
                     scope.borrow_mut().insert(name.clone(), value);
                 }
             }
-            Stmt::Assign { target, value } => {
-                let value = self.evaluate(value)?;
-                self.assign_target(target, value)?;
+            Stmt::Assign { targets, values } => {
+                // Multiple assignment: the whole right-hand list is evaluated
+                // first, in order, and only then are the targets written, in
+                // order — so `a, b = b, a` swaps the old values, and a
+                // suspension or error mid-RHS (`os.pullEvent` in the list)
+                // abandons the pass whole: no target has been written when
+                // the abort propagates, and deterministic replay re-derives
+                // the identical list from the identical AST. Fewer values
+                // than targets pad with nil; extras are evaluated (their
+                // side effects happen) and discarded. Index keys are
+                // evaluated at write time by `assign_target`, in target
+                // order — the single-assignment timing this subset has
+                // always had, recorded in the port notes.
+                let resolved = self.evaluate_list(values)?;
+                for (index, target) in targets.iter().enumerate() {
+                    let value = resolved.get(index).cloned().unwrap_or(Value::Nil);
+                    self.assign_target(target, value)?;
+                }
             }
             Stmt::Call(expression) => {
                 // A call as a statement: its answers are dropped, but evaluating it
@@ -3030,6 +3076,105 @@ mod tests {
         );
         assert_eq!(outcome, Outcome::Done);
         assert_eq!(lines, ["1", "2", "3"]);
+    }
+
+    // ----------------------------------------------------- multiple assignment
+
+    #[test]
+    fn multiple_assignment_swaps_the_old_values_before_writing() {
+        // Every RHS value is evaluated before any target is written, so the
+        // swap reads the old pair — for locals and for globals alike.
+        assert_eq!(out("local a, b = 1, 2 a, b = b, a print(a, b)"), ["2\t1"]);
+        assert_eq!(out("a, b = 1, 2 a, b = b, a print(a, b)"), ["2\t1"]);
+    }
+
+    #[test]
+    fn multiple_assignment_pads_missing_rhs_with_nil_and_discards_extras() {
+        // Fewer RHS values than targets: the rest are nil (Lua's rule).
+        assert_eq!(out("local a, b = 1, 2 a, b = 9 print(a, b)"), ["9\tnil"]);
+        // More RHS values than targets: the extras are discarded — but they
+        // are still evaluated (the counter moves).
+        assert_eq!(
+            out("local n = 0 local function inc() n = n + 1 return 99 end \
+                 local a, b = 0, 0 a, b = 7, 8, inc() print(a, b, n)"),
+            ["7\t8\t1"]
+        );
+    }
+
+    #[test]
+    fn multiple_assignment_swaps_table_indexes_before_writing() {
+        assert_eq!(
+            out("local t = {1, 2} t[1], t[2] = t[2], t[1] print(t[1], t[2])"),
+            ["2\t1"]
+        );
+        // A dotted field target mixes with a name target in one assignment.
+        assert_eq!(
+            out("local t = {x = 1} local a = 9 t.x, a = a, t.x print(t.x, a)"),
+            ["9\t1"]
+        );
+    }
+
+    #[test]
+    fn multiple_assignment_last_call_expands_like_a_local() {
+        // A named call in the last RHS slot expands to its values, exactly as
+        // in a `local` explist: `os.pullEvent` answers name, channel,
+        // reply channel, message and distance.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(
+            "local a, b = 1, 2 a, b = os.pullEvent('modem_message') print(a, b)",
+            &events,
+        );
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["modem_message\t65536"]);
+    }
+
+    #[test]
+    fn multiple_assignment_nonlast_call_answers_one_value() {
+        // A call before the last RHS slot is truncated to its first value.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(
+            "local a, b = 1, 2 a, b = os.pullEvent('modem_message'), 9 print(a, b)",
+            &events,
+        );
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["modem_message\t9"]);
+    }
+
+    #[test]
+    fn multiple_assignment_whose_rhs_suspends_replays_identically() {
+        // The suspending call sits mid-RHS (after `b` was read): with no event
+        // queued the pass abandons whole and nothing is printed; replayed
+        // with the event present, the same assignment derives the same pair.
+        let program = "local a, b = 1, 2 a, b = b, os.pullEvent('modem_message') print(a, b)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert_eq!(lines, Vec::<String>::new());
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["2\tmodem_message"]);
+    }
+
+    #[test]
+    fn multiple_assignment_refuses_a_non_assignable_target() {
+        let error = err("1, a = 2, 3");
+        assert!(
+            matches!(&error, LuaError::Syntax { message, .. } if message.contains("cannot assign there")),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

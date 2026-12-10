@@ -38,8 +38,12 @@ name = "CC: Tweaked"
 # `repeat ... until <cond>`: the body runs at least once, `until` is evaluated at the
 # end of each pass in the body scope (body locals are visible to it), a `break` exits
 # without evaluating `until`, and a `return` inside unwinds the function, not the loop.
+# 0.2.19 is multiple assignment: `a, b = b, a` evaluates every right-hand value
+# before any target is written (so the swap reads the old pair), pads missing
+# values with nil, discards extras, and abandons the pass whole when a
+# right-hand call suspends, for deterministic replay to re-derive.
 # The registry entry, the file name and the release must agree.
-version = "0.2.18"
+version = "0.2.19"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -124,6 +128,12 @@ in the body drives the condition), a `break` inside exits without evaluating
 `until` at all, and a `return` inside unwinds the enclosing function, not the loop;
 each pass runs in a fresh body frame that stays live for the condition, and a
 suspension abandons the pass whole so deterministic replay re-derives it identically.
+At 0.2.19 the Lua subset has multiple assignment: `a, b = b, a` evaluates every
+right-hand value before any target is written, so the swap reads the old pair;
+fewer right-hand values than targets pad with nil, extra values are evaluated
+and discarded, locals, globals and table-index targets all take part, and a
+named call in the last right-hand slot expands as it already did in a `local`
+list; a suspension mid-assignment abandons the pass whole for replay.
 The ROM, coroutines and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types
