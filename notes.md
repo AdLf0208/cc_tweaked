@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.15` (timers).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.16` (functions and closures).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -54,6 +54,11 @@ peripheral answers (`peripheral.getNames` included), which removes slice 13's
 and the `timer` event, `os.setAlarm`/`os.cancelAlarm` and the `alarm` event, and the
 timed `rednet.receive`/`lookup` forms slice 15 left `blocked(no-timer)`.
 `runtime.rs` changes again (sha256 `f07eb3db…c47`);
+`0.2.16` is **slice 17 — functions and closures** (§"Slice 17" below): the Lua subset
+gains function values — `local function` and global `function` declarations, anonymous
+function expressions, calls of locals/globals/table fields, one returned value, recursion
+and shared upvalue capture — replay-safe as owned AST plus captured scope frames.
+`runtime.rs` changes again (sha256 `4ee12030695894aa94e81708e42d35a55811b2f7d44fba2cb095371fbee1a309`);
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -1483,30 +1488,174 @@ sdk logs, the fresh 183-test ladder is `timers-0.2.15-ladder.log`).
 > artefact's 2-second default wait is not carried), and an alarm set once is not
 > retargeted by a later `/time set`. Complete CCPL source inside the package.
 
+## Slice 17 (0.2.16) — functions and closures in the Lua subset
+
+**The gap line it comes from** (§"Slice 16", `## Next slice`): *"functions and
+closures in the Lua subset (notes §"Gaps" language-features line; tables done in
+slice 14) — gate on replay-safe function values first"*. This slice retires the
+functions/closures item on that line.
+
+**The replay-safety gate, answered before any parser change.** A function value
+is an **owned value**, like slice 14's table: `LuaFunction { id, params, body,
+captured }` — the body is the parsed AST cloned at definition, and `captured`
+is the defining scope chain. Scopes are now shared frames
+(`Rc<RefCell<BTreeMap<String, Value>>>`): a closure captures frame pointers, so
+an upvalue assignment is visible to later calls and to other closures over the
+same frame, while deterministic replay rebuilds the frames, the counter cells
+and the function ids (a per-run creation counter, assigned in definition order)
+identically on every resume. Calling swaps in the captured frames under a fresh
+parameter frame and restores the caller's afterwards; a suspension inside a
+function (`os.pullEvent`, `rednet.receive`) propagates as `Abort::Suspend` and
+the resumed run replays the definition exactly as it replays a table (slice 14).
+Call depth is bounded at `MAX_CALL_DEPTH` = 256, the analogue of the step budget
+(256 nested Rust call chains is far inside the server thread's stack; the step
+budget alone would let depth reach thousands).
+
+What the gate **refuses**, recorded per part: a function has no saved-event
+snapshot form — `blocked(function-snapshot)`. The NBT event encoding gains no
+function shape (a function there encodes as `nil`, the safety net only), and
+`rednet.send`/`broadcast` refuse a function message, including one nested in a
+table, with Lua's error (`attempt to send a function value …`); a table likewise
+cannot be keyed by a function. Coroutine yield as a function mechanism is
+`blocked(coroutine-yield)`: suspension stays the queue's alone, which is exactly
+why a suspended call replays. No API return in this subset is a function, so
+nothing is lost at the boundary today.
+
+**Claimed semantics (each unit-tested):**
+
+- Declarations and expressions: `local function f(…) … end` (the name is declared
+  before the closure is made, so recursion works), `function f(…) … end` and
+  `function t.f(…) … end` (an assignment of a function value), and anonymous
+  `function(…) … end` as an expression anywhere a value stands, including an
+  immediate call `(function(x) … end)(41)`.
+- Calls: a program-defined function value wins over the builtin globals of the
+  same name; a defined non-function is `attempt to call a … value`. Calls resolve
+  through locals, globals and table fields (`t.f(14)`), and a call used anywhere
+  a value stands answers its one return.
+- Returns: `return expr` carries one value out of any nesting (`if`, `while`,
+  `for`, `do`) to the function boundary; falling off the end, a bare `return`,
+  a missing argument and an extra argument answer `nil`/ignore, as Lua does.
+  A chunk-level `return expr` ends the chunk and its value is dropped.
+- Capture: upvalues are the shared defining frames — the counter increments
+  across calls (`1<TAB>2`), two calls of one maker capture distinct frames
+  (`make(1)`/`make(2)` answer `1`/`2`), and a suspension between calls replays
+  the capture without resetting or skipping it. `==` on functions is identity
+  (the creation id): a copy compares equal, a fresh closure does not. A function
+  prints as the one deterministic word `function`.
+- Recorded deviations: capture is the live scope **frame**, not a per-variable
+  cell, so a local declared later in the same block is visible to an earlier
+  closure that looks it up (upstream would not see it; the counter form this
+  slice proves is unaffected). Varargs (`...`), method definitions
+  (`function t:m()`), multiple returns from user functions and tail calls are
+  not in the subset (the parser names the first two; multiple returns stay the
+  queue builtins' alone).
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.16-functions.log`).**
+The thirteen new runtime tests against the parser/evaluator that refused
+`function`: `183 passed; 13 failed`, `TEST_EXIT:101` — `expected a name, found
+'Function'`, `break/repeat/function are not in this port's Lua subset`, and
+`attempt to call a nil value (global 'x')` for the number call. Green: **196
+tests** (183 before + 13 `runtime`), clippy `-D warnings` 0, `fmt --check` clean
+(`functions-0.2.16-ladder.log`). `runtime.rs` sha256
+`4ee12030695894aa94e81708e42d35a55811b2f7d44fba2cb095371fbee1a309`.
+
+**Coverage of the functions slice**
+
+| family | state | how |
+|---|---|---|
+| `local function` declaration + call (`twice(21)`) | **tested** | unit; in game phase Z: screen exactly `42` |
+| closure counter, shared upvalue across calls in one run | **tested** | unit; in game phase Z: exactly `1<TAB>2` |
+| anonymous function expression + immediate call | **tested** | unit |
+| function stored in a table, called through the field | **tested** | unit |
+| global `function name()` statement | **tested** | unit |
+| recursion (`fact(5)`) | **tested** | unit |
+| distinct captures per maker call | **tested** | unit |
+| no-return / missing-argument `nil` | **tested** | unit |
+| `return` inside a loop exits the function | **tested** | unit |
+| deterministic print + identity `==` | **tested** | unit |
+| calling a non-function | **tested** | unit (`attempt to call a number value`) |
+| suspension inside a function replays its captures | **tested** | unit: counter prints `1`, suspends at the pull, resumed prints `2<TAB>modem_message` once |
+| function snapshot (saved events, rednet messages, table keys) | **blocked(function-snapshot)** | rednet send refused in unit + error text; saved encoding has no function form (nil safety net in `lib.rs`), so a function can neither be queued nor saved |
+| coroutines (`coroutine.yield` as a call mechanism) | **blocked(coroutine-yield)** | suspension is the event queue's only; user functions suspend through it and replay |
+| varargs, method definitions, multiple returns from user functions | **not ported** | parser refuses `...` and `function t:m()` by name; returns carry one value |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) regression | **tested** | same default run, before Z: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello`, `timer<TAB>true`, `alarm<TAB>true` |
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–Z, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.16`):
+
+```
+== Z: functions and closures — declarations, calls, captured upvalues ==
+  the function program's print(twice(21)): 42
+  the closure counter's print(c(), c()): 1<TAB>2
+  the third computer unchanged by the function programs: nil
+PASS: (0.2.16) … (+ EXIT:0)
+```
+
+Phases V, W, X and Y are green earlier in the same run. `SELFTEST=functions`
+expects `43` and ends
+`FAIL: the function program's print(twice(21)): expected [43], got [42] …`
++ `EXIT:1` at phase Z (`e2e-selftest-functions.log`; V/W/X/Y green before it in
+that run). No screenshot leg was run (`--offscreen` chat/screen readouts only;
+the claim has no rendered output), so no visual check is claimed. The older
+`SELFTEST` legs were not re-run at 0.2.16; their logs remain the earlier runs
+and are not claimed here.
+
+**Delivered package 0.2.16:** **172,543 B**, sha256
+`a017d78070a04b42829f802d07c3afd755c1c446d3ec5369958719932c74b6fd`, 185 entries, no
+packed `Cargo.lock`; two builds `cmp`-identical (`functions-0.2.16-build.log` —
+the first build packed a locally generated `Cargo.lock`, so the lock was removed
+and both confirming builds are lock-free and identical).
+`check` exit 0 (`computercraft 0.2.16 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
+`HORIZON_SDK_BASE` at the pin channel) (`functions-0.2.16-check-fits.log`);
+`verify-sdk-package.py computercraft` exit 0 (1/1; its tests line reads the older
+`sdk-test.log`, the fresh 196-test ladder is `functions-0.2.16-ladder.log`).
+
+### Changelog for the update (append to the 0.2.15 record)
+
+> Changes in 0.2.16 — **functions and closures in the Lua subset**. Programs can
+> now declare `local function twice(x) return x * 2 end`, assign anonymous
+> functions, store them in tables and call them back, recurse, and return one
+> value from any nesting; a closure captures its defining scope by shared frame,
+> so `local c = counter() print(c(), c())` prints `1<TAB>2`, and a definition
+> rebuilt by deterministic replay after a suspension is byte-identical, captures
+> included. A function cannot be keyed in a table or sent over rednet (no snapshot
+> form exists for one), and varargs, method definitions and multiple returns from
+> user functions are not carried. Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **functions and closures** in the Lua subset — the largest language
-surface still missing. **Gap line:** verbatim from §"Gaps" ("Language features"):
-*"tables, functions and closures, `break`, `repeat`, `in`/generic `for`, multiple
-returns and multiple assignment, metamethods, `pcall`/`error`, …"* — tables landed
-in slice 14; functions are the next item on that line.
-
-**Why it fits the tier (`deep`):** further runtime behaviour behind the existing
-computer, no new content or renderer. Deterministic replay is the constraint to
-design against first: a function value must rebuild identically on every replay
-(owned value like `Table`, capturing its defining scopes by value), and calls of
-locals/globals must take the same suspension path the builtins take. Gate it on
-that design before writing the parser changes.
-
-**In-game assertion:** load `local function twice(x) return x * 2 end print(twice(21))`
-on a computer and require its `/computercraft screen` `lines` to be exactly `42`,
-with a closure counter (`local function counter() local n = 0 return function() n = n + 1 return n end end local c = counter() print(c(), c())` → `1<TAB>2`)
-proving capture under replay, `SELFTEST=functions` inverting the expected line to
-`FAIL`/`EXIT:1`, and phases V/W/X/Y green in the same run.
+**Family:** **`break`** in the Lua subset — the next item on the §"Gaps"
+language-features line after functions (*"`break`, `repeat`, `in`/generic `for`,
+multiple returns and multiple assignment, …"*). **Why it fits the tier (`deep`):**
+further runtime behaviour behind the existing computer, no new content or
+renderer; the design constraint is the same replay model — `break` is a control
+signal in the block-flow result, distinct from `return`, that unwinds only to the
+innermost enclosing loop and rebuilds identically on replay. **In-game
+assertion:** load `for i = 1, 10 do if i == 4 then break end print(i) end` and
+require screen lines exactly `1|2|3`, with a `while`-loop `break` answering the
+same way, `SELFTEST=break` inverting to `FAIL`/`EXIT:1`, and phases V/W/X/Y/Z
+green in the same run.
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.15, 168,464 B, sha256 `a1da40dcde3d76d6c0a0a3a458c8d2822bcc2d72f4b0a5c9cff50e5e97d63f70`, 185 entries, at the pin
+**Current — 0.2.16, 172,543 B, sha256 `a017d78070a04b42829f802d07c3afd755c1c446d3ec5369958719932c74b6fd`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-17 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.16-functions.log` (the runtime red run,
+`183 passed; 13 failed`, `TEST_EXIT:101`), `functions-0.2.16-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **196 passed**), `functions-0.2.16-build.log` (two lock-free builds
+`cmp`-identical; the first attempt packed a local `Cargo.lock` and was rebuilt without it),
+`functions-0.2.16-check-fits.log` (`check`/`fits` 0 at `11cd443` with `HORIZON_SDK_BASE` at
+the pin channel), `functions-0.2.16-verify-package.log` (exit 0, 1/1),
+`functions-0.2.16-launcher-build.log` (`Compiling computercraft (1 of 1)`, `0.2.16`), and
+`e2e-default.log` (phases A–Z, G; phase Z printing exactly `42` and `1<TAB>2`, phases
+V/W/X/Y green earlier in the same run) / `e2e-selftest-functions.log` (`FAIL` + `EXIT:1`
+at phase Z) — the same two logs are copied to `../_shared/evidence/computercraft/`.
+The older `SELFTEST` legs were not re-run at 0.2.16; `check-e2e-logs.py computercraft
+--strict` counts both copies.
+
+**Previous — 0.2.15, 168,464 B, sha256 `a1da40dcde3d76d6c0a0a3a458c8d2822bcc2d72f4b0a5c9cff50e5e97d63f70`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-16 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.15-timers.log` (the pure red run,
 `6 passed; 12 failed`, `TEST_EXIT:101`), `red-0.2.15-runtime.log` (the runtime red run,

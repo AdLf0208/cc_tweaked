@@ -8,7 +8,9 @@
 // the ROM. `notes.md` carries the exact gap list.
 //
 // Pure: no world access, no I/O. The terminal is a value the glue owns.
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 /// The biggest number of statements and expressions one program may evaluate
 /// before the computer stops it. CC kills a program that never yields with
@@ -27,6 +29,23 @@ pub const MAX_STRING_BYTES: usize = 64 * 1024;
 /// often a program runs, not how much one table can claim (`t[i] = i` in a loop),
 /// so a table stops here the way a built string stops at [`MAX_STRING_BYTES`].
 pub const MAX_TABLE_ENTRIES: usize = 10_000;
+
+/// The deepest user-function call nesting one program may reach. The step
+/// budget bounds total work, not recursion depth, and each Lua call is Rust
+/// stack frames: without a depth bound a recursive program would overflow
+/// the server thread's stack before it spent its steps.
+pub const MAX_CALL_DEPTH: usize = 256;
+
+/// One scope frame, shared between the running program and every closure
+/// that captured it: a closure captures the frames (by `Rc`), so assignment
+/// through an upvalue is visible to every closure over that frame and to the
+/// code that declared the name, exactly as Lua's upvalues behave. A call
+/// creates fresh frames, so two calls of one maker capture distinct frames.
+type Frame = Rc<RefCell<BTreeMap<String, Value>>>;
+
+fn new_frame() -> Frame {
+    Rc::new(RefCell::new(BTreeMap::new()))
+}
 
 /// The terminal the block screen shows: 16 columns of 6-px glyphs across the
 /// face and 10 rows of 9-px lines (upstream's basic terminal is 51x19; a
@@ -322,11 +341,13 @@ pub fn run_events_with(
     let mut machine = Machine {
         terminal,
         world,
-        scopes: vec![BTreeMap::new()],
+        scopes: vec![new_frame()],
         steps: 0,
         line: 1,
         events,
         cursor: 0,
+        call_depth: 0,
+        next_function_id: 1,
     };
     match machine.run(&chunk) {
         Ok(()) => Ok(Outcome::Done),
@@ -683,11 +704,17 @@ impl Lexer<'_> {
 
 // ---------------------------------------------------------------- syntax tree
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Stmt {
     Local {
         names: Vec<String>,
         values: Vec<Expr>,
+    },
+    /// `local function name(params) body end`: the name is declared (as
+    /// `nil`) before the closure is made, so the body can call itself.
+    LocalFunction {
+        name: String,
+        function: Box<Expr>,
     },
     Assign {
         /// A [`Expr::Name`] or an indexed name (`t[1]`, `t.x`, `t[1][2]`): the parser
@@ -714,10 +741,11 @@ enum Stmt {
         body: Vec<Stmt>,
     },
     Do(Vec<Stmt>),
-    Return,
+    /// `return` or `return expr` (one value; multiple returns stay a gap).
+    Return(Option<Box<Expr>>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Expr {
     Nil,
     Bool(bool),
@@ -732,18 +760,25 @@ enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
-    /// A call of a named global: `print(1)`, `peripheral.call('right', 'getType')`. The callee
-    /// is a (possibly dotted) name, not a value: the only callables are the globals this file
-    /// implements, so a dotted path followed by `(` is this form and never an indexed read.
+    /// A call of a named callee: `print(1)`, `peripheral.call('right', 'getType')`,
+    /// `twice(21)`, `t.f(14)`. At runtime a name the program itself defined as a
+    /// function value wins; otherwise the dotted path names one of the globals
+    /// this file implements.
     Call {
         callee: String,
         args: Vec<Expr>,
     },
-    /// A call of a computed value (`t.x()`, `{3, 4}()`): the subset has no function
-    /// values, so evaluating it is Lua's `attempt to call a … value` error.
+    /// A call of a computed value (`(function(x) … end)(1)`, `t[1]()`): the
+    /// evaluator calls it when it is a function value.
     CallValue {
         callee: Box<Expr>,
         args: Vec<Expr>,
+    },
+    /// A function value: `function(params) body end`. Evaluating it captures
+    /// the defining scope chain (see [`LuaFunction`]).
+    Function {
+        params: Vec<String>,
+        body: Vec<Stmt>,
     },
     /// A table constructor: `{3, 4}`, `{x = 5}`, `{[10] = "ten"}`.
     Table(Vec<TableField>),
@@ -755,7 +790,7 @@ enum Expr {
 }
 
 /// One field of a [`Expr::Table`] constructor.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum TableField {
     /// A positional value: `{3, 4}` stores at `[1]`, `[2]`, … in order.
     Positional(Expr),
@@ -941,6 +976,14 @@ impl Parser {
 
     fn statement(&mut self) -> Result<Stmt, LuaError> {
         if self.eat_keyword(Keyword::Local) {
+            if self.eat_keyword(Keyword::Function) {
+                let name = self.name()?;
+                let function = self.function_tail()?;
+                return Ok(Stmt::LocalFunction {
+                    name,
+                    function: Box::new(function),
+                });
+            }
             let mut names = vec![self.name()?];
             while self.eat(Symbol::Comma) {
                 names.push(self.name()?);
@@ -992,23 +1035,42 @@ impl Parser {
             return Ok(Stmt::Do(body));
         }
         if self.eat_keyword(Keyword::Return) {
-            if !matches!(self.peek(), Token::Eof)
-                && !self.check_keyword(Keyword::End)
-                && !self.check_keyword(Keyword::Else)
-                && !self.check_keyword(Keyword::Elseif)
-                && !self.check_keyword(Keyword::Until)
-                && !self.check(Symbol::Semi)
+            let value = if matches!(self.peek(), Token::Eof)
+                || self.check_keyword(Keyword::End)
+                || self.check_keyword(Keyword::Else)
+                || self.check_keyword(Keyword::Elseif)
+                || self.check_keyword(Keyword::Until)
+                || self.check(Symbol::Semi)
             {
-                return Err(self.error("this port's Lua subset returns no values"));
+                None
+            } else {
+                Some(Box::new(self.expression()?))
+            };
+            return Ok(Stmt::Return(value));
+        }
+        if self.eat_keyword(Keyword::Function) {
+            // `function name(...) … end` and `function t.f(...) … end` are an
+            // assignment of a function value; a colon (method) definition is not
+            // in the subset.
+            let mut target = Expr::Name(self.name()?);
+            while self.eat(Symbol::Dot) {
+                let field = self.name()?;
+                target = Expr::Index {
+                    base: Box::new(target),
+                    key: Box::new(Expr::Str(field)),
+                };
             }
-            return Ok(Stmt::Return);
+            if self.check(Symbol::Colon) {
+                return Err(self.error("method definitions are not in this port's Lua subset"));
+            }
+            let value = self.function_tail()?;
+            return Ok(Stmt::Assign { target, value });
         }
         if self.check_keyword(Keyword::Break)
             || self.check_keyword(Keyword::Repeat)
-            || self.check_keyword(Keyword::Function)
             || self.check_keyword(Keyword::Until)
         {
-            return Err(self.error("break/repeat/function are not in this port's Lua subset"));
+            return Err(self.error("break/repeat are not in this port's Lua subset"));
         }
         // The remaining statements are an assignment to a name or an indexed name
         // (`t[1] = 9`, `t.x = 9`) or a call used as a statement. Parse the head as
@@ -1077,6 +1139,26 @@ impl Parser {
         Ok(path)
     }
 
+    /// The `(params) body end` after a `function` keyword, for a declaration
+    /// (`local function f`, `function f`) and for an expression alike.
+    fn function_tail(&mut self) -> Result<Expr, LuaError> {
+        self.expect(Symbol::LParen)?;
+        let mut params = Vec::new();
+        if !self.check(Symbol::RParen) {
+            if self.check(Symbol::Dot) {
+                return Err(self.error("varargs are not in this port's Lua subset"));
+            }
+            params.push(self.name()?);
+            while self.eat(Symbol::Comma) {
+                params.push(self.name()?);
+            }
+        }
+        self.expect(Symbol::RParen)?;
+        let body = self.block()?;
+        self.expect_keyword(Keyword::End)?;
+        Ok(Expr::Function { params, body })
+    }
+
     /// A name used as a value: `x`, a call `print(x)` /
     /// `peripheral.call('right', 'getType')`, or an indexed read `t.x`, `t[1]`.
     /// The lookahead decides: a (dotted) name path followed by `(` is a call of a
@@ -1100,7 +1182,8 @@ impl Parser {
 
     /// The `[key]`, `.field` and `(args)` suffixes on a value: `t[1]`, `t.x`,
     /// `peripheral.getNames('right')[1]`, `{3, 4}[2]`. A `(` suffix on a computed
-    /// value is a [`Expr::CallValue`], which the evaluator refuses (no functions).
+    /// value is a [`Expr::CallValue`], which the evaluator calls when the value
+    /// is a function.
     fn postfix(&mut self, mut base: Expr) -> Result<Expr, LuaError> {
         loop {
             if self.eat(Symbol::LBracket) {
@@ -1265,6 +1348,11 @@ impl Parser {
                 self.advance();
                 self.postfix(Expr::Str(text))
             }
+            Token::Keyword(Keyword::Function) => {
+                self.advance();
+                let function = self.function_tail()?;
+                self.postfix(function)
+            }
             Token::Name(_) => self.name_expression(),
             Token::Symbol(Symbol::LParen) => {
                 self.advance();
@@ -1292,6 +1380,58 @@ pub enum LuaValue {
     /// A Lua table. Tables are **values** in this subset (see [`LuaTable`]): an
     /// assignment copies one deeply, unlike upstream's shared reference.
     Table(Box<LuaTable>),
+    /// A Lua function value (see [`LuaFunction`]): an owned closure over the
+    /// scope frames that were live where it was defined.
+    Function(Box<LuaFunction>),
+}
+
+/// A Lua function value: parameters, a body (owned AST), and the captured
+/// scope chain.
+///
+/// Replay-safety (the slice-17 gate): a function is an **owned value** like
+/// a table. Its body is the parsed AST cloned at definition, and its
+/// captures are `Rc` pointers to the defining frames — shared, so upvalue
+/// assignment is visible across calls, but rebuilt identically every time
+/// deterministic replay re-executes the definition. Its `id` is a per-run
+/// creation counter (definitions happen in the same order on every replay),
+/// which is also its identity for `==`, as upstream compares functions by
+/// identity. A function therefore cannot cross the saved-event snapshot:
+/// [`crate::events`] encoding has no function form (recorded
+/// `blocked(function-snapshot)` in `notes.md`).
+pub struct LuaFunction {
+    id: u64,
+    params: Vec<String>,
+    body: Vec<Stmt>,
+    captured: Vec<Frame>,
+}
+
+impl core::fmt::Debug for LuaFunction {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Never walk the captured frames: a recursive function captures the
+        // frame that holds itself, and a derived `Debug` would not end.
+        f.debug_struct("LuaFunction")
+            .field("id", &self.id)
+            .field("params", &self.params)
+            .field("captured_frames", &self.captured.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for LuaFunction {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            params: self.params.clone(),
+            body: self.body.clone(),
+            captured: self.captured.clone(),
+        }
+    }
+}
+
+impl PartialEq for LuaFunction {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
 }
 
 /// One [`LuaValue::Table`]: a deterministic map from scalar keys to values.
@@ -1336,6 +1476,10 @@ impl TableKey {
             LuaValue::Table(_) => {
                 Err("table index is a table (this subset cannot key a table by a table)".to_owned())
             }
+            LuaValue::Function(_) => Err(
+                "table index is a function (this subset cannot key a table by a function)"
+                    .to_owned(),
+            ),
         }
     }
 
@@ -1506,6 +1650,7 @@ impl Value {
             Self::Number(_) => "number",
             Self::Str(_) => "string",
             Self::Table(_) => "table",
+            Self::Function(_) => "function",
         }
     }
 
@@ -1518,7 +1663,22 @@ impl Value {
             Self::Number(number) => format_number(*number),
             Self::Str(text) => text.clone(),
             Self::Table(_) => "table".to_owned(),
+            Self::Function(_) => "function".to_owned(),
         }
+    }
+}
+
+/// Whether `value` is a function or a table holding one anywhere inside it:
+/// the values a snapshot boundary (a rednet message, a saved event) cannot
+/// carry in this subset.
+fn contains_function(value: &Value) -> bool {
+    match value {
+        Value::Function(_) => true,
+        Value::Table(table) => table
+            .sorted_entries()
+            .iter()
+            .any(|(key, entry)| contains_function(key) || contains_function(entry)),
+        _ => false,
     }
 }
 
@@ -1558,11 +1718,13 @@ type FlowResult<T> = Result<T, Abort>;
 struct Machine<'a> {
     terminal: &'a mut Terminal,
     world: &'a mut dyn World,
-    scopes: Vec<BTreeMap<String, Value>>,
+    scopes: Vec<Frame>,
     steps: u32,
     line: usize,
     events: &'a [crate::events::Event],
     cursor: usize,
+    call_depth: usize,
+    next_function_id: u64,
 }
 
 impl Machine<'_> {
@@ -1582,19 +1744,19 @@ impl Machine<'_> {
         self.exec_block(chunk).map(|_returned| ())
     }
 
-    /// Runs statements in the current scope; `true` when one of them ended the
-    /// chunk (`return`).
-    fn exec_block(&mut self, chunk: &[Stmt]) -> FlowResult<bool> {
+    /// Runs statements in the current scope; `Some(value)` when one of them
+    /// ended the block with `return` carrying `value` (`nil` for a bare one).
+    fn exec_block(&mut self, chunk: &[Stmt]) -> FlowResult<Option<Value>> {
         for statement in chunk {
-            if self.execute(statement)? {
-                return Ok(true);
+            if let Some(returned) = self.execute(statement)? {
+                return Ok(Some(returned));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
-    /// Runs one statement; `true` when it ended the chunk (`return`).
-    fn execute(&mut self, statement: &Stmt) -> FlowResult<bool> {
+    /// Runs one statement; `Some(value)` when it ended the block (`return`).
+    fn execute(&mut self, statement: &Stmt) -> FlowResult<Option<Value>> {
         self.tick()?;
         match statement {
             Stmt::Local { names, values } => {
@@ -1609,16 +1771,27 @@ impl Machine<'_> {
                         for argument in args {
                             arguments.push(self.evaluate(argument)?);
                         }
-                        resolved.extend(self.invoke_multi(callee, &arguments)?);
+                        resolved.extend(self.call_named_multi(callee, &arguments)?);
                         continue;
                     }
                     resolved.push(self.evaluate(expression)?);
                 }
                 for (index, name) in names.iter().enumerate() {
                     let value = resolved.get(index).cloned().unwrap_or(Value::Nil);
-                    if let Some(scope) = self.scopes.last_mut() {
-                        scope.insert(name.clone(), value);
+                    if let Some(scope) = self.scopes.last() {
+                        scope.borrow_mut().insert(name.clone(), value);
                     }
+                }
+            }
+            Stmt::LocalFunction { name, function } => {
+                // Declared first (as nil) so the closure captures the frame
+                // holding its own name and can call itself, as Lua does.
+                if let Some(scope) = self.scopes.last() {
+                    scope.borrow_mut().insert(name.clone(), Value::Nil);
+                }
+                let value = self.evaluate(function)?;
+                if let Some(scope) = self.scopes.last() {
+                    scope.borrow_mut().insert(name.clone(), value);
                 }
             }
             Stmt::Assign { target, value } => {
@@ -1645,8 +1818,8 @@ impl Machine<'_> {
             }
             Stmt::While { condition, body } => {
                 while self.evaluate(condition)?.truthy() {
-                    if self.run_body(body)? {
-                        return Ok(true);
+                    if let Some(returned) = self.run_body(body)? {
+                        return Ok(Some(returned));
                     }
                 }
             }
@@ -1671,30 +1844,39 @@ impl Machine<'_> {
                 if step == 0.0 {
                     return Err(LuaError::runtime(self.line, "'for' step is zero").into());
                 }
-                self.scopes.push(BTreeMap::new());
+                self.scopes.push(new_frame());
                 let mut value = start;
                 while (step > 0.0 && value <= limit) || (step < 0.0 && value >= limit) {
                     self.tick()?;
-                    if let Some(scope) = self.scopes.last_mut() {
-                        scope.insert(name.clone(), Value::Number(value));
+                    if let Some(scope) = self.scopes.last() {
+                        scope
+                            .borrow_mut()
+                            .insert(name.clone(), Value::Number(value));
                     }
-                    if self.run_body(body)? {
+                    if let Some(returned) = self.run_body(body)? {
                         self.scopes.pop();
-                        return Ok(true);
+                        return Ok(Some(returned));
                     }
                     value += step;
                 }
                 self.scopes.pop();
             }
             Stmt::Do(body) => return self.run_body(body),
-            Stmt::Return => return Ok(true),
+            Stmt::Return(value) => {
+                let returned = match value {
+                    Some(expression) => self.evaluate(expression)?,
+                    None => Value::Nil,
+                };
+                return Ok(Some(returned));
+            }
         }
-        Ok(false)
+        Ok(None)
     }
 
-    /// Runs a nested block in its own scope; `true` when it ended with `return`.
-    fn run_body(&mut self, body: &[Stmt]) -> FlowResult<bool> {
-        self.scopes.push(BTreeMap::new());
+    /// Runs a nested block in its own scope; `Some(value)` when it ended with
+    /// `return`.
+    fn run_body(&mut self, body: &[Stmt]) -> FlowResult<Option<Value>> {
+        self.scopes.push(new_frame());
         let result = self.exec_block(body);
         self.scopes.pop();
         result
@@ -1732,12 +1914,20 @@ impl Machine<'_> {
         for key_expression in key_expressions {
             keys.push(self.evaluate(key_expression)?);
         }
-        let Some(slot) = self
+        let frame = self
             .scopes
-            .iter_mut()
+            .iter()
             .rev()
-            .find_map(|scope| scope.get_mut(&root))
-        else {
+            .find(|scope| scope.borrow().contains_key(&root));
+        let Some(frame) = frame else {
+            return Err(LuaError::runtime(
+                self.line,
+                format!("attempt to index a nil value (global '{root}')"),
+            )
+            .into());
+        };
+        let mut scope = frame.borrow_mut();
+        let Some(slot) = scope.get_mut(&root) else {
             return Err(LuaError::runtime(
                 self.line,
                 format!("attempt to index a nil value (global '{root}')"),
@@ -1749,24 +1939,108 @@ impl Machine<'_> {
     }
 
     fn assign(&mut self, name: &str, value: Value) {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(slot) = scope.get_mut(name) {
+        for scope in self.scopes.iter().rev() {
+            let mut frame = scope.borrow_mut();
+            if let Some(slot) = frame.get_mut(name) {
                 *slot = value;
                 return;
             }
         }
-        if let Some(globals) = self.scopes.first_mut() {
-            globals.insert(name.to_owned(), value);
+        if let Some(globals) = self.scopes.first() {
+            globals.borrow_mut().insert(name.to_owned(), value);
         }
     }
 
     fn lookup(&self, name: &str) -> Value {
         for scope in self.scopes.iter().rev() {
-            if let Some(value) = scope.get(name) {
+            if let Some(value) = scope.borrow().get(name) {
                 return value.clone();
             }
         }
         Value::Nil
+    }
+
+    /// Whether any live frame (or a captured one, while a function runs)
+    /// declares `name` — even as `nil`, which still shadows a builtin global.
+    fn is_defined(&self, name: &str) -> bool {
+        self.scopes
+            .iter()
+            .any(|scope| scope.borrow().contains_key(name))
+    }
+
+    /// The value a named callee denotes when the program itself defined it:
+    /// a plain name, or a dotted path through tables (`t.f`). `None` when
+    /// the root name is not defined at all, which leaves the builtin globals
+    /// (`print`, `peripheral.getType`, …) to [`Self::invoke_multi`].
+    fn resolved_callee(&self, callee: &str) -> Option<Value> {
+        let mut parts = callee.split('.');
+        let root = parts.next()?;
+        if !self.is_defined(root) {
+            return None;
+        }
+        let mut value = self.lookup(root);
+        for field in parts {
+            match &value {
+                Value::Table(table) => {
+                    value = table
+                        .get(&Value::Str(field.to_owned()))
+                        .unwrap_or(Value::Nil);
+                }
+                _ => return Some(Value::Nil),
+            }
+        }
+        Some(value)
+    }
+
+    /// Calls a value that must be a function, with already-evaluated
+    /// arguments. The captured frames become the call's scope chain under a
+    /// fresh parameter frame, so upvalues are shared and the caller's scopes
+    /// are restored afterwards — on a suspension too, though a suspended run
+    /// is abandoned whole and rebuilt by replay.
+    fn call_function(&mut self, function: &LuaFunction, arguments: &[Value]) -> FlowResult<Value> {
+        self.tick()?;
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(LuaError::runtime(
+                self.line,
+                format!("too deep a call (the subset stops at {MAX_CALL_DEPTH} nested calls)"),
+            )
+            .into());
+        }
+        let params_frame = new_frame();
+        {
+            let mut frame = params_frame.borrow_mut();
+            for (index, param) in function.params.iter().enumerate() {
+                let value = arguments.get(index).cloned().unwrap_or(Value::Nil);
+                frame.insert(param.clone(), value);
+            }
+        }
+        let saved = core::mem::replace(&mut self.scopes, function.captured.clone());
+        self.scopes.push(params_frame);
+        self.call_depth += 1;
+        let result = self.exec_block(&function.body);
+        self.call_depth -= 1;
+        self.scopes = saved;
+        Ok(result?.unwrap_or(Value::Nil))
+    }
+
+    /// Calls `callee` with evaluated arguments and keeps every answer: a
+    /// program-defined function value wins over the builtin globals, and a
+    /// defined non-function is Lua's `attempt to call` error.
+    fn call_named_multi(&mut self, callee: &str, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        if let Some(value) = self.resolved_callee(callee) {
+            return match &value {
+                Value::Function(function) => {
+                    let function = (**function).clone();
+                    Ok(vec![self.call_function(&function, arguments)?])
+                }
+                other => Err(LuaError::runtime(
+                    self.line,
+                    format!("attempt to call a {} value", other.type_name()),
+                )
+                .into()),
+            };
+        }
+        self.invoke_multi(callee, arguments)
     }
 
     /// Calls a global and keeps every value it answers: `os.pullEvent` answers its event
@@ -2011,6 +2285,12 @@ impl Machine<'_> {
             "rednet.send" => {
                 let recipient = self.number_argument(callee, arguments, 0)?;
                 let message = arguments.get(1).cloned().unwrap_or(Value::Nil);
+                if contains_function(&message) {
+                    return Err(LuaError::runtime(
+                        self.line,
+                        "attempt to send a function value (this subset cannot snapshot functions)",
+                    ));
+                }
                 let protocol = self.optional_text_argument(callee, arguments, 2)?;
                 Ok(Value::Bool(self.world.rednet_send(
                     recipient as i64,
@@ -2020,6 +2300,12 @@ impl Machine<'_> {
             }
             "rednet.broadcast" => {
                 let message = arguments.first().cloned().unwrap_or(Value::Nil);
+                if contains_function(&message) {
+                    return Err(LuaError::runtime(
+                        self.line,
+                        "attempt to send a function value (this subset cannot snapshot functions)",
+                    ));
+                }
                 let protocol = self.optional_text_argument(callee, arguments, 1)?;
                 let _ = self.world.rednet_send(
                     crate::rednet::CHANNEL_BROADCAST,
@@ -2219,16 +2505,30 @@ impl Machine<'_> {
                     .into()),
                 }
             }
+            Expr::Function { params, body } => {
+                let id = self.next_function_id;
+                self.next_function_id = self.next_function_id.saturating_add(1);
+                Ok(Value::Function(Box::new(LuaFunction {
+                    id,
+                    params: params.clone(),
+                    body: body.clone(),
+                    captured: self.scopes.clone(),
+                })))
+            }
             Expr::CallValue { callee, args } => {
                 let callee = self.evaluate(callee)?;
+                let mut values = Vec::with_capacity(args.len());
                 for argument in args {
-                    self.evaluate(argument)?;
+                    values.push(self.evaluate(argument)?);
                 }
-                Err(LuaError::runtime(
-                    self.line,
-                    format!("attempt to call a {} value", callee.type_name()),
-                )
-                .into())
+                match callee {
+                    Value::Function(function) => self.call_function(&function, &values),
+                    other => Err(LuaError::runtime(
+                        self.line,
+                        format!("attempt to call a {} value", other.type_name()),
+                    )
+                    .into()),
+                }
             }
             Expr::Binary {
                 operator,
@@ -2243,7 +2543,7 @@ impl Machine<'_> {
                 // In a single-value context a call answers its first value (Lua's rule
                 // for every explist slot but the last).
                 Ok(self
-                    .invoke_multi(callee, &values)?
+                    .call_named_multi(callee, &values)?
                     .into_iter()
                     .next()
                     .unwrap_or(Value::Nil))
@@ -2359,6 +2659,8 @@ fn equal(left: &Value, right: &Value) -> bool {
         (Value::Str(left), Value::Str(right)) => left == right,
         // Structural, because tables are values here (upstream compares identity).
         (Value::Table(left), Value::Table(right)) => left == right,
+        // Identity, as upstream: a copy of one closure compares equal.
+        (Value::Function(left), Value::Function(right)) => left == right,
         _ => false,
     }
 }
@@ -3478,6 +3780,130 @@ mod tests {
         .expect_err("a negative timeout is an error");
         assert!(
             matches!(&error, LuaError::Runtime { message, .. } if message.contains("non-negative")),
+            "unexpected error: {error}"
+        );
+    }
+
+    // ------------------------------------------------------------- functions
+
+    #[test]
+    fn a_local_function_declaration_can_be_called() {
+        assert_eq!(
+            out("local function twice(x) return x * 2 end print(twice(21))"),
+            ["42"]
+        );
+    }
+
+    #[test]
+    fn a_closure_counter_captures_and_mutates_its_upvalue() {
+        assert_eq!(
+            out(
+                "local function counter() local n = 0 return function() n = n + 1 return n end end local c = counter() print(c(), c())"
+            ),
+            ["1\t2"]
+        );
+    }
+
+    #[test]
+    fn an_anonymous_function_can_be_called_immediately() {
+        assert_eq!(out("print((function(x) return x + 1 end)(41))"), ["42"]);
+    }
+
+    #[test]
+    fn a_function_stored_in_a_table_can_be_called() {
+        assert_eq!(
+            out("local t = {} t.f = function(x) return x * 3 end print(t.f(14))"),
+            ["42"]
+        );
+    }
+
+    #[test]
+    fn a_global_function_statement_defines_a_callable() {
+        assert_eq!(
+            out(r#"function shout(x) return x .. "!" end print(shout("hi"))"#),
+            ["hi!"]
+        );
+    }
+
+    #[test]
+    fn a_local_function_can_recurse() {
+        assert_eq!(
+            out(
+                "local function fact(n) if n <= 1 then return 1 end return n * fact(n - 1) end print(fact(5))"
+            ),
+            ["120"]
+        );
+    }
+
+    #[test]
+    fn two_calls_capture_distinct_upvalue_frames() {
+        assert_eq!(
+            out(
+                "local function make(n) return function() return n end end local a = make(1) local b = make(2) print(a(), b())"
+            ),
+            ["1\t2"]
+        );
+    }
+
+    #[test]
+    fn a_function_without_a_return_answers_nil_and_a_missing_argument_is_nil() {
+        assert_eq!(
+            out("local function f(x) print(x) end print(f())"),
+            ["nil", "nil"]
+        );
+    }
+
+    #[test]
+    fn a_return_inside_a_loop_exits_the_function() {
+        assert_eq!(
+            out(
+                "local function find() for i = 1, 10 do if i == 3 then return i end end return 0 end print(find())"
+            ),
+            ["3"]
+        );
+    }
+
+    #[test]
+    fn a_function_prints_deterministically_and_equality_is_identity() {
+        assert_eq!(
+            out("local function f() end local g = f print(f) print(f == g, f == function() end)"),
+            ["function", "true\tfalse"]
+        );
+    }
+
+    #[test]
+    fn calling_a_number_is_a_runtime_error() {
+        let error = err("local x = 5 x()");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to call a number value")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_suspension_inside_a_function_replays_its_captured_upvalues() {
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(
+            "local function counter() local n = 0 return function() n = n + 1 return n end end local c = counter() print(c()) local e = os.pullEvent('modem_message') print(c(), e)",
+            &events,
+        );
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1", "2\tmodem_message"]);
+    }
+
+    #[test]
+    fn a_function_cannot_be_sent_over_rednet_in_this_subset() {
+        let mut terminal = Terminal::new(51, 19);
+        let error = run_with(
+            "rednet.send(9, function() end)",
+            &mut terminal,
+            &mut RednetStub::default(),
+        )
+        .expect_err("a function cannot cross the snapshot boundary");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("function")),
             "unexpected error: {error}"
         );
     }

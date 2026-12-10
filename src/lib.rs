@@ -442,6 +442,13 @@ fn encode_value(value: &runtime::LuaValue) -> Compound {
             arg.insert("t".into(), Tag::String("s".into()));
             arg.insert("v".into(), Tag::String(text.as_str().into()));
         }
+        // A function has no snapshot form in this subset
+        // (`blocked(function-snapshot)`): it encodes as nil rather than
+        // inventing a serialised body. Senders refuse functions outright
+        // (rednet), so this is only the safety net for a queued event.
+        runtime::LuaValue::Function(_) => {
+            arg.insert("t".into(), Tag::String("z".into()));
+        }
         runtime::LuaValue::Table(_) => {
             arg.insert("t".into(), Tag::String("t".into()));
             let entries = value

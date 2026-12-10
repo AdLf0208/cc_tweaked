@@ -28,9 +28,12 @@ name = "CC: Tweaked"
 # receive/host/unhost/lookup over the modem network and the event queue, and lookup answering
 # a table of hosting ids. 0.2.15 is timers: os.startTimer/os.cancelTimer and the timer event
 # (plus os.setAlarm/cancelAlarm and the alarm event) on the event queue, with timed
-# rednet.receive/rednet.lookup forms answering nil at their timeout.
+# rednet.receive/rednet.lookup forms answering nil at their timeout. 0.2.16 is functions and
+# closures in the Lua subset: local/global function declarations, anonymous functions, calls of
+# function values (including through tables), single-value returns and shared upvalue capture,
+# replay-safe by owned AST plus captured scope frames.
 # The registry entry, the file name and the release must agree.
-version = "0.2.15"
+version = "0.2.16"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -98,7 +101,13 @@ timer event (and os.setAlarm/cancelAlarm the alarm event) on the same queue, wit
 as remaining ticks in the computer's saved compound so a suspended program resumes by the same
 deterministic replay, and the timed rednet.receive/rednet.lookup forms answer nil when their
 timeout fires instead of suspending forever.
-The ROM, functions/coroutines and the wider event kinds, the monitors' colour terminals, the drive's
+At 0.2.16 the Lua subset has function values: local function declarations, global function
+statements, anonymous functions, calls through locals, globals and table fields, one returned
+value, recursion and closures capturing the defining scope by shared frame, so an upvalue
+assignment is visible to later calls; a function is rebuilt identically on every deterministic
+replay. Functions cannot be keyed in tables or sent over rednet (no snapshot form), and there
+are no varargs, method definitions or multiple returns from user functions.
+The ROM, coroutines and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types
 are recorded gaps."""
