@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.17` (`break` in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.18` (`repeat`/`until` in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -64,6 +64,11 @@ and shared upvalue capture — replay-safe as owned AST plus captured scope fram
 the innermost loop, refused at a function boundary, and re-derived identically
 by deterministic replay. `runtime.rs` changes again (sha256
 `1f8d69b80fe04b6ac0438a672180da858a7a67b27492246359bacc70fbee88ff`);
+`0.2.18` is **slice 19 — `repeat`/`until`** (§"Slice 19" below): the subset gains
+a `repeat … until <cond>` loop whose body runs at least once, whose `until`
+condition is evaluated at the end of each pass in the body scope, whose `break`
+exits without evaluating `until`, and whose `return` unwinds the function, not
+the loop — replay-identical like every other loop. `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -117,6 +122,7 @@ One block, one program, one observable:
    `..`, `+ - * / % ^`, `< <= > >= == ~=`, `and`/`or`/`not`, `#` (bytes),
    `local`, assignment (nearest scope, else global), `if`/`elseif`/`else`,
    `while`, numeric `for` with step, `do … end`, `return`, `break` (0.2.17),
+   `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
    comments, blocks and scopes, Lua's precedence table (`..` right-associative,
    `^` right-associative and above unary), `print` tab-separated.
@@ -315,7 +321,7 @@ recorded above, not by reproducing a broken behaviour.
   `horizon-launcher native-lock .` for registry dependencies — but that tool is
   not installed here and adding a VM is a slice of its own.
 - **Language features**: tables, functions and closures, `break` (0.2.17 done),
-  `repeat`,
+  `repeat`/`until` (0.2.18 done),
   `in`/generic `for`, multiple returns and multiple assignment, metamethods,
   `pcall`/`error`, string/table/math/os libraries, `require`/`dofile`,
   coroutines (the basis of every CC API), varargs, `#` on tables, integer
@@ -1690,7 +1696,7 @@ converting it to `Normal` after ending the loop (4 of 7 tests failed with
 | break outside any loop refused | **tested** | unit (error text parsed) |
 | break inside a function's own loop; `return` unaffected | **tested** | unit: prints `1`, `2`, then the return `9` |
 | break after a suspension replays identically | **tested** | unit: loop pulls an event at `i == 2`, breaks at `i == 4`, prints `1\|2\|3` once |
-| `repeat`/`until` | **not ported** | parser still refuses them by name; next slice |
+| `repeat`/`until` | **tested (slice 19)** | landed in 0.2.18; see §"Slice 19" |
 | phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) regression | **tested** | same default run, before AA: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello`, `timer<TAB>true`, `alarm<TAB>true`, `42`, `1<TAB>2` |
 
 **In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
@@ -1740,25 +1746,142 @@ native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`
 > it whole and deterministic replay re-derives it identically. Complete CCPL
 > source inside the package.
 
+## Slice 19 (0.2.18) — `repeat`/`until` in the Lua subset
+
+**The gap line it comes from** (§"Slice 18", `## Next slice`): *"`repeat`/`until`
+— next §Gaps language-features item"*. This slice retires the `repeat` item on
+that line.
+
+**The design, stated before the parser changed.** A `repeat` pass follows the
+established loop model (slice 12's replay, slice 17's function frames, slice
+18's `Flow`), plus `repeat`'s own scope rule:
+
+- **Body scope lives for the whole pass, `until` included.** Each pass pushes
+  a fresh body frame — the same per-pass frame `while`'s body gets — and runs
+  the body in it. The frame is **not popped** when the body ends normally: the
+  `until` condition is evaluated while it is still on the scope stack, so a
+  local declared in the body is visible to the condition, exactly as Lua
+  scopes it. Only then is the frame popped and the next pass started (with a
+  fresh frame, so body locals do not leak between passes).
+- **The body runs at least once.** There is no condition check before the
+  first pass: `repeat print(1) until true` prints `1`.
+- **`break` skips `until` entirely.** A `Break` flow from the body pops the
+  frame and ends the loop without evaluating the condition at all — proved
+  with a condition that would error if it ran on the breaking pass.
+- **`return` unwinds the function, not the loop.** A `Return` flow propagates
+  past the loop unchanged, through the frame pop, to the function (or chunk)
+  boundary, while a `break` raised inside a function called from the body is
+  still refused at that call boundary (`<break> outside loop`, slice 18).
+- **Replay/suspend safety.** The frame pop happens on every path — normal,
+  `break`, `return`, error and suspension alike. A suspension inside the body
+  (`os.pullEvent`) abandons the pass whole via `Abort::Suspend`, frame
+  included; deterministic replay rebuilds the identical frame, passes and
+  `until` evaluations from the identical AST on every resume (unit-tested
+  past a `pullEvent`: the counter prints `1|2|3` once).
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.18-repeat.log`).**
+The six new runtime tests against the parser that refused `repeat`:
+`0 passed; 6 failed`, `TEST_EXIT:101` — every failure is
+`repeat/until are not in this port's Lua subset`. Green: **209 tests**
+(203 before + 6 `runtime`), clippy `-D warnings` 0, `fmt --check` clean
+(`repeat-0.2.18-ladder.log`). `runtime.rs`
+sha256 `2d60b72bc3643b439293e6ad3c10111103fb8a5b81f37bf126df84feae8949cd`.
+One test-program bug was caught by the red-to-green cycle itself: the
+return-inside-`repeat` program carried a stray `end` after `until …` (a
+`repeat` ends at its `until`, not at an `end`); the program, not the parser,
+was fixed.
+
+**Coverage of the repeat slice**
+
+| family | state | how |
+|---|---|---|
+| counter `n == 3` prints 1,2,3, execution continues after | **tested** | unit; in game phase AB: screen lines exactly `1\|2\|3` |
+| body runs at least once (`until true`) | **tested** | unit |
+| body-local visible to `until` (`local c = n … until c == 3`) | **tested** | unit; in game phase AB: exactly `1\|2\|3` |
+| break on the second pass prints exactly `1`, `until` not evaluated | **tested** | unit (the condition errors if evaluated at `n == 2`); in game phase AB: exactly `1`, no error line |
+| `return` inside `repeat` exits the function, not the loop | **tested** | unit: prints `1`, then the return `7`; the post-loop statement never runs |
+| repeat after a suspension replays identically | **tested** | unit: loop pulls an event at `n == 2`, prints `1\|2\|3` once |
+| `repeat` catches only its own `break` (nested loops) | **tested** | the slice-18 `Flow` catch: a break in a nested loop ends that loop; `repeat` converts its own catch to `Normal` like `while`/`for` |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) regression | **tested** | same default run, before AB: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello`, `timer<TAB>true`, `alarm<TAB>true`, `42`, `1<TAB>2`, `1\|2\|3` |
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AB, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.18`). The harness's parsed line format is the screen
+readout's `lines` array joined with `|` — one terminal line per `print`:
+
+```
+== AB: repeat/until — body scope, break skips until ==
+  the repeat-counter program's print(n) lines: 1|2|3
+  the body-local repeat program's print(c) lines: 1|2|3
+  the break-on-second-pass repeat program's print(n) lines: 1
+  the third computer unchanged by the repeat programs: nil
+PASS: (0.2.18) … (+ EXIT:0)
+```
+
+Phases V, W, X, Y, Z and AA are green earlier in the same run. `SELFTEST=repeat`
+expects `1|2|3|4` and ends
+`FAIL: the repeat-counter program's print(n) lines: expected [1|2|3|4], got [1|2|3] …`
++ `EXIT:1` at phase AB (`e2e-selftest-repeat.log`; V/W/X/Y/Z/AA green before it
+in that run). No screenshot leg was run (`--offscreen` chat/screen readouts
+only; the claim has no rendered output), so no visual check is claimed. The
+older `SELFTEST` legs were not re-run at 0.2.18; their logs remain the earlier
+runs and are not claimed here.
+
+**Delivered package 0.2.18:** **174,988 B**, sha256
+`36bf258f0b55dcd2aa3bd45bdaf8a662f081da18d6c481de0d84caef4dc78500`, 185 entries, no
+packed `Cargo.lock`; two builds `cmp`-identical (`repeat-0.2.18-build.log`).
+`check` exit 0 (`computercraft 0.2.18 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
+`HORIZON_SDK_BASE` at the pin channel and `--build` naming the full pin sha)
+(`repeat-0.2.18-check-fits.log`); `verify-sdk-package.py computercraft` exit 0
+(1/1; its tests/clippy lines read older sdk logs, the fresh 209-test ladder is
+`repeat-0.2.18-ladder.log`).
+
+### Changelog for the update (append to the 0.2.17 record)
+
+> Changes in 0.2.18 — **`repeat`/`until` in the Lua subset**. Programs can now
+> write `local n = 0 repeat n = n + 1 print(n) until n == 3`, which prints
+> exactly `1`, `2`, `3`: the body runs at least once, and `until` is evaluated
+> at the end of each pass in the body scope, so a local declared in the body
+> drives the condition. A `break` inside exits without evaluating `until` at
+> all, and a `return` inside unwinds the enclosing function, not the loop.
+> Each pass runs in a fresh body frame that stays live for its condition, and
+> a suspension abandons the pass whole so deterministic replay re-derives it
+> identically. Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **`repeat`/`until`** in the Lua subset — the next item on the
-§"Gaps" language-features line after `break` (*"`repeat`, `in`/generic `for`,
-multiple returns and multiple assignment, …"*). **Why it fits the tier
-(`deep`):** further runtime behaviour behind the existing computer, no new
-content or renderer; the design constraint is the same replay model, plus
-`repeat`'s own scope rule — the `until` condition is evaluated in the body
-scope (locals declared in the body are visible to it), the body runs at
-least once, and a `break` inside a `repeat` body exits it without evaluating
-`until`. **In-game assertion:** load
-`local n = 0 repeat n = n + 1 print(n) until n == 3` and require screen
-lines exactly `1|2|3`, a `repeat` whose `break` leaves on the second pass
-printing exactly `1`, `SELFTEST=repeat` inverting to `FAIL`/`EXIT:1`, and
-phases V/W/X/Y/Z/AA green in the same run.
+**Family:** **multiple assignment** in the Lua subset — the next item on the
+§"Gaps" language-features line that is self-contained in the subset
+(*"`in`/generic `for`, multiple returns and multiple assignment, …"*; generic
+`for` stays behind the missing iterator-library surface, so it is not the
+next slice). **Why it fits the tier (`deep`):** further runtime behaviour
+behind the existing computer, no new content or renderer; the design
+constraint is the same replay model — all right-hand values are evaluated
+before any target is written, so a swap `a, b = b, a` reads the old values,
+and a suspension mid-assignment abandons the pass whole for replay to
+re-derive. **In-game assertion:** load
+`local a, b = 1, 2 a, b = b, a print(a, b)` and require screen lines exactly
+`2<TAB>1`, `SELFTEST=assignment` inverting to `FAIL`/`EXIT:1`, and phases
+V/W/X/Y/Z/AA/AB green in the same run.
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.17, 173,972 B, sha256 `1a2d9c81fee7de2ae04ffa93b763a272a485f8981ff2c066e7e213deda1311c6`, 185 entries, at the pin
+**Current — 0.2.18, 174,988 B, sha256 `36bf258f0b55dcd2aa3bd45bdaf8a662f081da18d6c481de0d84caef4dc78500`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-19 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.18-repeat.log` (the runtime red run,
+`0 passed; 6 failed`, `TEST_EXIT:101`), `repeat-0.2.18-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **209 passed**), `repeat-0.2.18-build.log`
+(two lock-free builds `cmp`-identical), `repeat-0.2.18-check-fits.log` (`check` 0, `fits` 0
+with `--build` naming the full pin sha), `repeat-0.2.18-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.18`), and `e2e-default.log` (phases A–AB, G;
+phase AB printing exactly `1|2|3`, `1|2|3` and `1` with no error line, phases
+V/W/X/Y/Z/AA green earlier in the same run) /
+`e2e-selftest-repeat.log` (`FAIL` + `EXIT:1` at phase AB) — the same two logs are copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.18; `check-e2e-logs.py computercraft --strict` counts both copies.
+
+**Previous — 0.2.17, 173,972 B, sha256 `1a2d9c81fee7de2ae04ffa93b763a272a485f8981ff2c066e7e213deda1311c6`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-18 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.17-break.log` (the runtime red run,
 `0 passed; 7 failed`, `TEST_EXIT:101`), `break-0.2.17-ladder.log` (fmt 0, clippy

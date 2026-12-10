@@ -34,9 +34,12 @@ name = "CC: Tweaked"
 # replay-safe by owned AST plus captured scope frames. 0.2.17 is `break` in the
 # Lua subset: a flow signal distinct from `return`, caught only by the innermost
 # loop, refused at a function boundary (a break inside a function called from a
-# loop is `<break> outside loop`), and re-derived identically by replay.
+# loop is `<break> outside loop`), and re-derived identically by replay. 0.2.18 adds
+# `repeat ... until <cond>`: the body runs at least once, `until` is evaluated at the
+# end of each pass in the body scope (body locals are visible to it), a `break` exits
+# without evaluating `until`, and a `return` inside unwinds the function, not the loop.
 # The registry entry, the file name and the release must agree.
-version = "0.2.17"
+version = "0.2.18"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -115,6 +118,12 @@ At 0.2.17 the Lua subset has `break`: it unwinds only to the innermost loop
 inside a function called from a loop, or outside any loop, is refused with
 `<break> outside loop`; the signal lives only within one execution pass, so a
 suspension abandons it whole and deterministic replay re-derives it identically.
+At 0.2.18 the Lua subset has `repeat ... until <cond>`: the body runs at least once,
+`until` is evaluated at the end of each pass in the body scope (so a local declared
+in the body drives the condition), a `break` inside exits without evaluating
+`until` at all, and a `return` inside unwinds the enclosing function, not the loop;
+each pass runs in a fresh body frame that stays live for the condition, and a
+suspension abandons the pass whole so deterministic replay re-derives it identically.
 The ROM, coroutines and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types

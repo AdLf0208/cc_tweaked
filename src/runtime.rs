@@ -733,6 +733,15 @@ enum Stmt {
         condition: Expr,
         body: Vec<Stmt>,
     },
+    /// `repeat body until condition`: the body runs at least once, and the
+    /// condition is evaluated at the end of each pass **in the body scope**
+    /// (locals declared in the body are visible to it). A `break` in the body
+    /// exits without evaluating the condition; a `return` unwinds the
+    /// function, not this loop.
+    Repeat {
+        condition: Expr,
+        body: Vec<Stmt>,
+    },
     For {
         name: String,
         start: Expr,
@@ -1011,6 +1020,12 @@ impl Parser {
             self.expect_keyword(Keyword::End)?;
             return Ok(Stmt::While { condition, body });
         }
+        if self.eat_keyword(Keyword::Repeat) {
+            let body = self.block()?;
+            self.expect_keyword(Keyword::Until)?;
+            let condition = self.expression()?;
+            return Ok(Stmt::Repeat { condition, body });
+        }
         if self.eat_keyword(Keyword::For) {
             let name = self.name()?;
             self.expect(Symbol::Assign)?;
@@ -1073,8 +1088,8 @@ impl Parser {
         if self.eat_keyword(Keyword::Break) {
             return Ok(Stmt::Break);
         }
-        if self.check_keyword(Keyword::Repeat) || self.check_keyword(Keyword::Until) {
-            return Err(self.error("repeat/until are not in this port's Lua subset"));
+        if self.check_keyword(Keyword::Until) {
+            return Err(self.error("'until' without a 'repeat'"));
         }
         // The remaining statements are an assignment to a name or an indexed name
         // (`t[1] = 9`, `t.x = 9`) or a call used as a statement. Parse the head as
@@ -1854,6 +1869,41 @@ impl Machine<'_> {
                         // statements after the loop still run.
                         Flow::Break => break,
                         flow @ Flow::Return(_) => return Ok(flow),
+                    }
+                }
+            }
+            Stmt::Repeat { condition, body } => {
+                // Each pass runs in a fresh body frame, as `while`'s does,
+                // but the frame stays on the scope stack while `until` is
+                // evaluated, so a local declared in the body is visible to
+                // the condition (Lua's scope rule for `repeat`). `break`
+                // exits before that evaluation; `return` propagates past
+                // the loop to the function boundary. The frame is popped
+                // on every path, a suspension included: the pass is then
+                // abandoned whole and deterministic replay re-derives the
+                // same passes from the same AST.
+                loop {
+                    self.scopes.push(new_frame());
+                    match self.exec_block(body) {
+                        Err(aborted) => {
+                            self.scopes.pop();
+                            return Err(aborted);
+                        }
+                        Ok(Flow::Break) => {
+                            self.scopes.pop();
+                            break;
+                        }
+                        Ok(flow @ Flow::Return(_)) => {
+                            self.scopes.pop();
+                            return Ok(flow);
+                        }
+                        Ok(Flow::Normal) => {
+                            let ended = self.evaluate(condition);
+                            self.scopes.pop();
+                            if ended?.truthy() {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -2916,6 +2966,66 @@ mod tests {
         )];
         let (outcome, lines) = events_run(
             "for i = 1, 10 do if i == 2 then local e = os.pullEvent('modem_message') end if i == 4 then break end print(i) end",
+            &events,
+        );
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1", "2", "3"]);
+    }
+
+    // --------------------------------------------------------------- repeat
+
+    #[test]
+    fn a_repeat_loop_counts_to_three_then_continues() {
+        assert_eq!(
+            out("local n = 0 repeat n = n + 1 print(n) until n == 3 print(\"after\")"),
+            ["1", "2", "3", "after"]
+        );
+    }
+
+    #[test]
+    fn a_repeat_body_runs_at_least_once() {
+        assert_eq!(out("repeat print(1) until true"), ["1"]);
+    }
+
+    #[test]
+    fn a_repeat_until_sees_locals_declared_in_its_body() {
+        assert_eq!(
+            out("local n = 0 repeat n = n + 1 local c = n print(c) until c == 3"),
+            ["1", "2", "3"]
+        );
+    }
+
+    #[test]
+    fn a_repeat_break_on_the_second_pass_skips_until_evaluation() {
+        // `cond()` would error (a number compared with a string) if `until`
+        // were evaluated on the breaking pass; it must never be.
+        assert_eq!(
+            out(
+                "local n = 0 local function cond() if n == 2 then return 1 < \"a\" end return false end \
+                 repeat n = n + 1 if n == 2 then break end print(n) until cond() print(\"after\")"
+            ),
+            ["1", "after"]
+        );
+    }
+
+    #[test]
+    fn a_return_inside_repeat_unwinds_the_function_not_the_loop() {
+        assert_eq!(
+            out(
+                "local function f() local n = 0 repeat n = n + 1 print(n) return 7 until n == 3 \
+                 print(\"after\") end print(f())"
+            ),
+            ["1", "7"]
+        );
+    }
+
+    #[test]
+    fn a_repeat_after_a_suspension_replays_identically() {
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(
+            "local n = 0 repeat n = n + 1 if n == 2 then local e = os.pullEvent('modem_message') end print(n) until n == 3",
             &events,
         );
         assert_eq!(outcome, Outcome::Done);
