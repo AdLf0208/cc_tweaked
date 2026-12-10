@@ -23,6 +23,11 @@ pub const RUN_STEP_LIMIT: u32 = 100_000;
 /// the step cap is reached, and the interpreter runs on the server tick.
 pub const MAX_STRING_BYTES: usize = 64 * 1024;
 
+/// The most entries one table in the subset may hold. The step budget bounds how
+/// often a program runs, not how much one table can claim (`t[i] = i` in a loop),
+/// so a table stops here the way a built string stops at [`MAX_STRING_BYTES`].
+pub const MAX_TABLE_ENTRIES: usize = 10_000;
+
 /// The terminal the block screen shows: 16 columns of 6-px glyphs across the
 /// face and 10 rows of 9-px lines (upstream's basic terminal is 51x19; a
 /// one-block screen is smaller, so the stored buffer is smaller too).
@@ -608,13 +613,14 @@ enum Stmt {
         values: Vec<Expr>,
     },
     Assign {
-        name: String,
+        /// A [`Expr::Name`] or an indexed name (`t[1]`, `t.x`, `t[1][2]`): the parser
+        /// refuses every other root, as Lua does.
+        target: Expr,
         value: Expr,
     },
-    Call {
-        name: String,
-        args: Vec<Expr>,
-    },
+    /// A call used as a statement (`print(1)`, `os.pullEvent()`): its answers are
+    /// dropped, but a suspension still suspends.
+    Call(Expr),
     If {
         branches: Vec<(Expr, Vec<Stmt>)>,
         otherwise: Option<Vec<Stmt>>,
@@ -649,13 +655,37 @@ enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
-    /// A call: `print(1)`, `peripheral.call('right', 'getType')`. The callee is a (possibly
-    /// dotted) name, not a value: the subset has no tables, so the only callables are the globals
-    /// this file implements.
+    /// A call of a named global: `print(1)`, `peripheral.call('right', 'getType')`. The callee
+    /// is a (possibly dotted) name, not a value: the only callables are the globals this file
+    /// implements, so a dotted path followed by `(` is this form and never an indexed read.
     Call {
         callee: String,
         args: Vec<Expr>,
     },
+    /// A call of a computed value (`t.x()`, `{3, 4}()`): the subset has no function
+    /// values, so evaluating it is Lua's `attempt to call a … value` error.
+    CallValue {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    /// A table constructor: `{3, 4}`, `{x = 5}`, `{[10] = "ten"}`.
+    Table(Vec<TableField>),
+    /// An indexed read: `t[1]`, `t.x` (a string key), `peripheral.getNames('right')[1]`.
+    Index {
+        base: Box<Expr>,
+        key: Box<Expr>,
+    },
+}
+
+/// One field of a [`Expr::Table`] constructor.
+#[derive(Debug, Clone)]
+enum TableField {
+    /// A positional value: `{3, 4}` stores at `[1]`, `[2]`, … in order.
+    Positional(Expr),
+    /// A keyed value: `{[expr] = value}`.
+    Keyed(Expr, Expr),
+    /// A named value: `{x = value}` is `{["x"] = value}`.
+    Named(String, Expr),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -698,6 +728,16 @@ fn binding_power(operator: Operator) -> (u8, u8) {
 /// The binding power of a prefix operator (`not`, `-`, `#`).
 const UNARY_PRIORITY: u8 = 12;
 
+/// Whether `target` can stand on the left of `=` in this subset: a name, or an
+/// indexed name rooted at one (`t[1]`, `t.x`, `t[1][2]`). Lua's own rule.
+fn assignable(target: &Expr) -> bool {
+    match target {
+        Expr::Name(_) => true,
+        Expr::Index { base, .. } => assignable(base),
+        _ => false,
+    }
+}
+
 struct Parser {
     tokens: Vec<(Token, usize)>,
     position: usize,
@@ -722,6 +762,15 @@ impl Parser {
     fn peek(&self) -> &Token {
         self.tokens
             .get(self.position)
+            .map_or(&Token::Eof, |(token, _)| token)
+    }
+
+    /// The token `offset` places past the current one, without consuming anything:
+    /// the lookahead that tells a dotted call (`peripheral.call(`) from a dotted
+    /// read (`t.x`) and a named table field (`x = 1`) from a positional one.
+    fn peek_at(&self, offset: usize) -> &Token {
+        self.tokens
+            .get(self.position + offset)
             .map_or(&Token::Eof, |(token, _)| token)
     }
 
@@ -884,19 +933,26 @@ impl Parser {
         {
             return Err(self.error("break/repeat/function are not in this port's Lua subset"));
         }
-        let name = self.callee()?;
+        // The remaining statements are an assignment to a name or an indexed name
+        // (`t[1] = 9`, `t.x = 9`) or a call used as a statement. Parse the head as
+        // an expression first, then let what follows decide which it is.
+        let target = self.simple_expression()?;
         if self.eat(Symbol::Assign) {
-            if name.contains('.') {
-                return Err(self.error(&format!(
-                    "cannot assign to '{name}': the subset has no tables"
-                )));
+            if !assignable(&target) {
+                return Err(self.error(
+                    "cannot assign there: only a name or an indexed name can be assigned to",
+                ));
             }
             let value = self.expression()?;
-            return Ok(Stmt::Assign { name, value });
+            return Ok(Stmt::Assign { target, value });
         }
-        self.expect(Symbol::LParen)?;
-        let args = self.call_arguments()?;
-        Ok(Stmt::Call { name, args })
+        match target {
+            Expr::Call { .. } | Expr::CallValue { .. } => Ok(Stmt::Call(target)),
+            _ => Err(self.error(&format!(
+                "expected a call or an assignment, found {}",
+                self.describe()
+            ))),
+        }
     }
 
     fn if_statement(&mut self) -> Result<Stmt, LuaError> {
@@ -931,8 +987,9 @@ impl Parser {
         }
     }
 
-    /// A name, or a dotted path of names (`peripheral.getType`): the subset has no tables, so an
-    /// indexed value is only ever a method of one of the interpreter's own namespaces.
+    /// A name, or a dotted path of names (`peripheral.getType`): only ever a callee,
+    /// since a dotted path followed by `(` names one of the interpreter's own globals.
+    /// A dotted path not followed by `(` is an indexed read and never reaches here.
     fn callee(&mut self) -> Result<String, LuaError> {
         let mut path = self.name()?;
         while self.eat(Symbol::Dot) {
@@ -943,21 +1000,101 @@ impl Parser {
         Ok(path)
     }
 
-    /// A name used as a value: `x`, or a call `print(x)` / `peripheral.call('right', 'getType')`.
-    /// The subset has no tables, so a dotted name is only ever called.
+    /// A name used as a value: `x`, a call `print(x)` /
+    /// `peripheral.call('right', 'getType')`, or an indexed read `t.x`, `t[1]`.
+    /// The lookahead decides: a (dotted) name path followed by `(` is a call of a
+    /// named global; anything else is a value with index/call suffixes applied.
     fn name_expression(&mut self) -> Result<Expr, LuaError> {
-        let callee = self.callee()?;
-        if !self.check(Symbol::LParen) {
-            if callee.contains('.') {
+        let mut after = 1usize;
+        while matches!(self.peek_at(after), Token::Symbol(Symbol::Dot))
+            && matches!(self.peek_at(after + 1), Token::Name(_))
+        {
+            after += 2;
+        }
+        if matches!(self.peek_at(after), Token::Symbol(Symbol::LParen)) {
+            let callee = self.callee()?;
+            self.advance();
+            let args = self.call_arguments()?;
+            return self.postfix(Expr::Call { callee, args });
+        }
+        let base = Expr::Name(self.name()?);
+        self.postfix(base)
+    }
+
+    /// The `[key]`, `.field` and `(args)` suffixes on a value: `t[1]`, `t.x`,
+    /// `peripheral.getNames('right')[1]`, `{3, 4}[2]`. A `(` suffix on a computed
+    /// value is a [`Expr::CallValue`], which the evaluator refuses (no functions).
+    fn postfix(&mut self, mut base: Expr) -> Result<Expr, LuaError> {
+        loop {
+            if self.eat(Symbol::LBracket) {
+                let key = self.expression()?;
+                self.expect(Symbol::RBracket)?;
+                base = Expr::Index {
+                    base: Box::new(base),
+                    key: Box::new(key),
+                };
+            } else if self.eat(Symbol::Dot) {
+                let field = self.name()?;
+                base = Expr::Index {
+                    base: Box::new(base),
+                    key: Box::new(Expr::Str(field)),
+                };
+            } else if self.check(Symbol::LParen) {
+                self.advance();
+                let args = self.call_arguments()?;
+                base = Expr::CallValue {
+                    callee: Box::new(base),
+                    args,
+                };
+            } else {
+                return Ok(base);
+            }
+        }
+    }
+
+    /// A table constructor: `{` fields separated by `,` or `;`, trailing allowed.
+    fn table_constructor(&mut self) -> Result<Expr, LuaError> {
+        self.expect(Symbol::LBrace)?;
+        let mut fields = Vec::new();
+        if self.eat(Symbol::RBrace) {
+            return Ok(Expr::Table(fields));
+        }
+        loop {
+            fields.push(self.table_field()?);
+            if self.eat(Symbol::RBrace) {
+                break;
+            }
+            if !(self.eat(Symbol::Comma) || self.eat(Symbol::Semi)) {
                 return Err(self.error(&format!(
-                    "cannot read '{callee}': the subset has no tables, so a method can only be called"
+                    "expected ',' or '}}' in table constructor, found {}",
+                    self.describe()
                 )));
             }
-            return Ok(Expr::Name(callee));
+            if self.eat(Symbol::RBrace) {
+                break;
+            }
         }
-        self.advance();
-        let args = self.call_arguments()?;
-        Ok(Expr::Call { callee, args })
+        Ok(Expr::Table(fields))
+    }
+
+    /// One constructor field: `[key] = value`, `name = value`, or a positional value.
+    fn table_field(&mut self) -> Result<TableField, LuaError> {
+        if self.eat(Symbol::LBracket) {
+            let key = self.expression()?;
+            self.expect(Symbol::RBracket)?;
+            self.expect(Symbol::Assign)?;
+            let value = self.expression()?;
+            return Ok(TableField::Keyed(key, value));
+        }
+        if matches!(self.peek(), Token::Name(_))
+            && matches!(self.peek_at(1), Token::Symbol(Symbol::Assign))
+        {
+            let name = self.name()?;
+            self.advance();
+            let value = self.expression()?;
+            return Ok(TableField::Named(name, value));
+        }
+        Ok(TableField::Positional(self.expression()?))
     }
 
     /// The `( … )` of a call, after its opening parenthesis.
@@ -1033,30 +1170,34 @@ impl Parser {
         match self.peek().clone() {
             Token::Keyword(Keyword::Nil) => {
                 self.advance();
-                Ok(Expr::Nil)
+                self.postfix(Expr::Nil)
             }
             Token::Keyword(Keyword::True) => {
                 self.advance();
-                Ok(Expr::Bool(true))
+                self.postfix(Expr::Bool(true))
             }
             Token::Keyword(Keyword::False) => {
                 self.advance();
-                Ok(Expr::Bool(false))
+                self.postfix(Expr::Bool(false))
             }
             Token::Number(number) => {
                 self.advance();
-                Ok(Expr::Number(number))
+                self.postfix(Expr::Number(number))
             }
             Token::Str(text) => {
                 self.advance();
-                Ok(Expr::Str(text))
+                self.postfix(Expr::Str(text))
             }
             Token::Name(_) => self.name_expression(),
             Token::Symbol(Symbol::LParen) => {
                 self.advance();
                 let inner = self.expression()?;
                 self.expect(Symbol::RParen)?;
-                Ok(inner)
+                self.postfix(inner)
+            }
+            Token::Symbol(Symbol::LBrace) => {
+                let constructor = self.table_constructor()?;
+                self.postfix(constructor)
             }
             _ => Err(self.error(&format!("unexpected symbol near {}", self.describe()))),
         }
@@ -1071,6 +1212,204 @@ pub enum LuaValue {
     Bool(bool),
     Number(f64),
     Str(String),
+    /// A Lua table. Tables are **values** in this subset (see [`LuaTable`]): an
+    /// assignment copies one deeply, unlike upstream's shared reference.
+    Table(Box<LuaTable>),
+}
+
+/// One [`LuaValue::Table`]: a deterministic map from scalar keys to values.
+///
+/// The trade-off, stated once: upstream Lua tables are mutable references keyed by
+/// identity, which needs a shared heap the deterministic-replay continuation
+/// (slice 12) cannot snapshot. A table here is instead an owned, ordered
+/// `BTreeMap` value — it clones, compares and encodes to NBT exactly like the
+/// scalars, so it survives the replay and the saved-event queue unchanged.
+/// The visible cost is recorded in `notes.md`: assignment copies (`b = a;
+/// b[1] = 9` leaves `a[1]` alone) and `==` is structural, not identity.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LuaTable {
+    entries: BTreeMap<TableKey, LuaValue>,
+}
+
+/// A table key: a bool, a number (by ordered bits, so `-0.0` and `0.0` agree and
+/// no float ordering is needed), or a string. `nil`, NaN and table keys are
+/// refused by [`TableKey::of`], as Lua refuses the first two.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum TableKey {
+    Bool(bool),
+    Number(u64),
+    Str(String),
+}
+
+impl TableKey {
+    fn of(value: &LuaValue) -> Result<Self, String> {
+        match value {
+            LuaValue::Bool(flag) => Ok(Self::Bool(*flag)),
+            LuaValue::Number(number) => {
+                if number.is_nan() {
+                    Err("table index is NaN".to_owned())
+                } else {
+                    // `-0.0 == 0.0` in Lua, so both numbers are the one key.
+                    let number = if *number == 0.0 { 0.0 } else { *number };
+                    Ok(Self::Number(ordered_bits(number)))
+                }
+            }
+            LuaValue::Str(text) => Ok(Self::Str(text.clone())),
+            LuaValue::Nil => Err("table index is nil".to_owned()),
+            LuaValue::Table(_) => {
+                Err("table index is a table (this subset cannot key a table by a table)".to_owned())
+            }
+        }
+    }
+
+    fn to_value(&self) -> LuaValue {
+        match self {
+            Self::Bool(flag) => LuaValue::Bool(*flag),
+            Self::Number(bits) => LuaValue::Number(from_ordered_bits(*bits)),
+            Self::Str(text) => LuaValue::Str(text.clone()),
+        }
+    }
+}
+
+/// A number's bits mapped onto `u64` order: sign-flipped for negatives, biased
+/// for positives (the standard total order for IEEE-754 bit patterns).
+fn ordered_bits(number: f64) -> u64 {
+    let bits = number.to_bits();
+    if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits | (1u64 << 63)
+    }
+}
+
+fn from_ordered_bits(ordered: u64) -> f64 {
+    let bits = if ordered >> 63 == 1 {
+        ordered & !(1u64 << 63)
+    } else {
+        !ordered
+    };
+    f64::from_bits(bits)
+}
+
+impl LuaTable {
+    fn get(&self, key: &LuaValue) -> Result<LuaValue, String> {
+        let key = TableKey::of(key)?;
+        Ok(self.entries.get(&key).cloned().unwrap_or(LuaValue::Nil))
+    }
+
+    /// Stores `value` at `key` (assigning `nil` removes the entry, as in Lua),
+    /// refusing a new entry past [`MAX_TABLE_ENTRIES`].
+    fn set(&mut self, key: LuaValue, value: LuaValue) -> Result<(), String> {
+        let key = TableKey::of(&key)?;
+        if value == LuaValue::Nil {
+            self.entries.remove(&key);
+            return Ok(());
+        }
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_TABLE_ENTRIES {
+            return Err(format!(
+                "table is too large (the subset stops at {MAX_TABLE_ENTRIES} entries)"
+            ));
+        }
+        self.entries.insert(key, value);
+        Ok(())
+    }
+
+    /// The entry at `key` for a nested assignment, or Lua's nil-index error when
+    /// there is none (the subset does not autovivify intermediate tables).
+    fn entry_mut(&mut self, key: &LuaValue) -> Result<&mut LuaValue, String> {
+        let key = TableKey::of(key)?;
+        self.entries
+            .get_mut(&key)
+            .ok_or_else(|| "attempt to index a nil value".to_owned())
+    }
+
+    /// This subset's `#t`: the length of the contiguous array prefix `1..=n`
+    /// (Lua leaves a border with holes undefined; a prefix is the deterministic
+    /// choice a replayed run can reproduce).
+    fn border_len(&self) -> usize {
+        let mut length = 0;
+        while self
+            .entries
+            .contains_key(&TableKey::Number(ordered_bits((length + 1) as f64)))
+        {
+            length += 1;
+        }
+        length
+    }
+
+    /// Every entry, in key order: the snapshot form the saved-event encoding walks.
+    fn sorted_entries(&self) -> Vec<(LuaValue, LuaValue)> {
+        self.entries
+            .iter()
+            .map(|(key, value)| (key.to_value(), value.clone()))
+            .collect()
+    }
+}
+
+impl LuaValue {
+    /// An array table `{values[1], values[2], …}` built by a host (a peripheral's
+    /// method list, a future `rednet.lookup` answer). A `nil` element leaves its
+    /// position empty, as assigning nil in Lua does; a host array past
+    /// [`MAX_TABLE_ENTRIES`] stops there (hosts here build name lists, not tables
+    /// a program grew).
+    #[must_use]
+    pub fn array(values: Vec<LuaValue>) -> Self {
+        let mut table = LuaTable::default();
+        for (index, value) in values.into_iter().enumerate() {
+            if value == LuaValue::Nil {
+                continue;
+            }
+            let key = LuaValue::Number((index + 1) as f64);
+            if let Ok(key) = TableKey::of(&key) {
+                table.entries.insert(key, value);
+            }
+            if table.entries.len() >= MAX_TABLE_ENTRIES {
+                break;
+            }
+        }
+        Self::Table(Box::new(table))
+    }
+
+    /// A table from explicit entries, as a constructor builds one.
+    ///
+    /// # Errors
+    /// A `nil`, NaN or table key, or a table past [`MAX_TABLE_ENTRIES`] entries.
+    pub fn table(entries: Vec<(LuaValue, LuaValue)>) -> Result<Self, String> {
+        let mut table = LuaTable::default();
+        for (key, value) in entries {
+            table.set(key, value)?;
+        }
+        Ok(Self::Table(Box::new(table)))
+    }
+
+    /// The value at `key`, or `nil` when the key is absent, unusable, or `self`
+    /// is not a table: the host-side read (programs see the errors instead).
+    #[must_use]
+    pub fn get(&self, key: &LuaValue) -> Self {
+        match self {
+            Self::Table(table) => table.get(key).unwrap_or(Self::Nil),
+            _ => Self::Nil,
+        }
+    }
+
+    /// The contiguous array-prefix length of a table (`#t` in the subset), or
+    /// `None` when `self` is not a table.
+    #[must_use]
+    pub fn table_len(&self) -> Option<usize> {
+        match self {
+            Self::Table(table) => Some(table.border_len()),
+            _ => None,
+        }
+    }
+
+    /// Every entry of a table, in key order; empty for a non-table.
+    #[must_use]
+    pub fn entries(&self) -> Vec<(LuaValue, LuaValue)> {
+        match self {
+            Self::Table(table) => table.sorted_entries(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// The interpreter's own name for [`LuaValue`]; the values it works with are the public ones, so
@@ -1089,16 +1428,19 @@ impl Value {
             Self::Bool(_) => "boolean",
             Self::Number(_) => "number",
             Self::Str(_) => "string",
+            Self::Table(_) => "table",
         }
     }
 
-    /// Lua's `tostring` for the values the subset has.
+    /// Lua's `tostring` for the values the subset has. A table is the one word
+    /// `table`: upstream prints its address, which no replayed run could repeat.
     fn to_text(&self) -> String {
         match self {
             Self::Nil => "nil".to_owned(),
             Self::Bool(value) => value.to_string(),
             Self::Number(number) => format_number(*number),
             Self::Str(text) => text.clone(),
+            Self::Table(_) => "table".to_owned(),
         }
     }
 }
@@ -1197,16 +1539,14 @@ impl Machine<'_> {
                     }
                 }
             }
-            Stmt::Assign { name, value } => {
+            Stmt::Assign { target, value } => {
                 let value = self.evaluate(value)?;
-                self.assign(name, value);
+                self.assign_target(target, value)?;
             }
-            Stmt::Call { name, args } => {
-                let mut values = Vec::with_capacity(args.len());
-                for argument in args {
-                    values.push(self.evaluate(argument)?);
-                }
-                self.invoke_multi(name, &values)?;
+            Stmt::Call(expression) => {
+                // A call as a statement: its answers are dropped, but evaluating it
+                // still suspends at `os.pullEvent` and still prints for `print`.
+                self.evaluate(expression)?;
             }
             Stmt::If {
                 branches,
@@ -1278,6 +1618,54 @@ impl Machine<'_> {
         result
     }
 
+    /// Assigns to a name or an indexed name. For `t[k]… = value` the keys are
+    /// evaluated root-to-leaf, then the nearest scope's `t` is walked in place
+    /// (tables are values, so the walk must reach the stored table itself);
+    /// an undefined or non-table root, and a missing intermediate table, are
+    /// Lua's `attempt to index …` errors — indexed assignment never creates
+    /// the root or an intermediate table.
+    fn assign_target(&mut self, target: &Expr, value: Value) -> FlowResult<()> {
+        let Expr::Index { .. } = target else {
+            // The parser admits only a name or an indexed name here.
+            let Expr::Name(name) = target else {
+                return Err(LuaError::runtime(self.line, "cannot assign there").into());
+            };
+            self.assign(name, value);
+            return Ok(());
+        };
+        let mut key_expressions: Vec<&Expr> = Vec::new();
+        let mut at = target;
+        let root = loop {
+            match at {
+                Expr::Name(name) => break name.clone(),
+                Expr::Index { base, key } => {
+                    key_expressions.push(key);
+                    at = base;
+                }
+                _ => return Err(LuaError::runtime(self.line, "cannot assign there").into()),
+            }
+        };
+        key_expressions.reverse();
+        let mut keys = Vec::with_capacity(key_expressions.len());
+        for key_expression in key_expressions {
+            keys.push(self.evaluate(key_expression)?);
+        }
+        let Some(slot) = self
+            .scopes
+            .iter_mut()
+            .rev()
+            .find_map(|scope| scope.get_mut(&root))
+        else {
+            return Err(LuaError::runtime(
+                self.line,
+                format!("attempt to index a nil value (global '{root}')"),
+            )
+            .into());
+        };
+        set_nested(slot, &keys, value)
+            .map_err(|message| LuaError::runtime(self.line, message).into())
+    }
+
     fn assign(&mut self, name: &str, value: Value) {
         for scope in self.scopes.iter_mut().rev() {
             if let Some(slot) = scope.get_mut(name) {
@@ -1329,7 +1717,7 @@ impl Machine<'_> {
     }
 
     /// Calls a global: `print`, or one of the three peripheral builtins, which the world answers.
-    /// The subset has no tables, so these globals are the only callables.
+    /// These globals are the only callables; a computed callee is [`Expr::CallValue`].
     fn invoke(&mut self, callee: &str, arguments: &[Value]) -> Result<Value, LuaError> {
         match callee {
             "print" => {
@@ -1361,9 +1749,9 @@ impl Machine<'_> {
                 Ok(self
                     .world
                     .peripheral_methods(&side)
-                    // The subset has no tables: the names arrive as one tab-separated line, which
-                    // `print` then shows in columns (documented deviation).
-                    .map_or(Value::Nil, |names| Value::Str(names.join("\t"))))
+                    .map_or(Value::Nil, |names| {
+                        Value::array(names.into_iter().map(Value::Str).collect())
+                    }))
             }
             "peripheral.call" => {
                 let side = self.text_argument(callee, arguments, 0)?;
@@ -1378,7 +1766,9 @@ impl Machine<'_> {
                     "getNames" => Ok(self
                         .world
                         .peripheral_methods(&side)
-                        .map_or(Value::Nil, |names| Value::Str(names.join("\t")))),
+                        .map_or(Value::Nil, |names| {
+                            Value::array(names.into_iter().map(Value::Str).collect())
+                        })),
                     _ => self
                         .world
                         .peripheral_call(&side, &method, arguments.get(2..).unwrap_or(&[]))
@@ -1448,12 +1838,60 @@ impl Machine<'_> {
             }
             Expr::Length(inner) => match self.evaluate(inner)? {
                 Value::Str(text) => Ok(Value::Number(text.len() as f64)),
+                Value::Table(table) => Ok(Value::Number(table.border_len() as f64)),
                 other => Err(LuaError::runtime(
                     self.line,
                     format!("attempt to get length of a {} value", other.type_name()),
                 )
                 .into()),
             },
+            Expr::Table(fields) => {
+                let mut table = LuaTable::default();
+                let mut position = 0usize;
+                for field in fields {
+                    let stored = match field {
+                        TableField::Positional(expression) => {
+                            position += 1;
+                            (Value::Number(position as f64), self.evaluate(expression)?)
+                        }
+                        TableField::Keyed(key, value) => {
+                            (self.evaluate(key)?, self.evaluate(value)?)
+                        }
+                        TableField::Named(name, value) => {
+                            (Value::Str(name.clone()), self.evaluate(value)?)
+                        }
+                    };
+                    table
+                        .set(stored.0, stored.1)
+                        .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
+                }
+                Ok(Value::Table(Box::new(table)))
+            }
+            Expr::Index { base, key } => {
+                let base = self.evaluate(base)?;
+                let key = self.evaluate(key)?;
+                match &base {
+                    Value::Table(table) => table
+                        .get(&key)
+                        .map_err(|message| Abort::Error(LuaError::runtime(self.line, message))),
+                    other => Err(LuaError::runtime(
+                        self.line,
+                        format!("attempt to index a {} value", other.type_name()),
+                    )
+                    .into()),
+                }
+            }
+            Expr::CallValue { callee, args } => {
+                let callee = self.evaluate(callee)?;
+                for argument in args {
+                    self.evaluate(argument)?;
+                }
+                Err(LuaError::runtime(
+                    self.line,
+                    format!("attempt to call a {} value", callee.type_name()),
+                )
+                .into())
+            }
             Expr::Binary {
                 operator,
                 left,
@@ -1560,12 +1998,29 @@ impl Machine<'_> {
     }
 }
 
+/// Stores `value` at the last of `keys` below `root`, walking the stored tables
+/// in place: `t[1][2] = value` reaches the table held at `t[1]`. A missing
+/// intermediate is nil and refuses, as in Lua (no autovivification).
+fn set_nested(root: &mut Value, keys: &[Value], value: Value) -> Result<(), String> {
+    let type_name = root.type_name();
+    let Value::Table(table) = root else {
+        return Err(format!("attempt to index a {type_name} value"));
+    };
+    if keys.len() == 1 {
+        return table.set(keys[0].clone(), value);
+    }
+    let next = table.entry_mut(&keys[0])?;
+    set_nested(next, &keys[1..], value)
+}
+
 fn equal(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Nil, Value::Nil) => true,
         (Value::Bool(left), Value::Bool(right)) => left == right,
         (Value::Number(left), Value::Number(right)) => left == right,
         (Value::Str(left), Value::Str(right)) => left == right,
+        // Structural, because tables are values here (upstream compares identity).
+        (Value::Table(left), Value::Table(right)) => left == right,
         _ => false,
     }
 }
@@ -1856,6 +2311,12 @@ mod tests {
                     }
                     _ => Err("add expects two numbers".to_owned()),
                 },
+                // A table-valued answer, so a test can prove a table crosses the API
+                // boundary in the return direction (the shape `rednet.lookup` needs).
+                "pair" => Ok(LuaValue::array(vec![
+                    LuaValue::Number(10.0),
+                    LuaValue::Number(20.0),
+                ])),
                 other => Err(format!("{other} is not a method")),
             }
         }
@@ -1898,12 +2359,22 @@ mod tests {
     }
 
     #[test]
-    fn get_names_answers_one_tab_separated_line() {
-        // The subset has no tables, so the names arrive as one line (documented deviation); the
-        // names themselves are the peripheral's own, in the order it lists them.
+    fn get_names_answers_a_table_of_the_peripherals_names() {
+        // Upstream's `peripheral.getNames` returns a table; tables now exist, so the
+        // closed tab-separated-string deviation is gone and the names arrive indexed.
         assert_eq!(
-            out_with("print(peripheral.getNames('right'))", &mut Stub::default()),
-            ["echo\tadd"]
+            out_with(
+                "local n = peripheral.getNames('right') print(n[1], n[2], #n)",
+                &mut Stub::default()
+            ),
+            ["echo\tadd\t2"]
+        );
+        assert_eq!(
+            out_with(
+                "print(peripheral.call('right', 'getNames')[1])",
+                &mut Stub::default()
+            ),
+            ["echo"]
         );
     }
 
@@ -1996,6 +2467,141 @@ mod tests {
         );
     }
 
+    // --------------------------------------------------------------- tables
+
+    #[test]
+    fn a_table_constructor_indexes_and_lengths() {
+        assert_eq!(out("local t = {3, 4} print(t[1], t[2], #t)"), ["3\t4\t2"]);
+        assert_eq!(out("print({3, 4}[2])"), ["4"]);
+    }
+
+    #[test]
+    fn a_table_takes_named_and_keyed_fields() {
+        assert_eq!(
+            out(r#"local t = {x = 5, [10] = "ten", 7} print(t.x, t[10], t[1], #t)"#),
+            ["5\tten\t7\t1"]
+        );
+    }
+
+    #[test]
+    fn nested_tables_take_indexed_assignment() {
+        assert_eq!(
+            out(
+                "local t = {{1, 2}, {3}} t[1][2] = 9 t[2] = {8} print(t[1][1], t[1][2], t[2][1], #t[1])"
+            ),
+            ["1\t9\t8\t2"]
+        );
+        // Assigning nil removes the entry (Lua's rule), and `#` is the contiguous
+        // prefix from 1 in this subset, so a hole at [1] ends it there.
+        assert_eq!(
+            out("local t = {1, 2} t[3] = 3 t[1] = nil print(t[1], t[3], #t)"),
+            ["nil\t3\t0"]
+        );
+    }
+
+    #[test]
+    fn nested_assignment_needs_an_existing_nested_table() {
+        // No autovivification: `t[1]` is nil, so indexing it to assign is Lua's error.
+        let error = err("local t = {} t[1][1] = 1");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to index a nil value")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn tables_are_values_in_this_subset() {
+        // The claimed semantics, stated: assignment copies a table (deep), so the
+        // alias `b` does not reach back into `a` — upstream Lua would share it.
+        assert_eq!(
+            out("local a = {1} local b = a b[1] = 9 print(a[1], b[1], a == b)"),
+            ["1\t9\tfalse"]
+        );
+        // Equality is structural for the same reason (upstream compares identity):
+        // two separately built equal tables compare equal here, and a table is truthy.
+        assert_eq!(
+            out("print({1, 2} == {1, 2}, {1, 2} == {1, 3})"),
+            ["true\tfalse"]
+        );
+        assert_eq!(
+            out("local t = {} print(t == t, not t, not {})"),
+            ["true\tfalse\tfalse"]
+        );
+    }
+
+    #[test]
+    fn a_missing_key_is_nil_and_a_table_prints_deterministically() {
+        // `print` of a table is the one word `table` (never an address, which a
+        // replayed run could not reproduce), and an absent key reads nil.
+        assert_eq!(out("local t = {} print(t.x, t)"), ["nil\ttable"]);
+    }
+
+    #[test]
+    fn a_table_valued_api_return_can_be_indexed() {
+        assert_eq!(
+            out_with(
+                "local p = peripheral.call('right', 'pair') print(p[1], p[2], #p)",
+                &mut Stub::default()
+            ),
+            ["10\t20\t2"]
+        );
+        assert_eq!(
+            out_with(
+                "print(peripheral.call('right', 'pair')[2])",
+                &mut Stub::default()
+            ),
+            ["20"]
+        );
+    }
+
+    #[test]
+    fn indexing_a_non_table_is_a_runtime_error() {
+        let error = err("local x = 1 print(x[1])");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to index a number value")),
+            "unexpected error: {error}"
+        );
+        let error = err("print(missing[1])");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to index a nil value")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn nil_and_nan_are_not_table_keys() {
+        let error = err("local t = {} t[nil] = 1");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("table index is nil")),
+            "unexpected error: {error}"
+        );
+        let error = err("local t = {} t[0/0] = 1");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("table index is NaN")),
+            "unexpected error: {error}"
+        );
+        let error = err("local t = {} print(t[nil])");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("table index is nil")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_table_cannot_grow_past_the_subset_bound() {
+        // Built by constructor, so the entries bound is what stops it (a loop
+        // filling a table reaches the step budget first, which is also a bound).
+        let program = format!(
+            "local t = {{{}}} print(#t)",
+            vec!["1"; MAX_TABLE_ENTRIES + 5].join(",")
+        );
+        let error = err(&program);
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("too large")),
+            "unexpected error: {error}"
+        );
+    }
+
     fn events_run(program: &str, events: &[crate::events::Event]) -> (Outcome, Vec<String>) {
         let mut terminal = Terminal::new(51, 19);
         let outcome = run_events_with(program, &mut terminal, &mut NoPeripherals, events)
@@ -2053,6 +2659,21 @@ mod tests {
             }
         );
         assert_eq!(lines, ["before"]);
+    }
+
+    #[test]
+    fn tables_are_rebuilt_once_by_deterministic_replay_past_a_suspension() {
+        // The slice-12 continuation replays the chunk: a table built before the pull
+        // is built again by the resume, with the same contents and one prefix print.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(
+            "local t = {3, 4} print(\"before\", t[1]) local e,c = os.pullEvent('modem_message') print(t[2], #t)",
+            &events,
+        );
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["before\t3", "4\t2"]);
     }
 
     #[test]

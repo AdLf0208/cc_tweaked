@@ -187,33 +187,89 @@ impl Computer {
     }
 }
 
-/// One queued event as a saved compound: its name, and each argument tagged with its Lua
-/// kind (a number's bits in a `Long`, so no formatting round-trip can change it).
+/// How deep a saved table may nest before decoding stops: a queued event is
+/// written by this package, and a hand-edited save must not recurse unbounded.
+const MAX_SAVED_TABLE_DEPTH: usize = 64;
+
+/// One Lua value as a saved compound: its kind in `t`, its payload in `v` (a
+/// number's bits in a `Long`, so no formatting round-trip can change it; a table
+/// is a list of `{k, v}` compounds, key order deterministic). The scalar shapes
+/// are the pre-table ones, so a save written before tables still decodes.
+fn encode_value(value: &runtime::LuaValue) -> Compound {
+    let mut arg = Compound::new();
+    match value {
+        runtime::LuaValue::Nil => {
+            arg.insert("t".into(), Tag::String("z".into()));
+        }
+        runtime::LuaValue::Bool(flag) => {
+            arg.insert("t".into(), Tag::String("b".into()));
+            arg.insert("v".into(), Tag::Byte(i8::from(*flag)));
+        }
+        runtime::LuaValue::Number(number) => {
+            arg.insert("t".into(), Tag::String("n".into()));
+            arg.insert("v".into(), Tag::Long(number.to_bits() as i64));
+        }
+        runtime::LuaValue::Str(text) => {
+            arg.insert("t".into(), Tag::String("s".into()));
+            arg.insert("v".into(), Tag::String(text.as_str().into()));
+        }
+        runtime::LuaValue::Table(_) => {
+            arg.insert("t".into(), Tag::String("t".into()));
+            let entries = value
+                .entries()
+                .iter()
+                .map(|(key, entry)| {
+                    let mut saved = Compound::new();
+                    saved.insert("k".into(), Tag::Compound(encode_value(key)));
+                    saved.insert("v".into(), Tag::Compound(encode_value(entry)));
+                    Tag::Compound(saved)
+                })
+                .collect();
+            arg.insert("v".into(), Tag::List(entries));
+        }
+    }
+    arg
+}
+
+/// The Lua value in a saved `encode_value` compound (`nil` for anything else).
+fn decode_value(tag: &Tag, depth: usize) -> runtime::LuaValue {
+    let Tag::Compound(arg) = tag else {
+        return runtime::LuaValue::Nil;
+    };
+    let kind = match arg.get(&"t".into()) {
+        Some(Tag::String(text)) => text.to_string_lossy(),
+        _ => return runtime::LuaValue::Nil,
+    };
+    match (kind.as_str(), arg.get(&"v".into())) {
+        ("n", Some(Tag::Long(bits))) => runtime::LuaValue::Number(f64::from_bits(*bits as u64)),
+        ("s", Some(Tag::String(text))) => runtime::LuaValue::Str(text.to_string_lossy()),
+        ("b", Some(Tag::Byte(flag))) => runtime::LuaValue::Bool(*flag != 0),
+        ("t", Some(Tag::List(entries))) if depth < MAX_SAVED_TABLE_DEPTH => {
+            let pairs: Vec<(runtime::LuaValue, runtime::LuaValue)> = entries
+                .iter()
+                .filter_map(|entry| {
+                    let Tag::Compound(saved) = entry else {
+                        return None;
+                    };
+                    Some((
+                        decode_value(saved.get(&"k".into())?, depth + 1),
+                        decode_value(saved.get(&"v".into())?, depth + 1),
+                    ))
+                })
+                .collect();
+            runtime::LuaValue::table(pairs).unwrap_or(runtime::LuaValue::Nil)
+        }
+        _ => runtime::LuaValue::Nil,
+    }
+}
+
+/// One queued event as a saved compound: its name, and each argument encoded by
+/// [`encode_value`].
 fn encode_event(event: &events::Event) -> Tag {
     let args = event
         .args
         .iter()
-        .map(|value| {
-            let mut arg = Compound::new();
-            match value {
-                runtime::LuaValue::Nil => {
-                    arg.insert("t".into(), Tag::String("z".into()));
-                }
-                runtime::LuaValue::Bool(flag) => {
-                    arg.insert("t".into(), Tag::String("b".into()));
-                    arg.insert("v".into(), Tag::Byte(i8::from(*flag)));
-                }
-                runtime::LuaValue::Number(number) => {
-                    arg.insert("t".into(), Tag::String("n".into()));
-                    arg.insert("v".into(), Tag::Long(number.to_bits() as i64));
-                }
-                runtime::LuaValue::Str(text) => {
-                    arg.insert("t".into(), Tag::String("s".into()));
-                    arg.insert("v".into(), Tag::String(text.as_str().into()));
-                }
-            }
-            Tag::Compound(arg)
-        })
+        .map(|value| Tag::Compound(encode_value(value)))
         .collect();
     let mut saved = Compound::new();
     saved.insert("Name".into(), Tag::String(event.name.as_str().into()));
@@ -233,21 +289,9 @@ fn decode_event(tag: &Tag) -> Option<events::Event> {
     let mut args = Vec::new();
     if let Some(Tag::List(entries)) = saved.get(&"Args".into()) {
         for entry in entries {
-            let Tag::Compound(arg) = entry else {
-                continue;
-            };
-            let kind = match arg.get(&"t".into()) {
-                Some(Tag::String(text)) => text.to_string_lossy(),
-                _ => continue,
-            };
-            args.push(match (kind.as_str(), arg.get(&"v".into())) {
-                ("n", Some(Tag::Long(bits))) => {
-                    runtime::LuaValue::Number(f64::from_bits(*bits as u64))
-                }
-                ("s", Some(Tag::String(text))) => runtime::LuaValue::Str(text.to_string_lossy()),
-                ("b", Some(Tag::Byte(flag))) => runtime::LuaValue::Bool(*flag != 0),
-                _ => runtime::LuaValue::Nil,
-            });
+            if matches!(entry, Tag::Compound(_)) {
+                args.push(decode_value(entry, 0));
+            }
         }
     }
     Some(events::Event { name, args })
@@ -1379,5 +1423,30 @@ impl runtime::World for Lookup<'_> {
                     found.peripheral_type()
                 ))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_argument_survives_the_saved_event_encoding() {
+        let table = runtime::LuaValue::array(vec![
+            runtime::LuaValue::Number(1.0),
+            runtime::LuaValue::Str("x".to_owned()),
+        ]);
+        let event = events::Event {
+            name: "rednet_message".to_owned(),
+            args: vec![table, runtime::LuaValue::Number(2.0)],
+        };
+        assert_eq!(decode_event(&encode_event(&event)), Some(event));
+    }
+
+    #[test]
+    fn scalar_arguments_keep_their_saved_encoding() {
+        // The pre-table shapes (`t`/`v` compounds) decode back to the same scalars.
+        let event = events::Event::modem_message(65_536, 65_537, "hello", 3.0);
+        assert_eq!(decode_event(&encode_event(&event)), Some(event));
     }
 }

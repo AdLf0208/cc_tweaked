@@ -54,6 +54,8 @@
 #   SELFTEST=event       (0.2.12) the event-queue assertion inverted: the receiver program
 #                        must print the wrong message, so the run reaches phase V and fails
 #                        there (proving the pullEvent assertion can fail)
+#   SELFTEST=tables      (0.2.13) the table assertion inverted: `local t = {3, 4} print(t[1], #t)`
+#                        must print 3<TAB>9, so the run reaches phase W and fails there
 
 #   GAME=$CONTROL_GAME   the same Nightly without the package: the first
 #                  assertion (the item exists) fails, which is the differential
@@ -105,6 +107,10 @@
 #   V  EVENT QUEUE (0.2.12): the receiver runs `os.pullEvent('modem_message')`, suspends with
 #      an empty terminal, and after `modemsend` resumes on the next tick printing exactly
 #      `65536<TAB>hello`; the third computer keeps its boot lines
+#   W  TABLES (0.2.13): the receiver runs `local t = {3, 4} print(t[1], #t)` and its screen
+#      shows exactly `3<TAB>2`; nested indexed assignment and a table returned through
+#      `peripheral.call` (the harness `echo`) read back likewise; the third computer is
+#      unchanged
 #   G  a computer placed by hand from two yaws faces the player (the block moment)
 set -euo pipefail
 
@@ -443,8 +449,10 @@ fi
 load_program "$X" "$Z" "print(peripheral.call('right','getType'))"
 expect_lines "$X" "$Z" "$p1_expected" "peripheral.call('right','getType')"
 
-load_program "$X" "$Z" "print(peripheral.getNames('right'))"
-expect_lines "$X" "$Z" $'add\techo' "peripheral.getNames('right')"
+# 0.2.13: `getNames` now answers the table upstream answers, so the names are
+# read by index (before tables, the same line arrived as one tab-joined string).
+load_program "$X" "$Z" "local n = peripheral.getNames('right') print(n[1], n[2])"
+expect_lines "$X" "$Z" $'add\techo' "peripheral.getNames('right') as a table"
 
 # Values cross in both directions: a string out and back, and two numbers summed.
 load_program "$X" "$Z" "print(peripheral.call('right','echo','hi'))"
@@ -832,6 +840,33 @@ echo "  modemsend: $send_reply (receiver screen after the send: $resumed)"
 expect_lines "$RX" "$RZ" "$EVENT_EXPECTED" "the resumed receiver's pullEvent print"
 expect_lines "$NX" "$NZ" "$BOOT_EXPECTED" "the third computer heard no event (still boot lines)"
 
+echo "== W: Lua tables — a constructor indexes and lengths on screen =="
+# 0.2.13 (slice 14). The exact brief assertion: the receiver's screen shows
+# `3<TAB>2` after the tick — the constructor, the index and `#t` in one line.
+# `SELFTEST=tables` expects `3<TAB>9` instead, so this assertion can fail.
+TABLES_EXPECTED=$(printf '3\t2')
+if [ "$SELFTEST" = tables ]; then
+    echo "  selftest tables: asserting the table program prints the wrong length (must FAIL)"
+    TABLES_EXPECTED=$(printf '3\t9')
+fi
+run_program "$RX" "$RZ" 'local t = {3, 4} print(t[1], #t)'
+ctl wait 4 >/dev/null
+expect_lines "$RX" "$RZ" "$TABLES_EXPECTED" "the table program's print(t[1], #t)"
+# Nested indexed assignment reaches the stored nested table.
+run_program "$RX" "$RZ" 'local t = {{1, 2}} t[1][2] = 9 print(t[1][2])'
+expect_lines "$RX" "$RZ" "9" "nested indexed assignment t[1][2] = 9"
+# A table-valued API return: the harness `echo` hands the program's own table
+# back across `peripheral.call`, and the returned table indexes and lengths.
+ctl command "execute in minecraft:the_end run setblock $((RX + 1)) $Y $RZ $HARNESS" >/dev/null
+ctl wait 4 >/dev/null
+[ "$(block_state "$((RX + 1))" "$Y" "$RZ")" = "$HARNESS" ] \
+    || fail "the harness block did not place at the receiver's right (got '$(block_state "$((RX + 1))" "$Y" "$RZ")')"
+run_program "$RX" "$RZ" "local p = peripheral.call('right', 'echo', {3, 4}) print(p[1], #p)"
+expect_lines "$RX" "$RZ" "$(printf '3\t2')" "echo's table return indexed and lengthed"
+ctl command "execute in minecraft:the_end run setblock $((RX + 1)) $Y $RZ minecraft:air" >/dev/null
+# The differential: the table programs ran only on the receiver.
+expect_lines "$NX" "$NZ" "$BOOT_EXPECTED" "the third computer after the table programs (still boot lines)"
+
 echo "== G: a computer placed by hand faces the player (the block moment) =="
 # `state_for_placement` is a block moment, so `/setblock` never exercises it: the item has to be
 # placed by a player. The expected facing is `runtime::facing_for_placement`'s own table (yaw 0 =
@@ -858,4 +893,4 @@ hand_place() { # hand_place BLOCK BX BZ PX PZ YAW WANT
 hand_place "$ADVANCED" 200 -2 200.5 -3.5 0 north
 hand_place "$COMMAND" 203 -2 204.5 -1.5 90 east
 
-echo "PASS: (0.2.12) on three computers with wireless modems, the receiver opened channel 65536, read isOpen(left,65536) true, and after one /computercraft modemsend showed the artefact's modem_message line (channel, reply channel, message, distance) under its own READY line while a third computer a channel away kept exactly its boot lines; modemclose turned isOpen false, channel 0 was refused with the artefact's Invalid channel number, and the same send then reported no receivers; and all three computers (normal, advanced, command) exist and place with the jar's state property (blinking accepted, dancing refused), each boots its own terminal, a program loaded into the advanced one left the other two unchanged, the readout names the block and position it read, all sixteen carried recipes (three computers, two monitors, a disk drive, a floppy, a speaker, a printer, four modem blocks, the wired-modem item, both of its full conversions and the revisited redstone relay) crafted in a table with their ingredients consumed while the advanced pattern with a stone instead of gold made nothing, each block broke and dropped exactly one of itself, a stone block answered that there is no computer, an unregistered id was refused, a powered-off computer ran nothing through a load and ten ticks before power-on ran the loaded program, a computer facing north called peripheral.call('right','getType'), getNames('right'), echo and add on the harness block beside it through computercraft:peripheral and printed computercraft:harness, add echo, hi and 5 while the same calls on a plain stone neighbour and on the air above printed nil and a method the harness does not have raised an error, both of the jar's monitor blocks placed beside the computer, reported the exact sixteen-column-wrapped computercraft:mo|nitor type and left a plain stone neighbour answering exactly nil, both monitor recipes crafted (one normal and four advanced) with their ingredients consumed, each monitor dropped itself, a computer placed by hand from two different yaws faced the player both times, the jar's disk drive placed beside the computer and reported the exact sixteen-column-wrapped computercraft:dr|ive type while a stone neighbour answered exactly nil, and peripheral.call('right','isDiskPresent') read false empty and true at the jar's state=full (a floppy inserted), the jar's speaker placed beside the computer and reported the exact sixteen-column-wrapped computercraft:sp|eaker type while a stone neighbour answered exactly nil, and peripheral.call('right','getVolume') reported the artefact's real unknown-method error rather than a number, the jar's printer placed beside the computer and reported the exact sixteen-column-wrapped computercraft:pr|inter type while a stone neighbour answered exactly nil, and its top/bottom tray booleans were accepted and read back, and the jar's redstone relay placed beside the computer at facing=north and reported the exact sixteen-column-wrapped computercraft:re|dstone_relay type from javap's own getType literal while a plain stone neighbour on the left answered exactly nil, and the jar's four modem blocks placed beside the computer and reported the exact sixteen-column-wrapped computercraft:mo|dem type from ModemPeripheral.getType()'s own literal, with isWireless true for both wireless modems and false for the wired modem and a cable with a modem attached, an idle cable with modem=none answering nil, and a plain stone neighbour on the left answering exactly nil, and at 0.2.12 a receiver program suspended at os.pullEvent('modem_message') with an empty terminal resumed on the next tick after modemsend and printed exactly 65536<TAB>hello while the third computer kept exactly its boot lines"
+echo "PASS: (0.2.13) on three computers with wireless modems, the receiver opened channel 65536, read isOpen(left,65536) true, and after one /computercraft modemsend showed the artefact's modem_message line (channel, reply channel, message, distance) under its own READY line while a third computer a channel away kept exactly its boot lines; modemclose turned isOpen false, channel 0 was refused with the artefact's Invalid channel number, and the same send then reported no receivers; and all three computers (normal, advanced, command) exist and place with the jar's state property (blinking accepted, dancing refused), each boots its own terminal, a program loaded into the advanced one left the other two unchanged, the readout names the block and position it read, all sixteen carried recipes (three computers, two monitors, a disk drive, a floppy, a speaker, a printer, four modem blocks, the wired-modem item, both of its full conversions and the revisited redstone relay) crafted in a table with their ingredients consumed while the advanced pattern with a stone instead of gold made nothing, each block broke and dropped exactly one of itself, a stone block answered that there is no computer, an unregistered id was refused, a powered-off computer ran nothing through a load and ten ticks before power-on ran the loaded program, a computer facing north called peripheral.call('right','getType'), getNames('right'), echo and add on the harness block beside it through computercraft:peripheral and printed computercraft:harness, add echo, hi and 5 while the same calls on a plain stone neighbour and on the air above printed nil and a method the harness does not have raised an error, both of the jar's monitor blocks placed beside the computer, reported the exact sixteen-column-wrapped computercraft:mo|nitor type and left a plain stone neighbour answering exactly nil, both monitor recipes crafted (one normal and four advanced) with their ingredients consumed, each monitor dropped itself, a computer placed by hand from two different yaws faced the player both times, the jar's disk drive placed beside the computer and reported the exact sixteen-column-wrapped computercraft:dr|ive type while a stone neighbour answered exactly nil, and peripheral.call('right','isDiskPresent') read false empty and true at the jar's state=full (a floppy inserted), the jar's speaker placed beside the computer and reported the exact sixteen-column-wrapped computercraft:sp|eaker type while a stone neighbour answered exactly nil, and peripheral.call('right','getVolume') reported the artefact's real unknown-method error rather than a number, the jar's printer placed beside the computer and reported the exact sixteen-column-wrapped computercraft:pr|inter type while a stone neighbour answered exactly nil, and its top/bottom tray booleans were accepted and read back, and the jar's redstone relay placed beside the computer at facing=north and reported the exact sixteen-column-wrapped computercraft:re|dstone_relay type from javap's own getType literal while a plain stone neighbour on the left answered exactly nil, and the jar's four modem blocks placed beside the computer and reported the exact sixteen-column-wrapped computercraft:mo|dem type from ModemPeripheral.getType()'s own literal, with isWireless true for both wireless modems and false for the wired modem and a cable with a modem attached, an idle cable with modem=none answering nil, and a plain stone neighbour on the left answering exactly nil, and at 0.2.12 a receiver program suspended at os.pullEvent('modem_message') with an empty terminal resumed on the next tick after modemsend and printed exactly 65536<TAB>hello while the third computer kept exactly its boot lines, and at 0.2.13 a receiver program built local t = {3, 4} and printed exactly 3<TAB>2 from t[1] and #t, a nested indexed assignment read back 9, and a table echoed through peripheral.call indexed and lengthed to 3<TAB>2 while the third computer kept its boot lines"

@@ -42,6 +42,11 @@ blocked is named there. `runtime.rs` is still `42f0952a…3e21`.
 replay when the router has queued the event, so `print(c, m)` shows the channel and the
 message. `rednet` stays queued behind it. `runtime.rs` changes in this slice
 (sha256 `26640d5d…2822`); the rest of the notes' history is unchanged.
+`0.2.13` is **slice 14 — Lua tables** (§"Slice 14" below): the subset gains a
+`Table` value (constructor, indexing, assignment, length) and table-valued
+peripheral answers (`peripheral.getNames` included), which removes slice 13's
+`blocked(no-tables)`; `rednet` itself remains gated on its own surface.
+`runtime.rs` changes again (sha256 `ddf8fd47…9ce5f141dd3c0d68ad170c665ec32ed46d80fc52c9e7`);
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -1000,29 +1005,246 @@ channel — the 0.2.11 key-mismatch note no longer applies to this run).
 > the tick. A program that is not waiting keeps 0.2.11's router-written line. Still not ported:
 > `rednet`, other event kinds, tables/coroutines. Complete CCPL source inside the package.
 
+## Slice 13 (2026-12-10) — the rednet gate: `blocked(no-tables)`, no package change
+
+**The gap line it comes from** (§"Slice 12", coverage table): *"`rednet` | **not ported** | queued
+behind this slice; it needs the event queue (now present) and tables/coroutines."* The brief gates
+this slice first on tables: `rednet.lookup` answers a table of computer ids, so if a table cannot
+cross the subset's API boundary the slice stops `blocked(no-tables)` with the measurement, keeps the
+0.2.12 legs green, and changes no package. That is the outcome.
+
+**The measurement** (`../_shared/evidence/computercraft/repin-11cd443/rednet-tables-gate-2026-12-10.md`):
+
+- `LuaValue` (`src/runtime.rs:1068-1074`) is `Nil | Bool(bool) | Number(f64) | Str(String)` — no
+  table variant. Everything crossing the boundary is a `LuaValue`: `World::peripheral_call` returns
+  one value, `Event.args` is `Vec<LuaValue>`, and the saved-event NBT encoding matches those four
+  variants only, so a table can be neither returned, queued, nor saved.
+- The parser has no table constructor (`{` lexes as `Symbol::LBrace` but `primary` never consumes
+  it), and dotted/indexed assignment and reads are refused in the subset's own words ("the subset
+  has no tables", `src/runtime.rs:891,953`) — the same documented deviation that makes
+  `peripheral.getNames` answer one tab-separated string.
+- `invoke` handles only `print` and the three `peripheral.*` builtins; `invoke_multi` adds only
+  `os.pullEvent`. There is no `rednet.*` surface and no `coroutine.yield` — suspension exists only
+  as the `os.pullEvent` branch. The port also has no computer-id surface (`os.getComputerID` and
+  friends do not exist), which rednet addressing is built on; recorded here as part of the gate.
+- Empirical probe (four temporary tests, run through a scoped `BUILD_LOCAL=1` unit lease, then
+  removed; `runtime.rs` sha256 afterwards is byte-identical to 0.2.12's `26640d5d…2822`):
+  `local t = {3, 4}` → `line 1: unexpected symbol near 'LBrace'`;
+  `print(rednet.lookup())`, `local s, m = rednet.receive()` and `coroutine.yield("x")` → each
+  `attempt to call a nil value (global 'rednet.lookup' | 'rednet.receive' | 'coroutine.yield')`.
+  For fairness: the multiple-return shape `rednet.receive()` needs (`senderId, message, distance`)
+  *is* capturable since 0.2.12 — the gate fails on tables/`lookup`, not on the receive signature.
+
+**Coverage of the rednet family after this gate**
+
+| family | state | how |
+|---|---|---|
+| `rednet` | **blocked(no-tables)** | `rednet.lookup` must answer a table; no table value can cross the API boundary (measurement above) |
+| Lua tables (constructor, indexing, `#`) | **blocked(no-tables)** | no table variant in `LuaValue`, no constructor in the parser; probe errors above |
+| coroutines / `coroutine.yield` | **blocked(no-tables)** | no such builtin; the queue's only suspension is `os.pullEvent` |
+| computer ids (`os.getComputerID`, rednet addressing) | **not ported** | no id surface exists to address; unblocks with the tables slice, queued behind it |
+| the 0.2.12 event queue regression | **tested** | re-proven below on the unchanged package (phase V + `SELFTEST=event`) |
+
+**Re-proof of the delivered 0.2.12 (no package change).** Package sha256 before and after this
+slice: `c98a50194e864e2fe4f0159a2fdeab8a66a9e27593f04575f3eb54ddbe4e4aa6` (140,918 B, version 0.2.12).
+Ladder through `build-slot.sh` (`BUILD_LOCAL=1` for the scoped unit/check leases only —
+`rednet-gate-ladder.log`: fmt 0, clippy `-D warnings` 0, **136 passed**;
+`rednet-gate-check-fits.log`: `check` exit 0 `0.2.12 (native-mod, format native-1/11cd443…/e59da909…,
+for 26.3)`, `fits` exit 0 `11cd443  made for` with `HORIZON_SDK_BASE` at the pin channel). In game
+on the launcher-built 0.2.12 game (`e2e-default.log`, phases A–U, V, G): phase V again — suspended
+receiver with an empty terminal, resumed print exactly `65536<TAB>hello`, third computer still its
+boot lines — ending `PASS` + `EXIT:0`; `SELFTEST=event` again inverts it to
+`FAIL: the resumed receiver's pullEvent print: expected [65536<TAB>goodbye], got [65536<TAB>hello]`
++ `EXIT:1` (`e2e-selftest-event.log`). No screenshot leg was run (the claim has no rendered output:
+`--offscreen` readouts only), so no visual check is claimed. Both acceptance gates exit 0
+(`check-slice.py computercraft --strict`, `check-e2e-logs.py computercraft --strict`; outputs in
+`var/migration/slice-computercraft-rednet.md`). No version bump: an evidence-only slice is not a
+version, and the package bytes are unchanged.
+
+## Slice 14 (0.2.13) — Lua tables in the subset
+
+**The gap line it comes from** (§"Slice 13", `## Next slice`): *"Lua tables in the subset (a
+`Table` variant + constructor/index/length + table-valued API returns) — `deep`, unblocks
+rednet. In-game assertion: `local t = {3, 4} print(t[1], #t)` → screen lines exactly
+`3<TAB>2`, `SELFTEST=tables` inverts to `FAIL`/`EXIT:1`; rednet (`<senderId><TAB>hello`,
+third silent) re-gates behind it."* Slice 13's row (`rednet | blocked(no-tables)`) is
+superseded by the coverage table below.
+
+**Design (the trade-off, stated).** Upstream Lua tables are mutable references keyed by
+identity; a shared heap cannot be snapshotted by slice 12's deterministic replay, whose
+continuation is re-running the chunk. A table here is therefore an **owned value**:
+`LuaTable` is a `BTreeMap<TableKey, LuaValue>` (keys: bool, number by ordered bits with
+`-0.0` normalised to `0.0`, string), boxed in a new `LuaValue::Table` variant. It clones,
+compares and encodes exactly like the scalars, so it survives the queue suspension and
+replay rebuilds identically — at the recorded costs below. The NBT event encoding gains a
+recursive `t = "t"` form (a list of `{k, v}` compounds, key order deterministic, depth
+capped at 64 on decode); the scalar `t`/`v` shapes are unchanged, so pre-table saves
+decode as before.
+
+**Claimed semantics (each unit-tested):**
+
+- Constructor `{3, 4}`, `{x = 5}`, `{[10] = "ten"}`, nesting, and indexing a constructor
+  or a call result directly (`{3, 4}[2]`, `peripheral.getNames('right')[1]`); `t.x` is
+  `t["x"]`; a missing key reads `nil`.
+- `#t` is the contiguous array prefix from `[1]` (Lua leaves a border with holes
+  undefined; a prefix is the deterministic choice: `{1, 2}` with `[1]` removed has
+  `#t == 0` here, and `[3]` still reads back).
+- Indexed and nested assignment `t[1] = …`, `t[1][2] = …` mutates the stored table in
+  place along the path; assigning `nil` removes the entry. There is **no
+  autovivification**: assigning through a missing intermediate is Lua's
+  `attempt to index a nil value`.
+- **Value, not reference, semantics:** `local b = a` copies, so `b[1] = 9` leaves
+  `a[1]` alone, and `==` is structural (`{1, 2} == {1, 2}` is true here; upstream
+  compares identity). A table is truthy, prints as the one deterministic word
+  `table` (never an address a replay could not repeat), and is bounded at
+  `MAX_TABLE_ENTRIES` = 10,000 (`table is too large …`), the table analogue of
+  `MAX_STRING_BYTES`. Keys that are `nil`, NaN or a table are refused
+  (`table index is nil` / `is NaN` / `cannot key a table by a table`) — Lua refuses
+  the first two and allows the third, which value-keyed tables cannot express.
+- Table-valued API returns cross through the existing `LuaValue` boundary both ways:
+  `peripheral.getNames` (and `peripheral.call(…, 'getNames')`) now answer a real
+  array table of names — the documented tab-separated-string deviation is **closed**
+  — and a program's table passed to a peripheral comes back indexable (the harness
+  `echo` in game). Hosts build such answers with `LuaValue::array`/`LuaValue::table`.
+  Still deviating, unchanged: the monitor's `getSize` answers one tab-separated
+  string, because upstream answers two numbers and the single-value peripheral
+  boundary has no multiple return for it; constructor fields are single-valued (a
+  trailing call in a constructor does not expand, unlike `local` lists).
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.13-tables.log`).**
+The thirteen new tests (eleven `runtime`, two NBT-event) were written against a
+`LuaValue::array`/table that did not exist; the unit lease failed to compile:
+
+```
+error[E0599]: no variant, associated function, or constant named `array` found for enum `runtime::LuaValue`
+error: could not compile `computercraft` (lib test) due to 2 previous errors
+TEST_EXIT:101
+```
+
+One test was then corrected on evidence, not weakened: the entries-bound test first
+filled a table by loop and reached the 100,000-step budget before 10,005 inserts
+(`too long running`, 148 passed / 1 failed); it now builds the oversized table by
+constructor, so the bound it names is the entries bound. Green: **149 tests**
+(136 before + 11 `runtime` tables/replay + 2 saved-event encoding), clippy
+`-D warnings` 0, `fmt --check` clean (`tables-0.2.13-ladder.log`).
+
+**Coverage of the tables slice**
+
+| family | state | how |
+|---|---|---|
+| table constructor, indexing, `#` ({3, 4}, named/keyed fields, nested) | **tested** | unit tests; in game phase W: screen exactly `3<TAB>2` |
+| indexed/nested assignment, nil-removal, missing-key `nil` | **tested** | unit tests; in game `t[1][2] = 9` reads back `9` |
+| value semantics (copy on assign, structural `==`, truthy, prints `table`) | **tested** | unit tests (the claimed deviation, pinned) |
+| key refusals (nil/NaN/table), non-table indexing errors, entry bound | **tested** | unit tests naming each message |
+| table-valued API returns | **tested** | unit: stub `pair` + `getNames` table; in game: harness `echo` returns `{3, 4}` and `p[1], #p` prints `3<TAB>2`; phase H reads `getNames` by index |
+| tables across the event queue (snapshot/NBT) | **tested** | unit: a table argument round-trips `encode_event`/`decode_event`, scalars unchanged; replay rebuilds a pre-pull table (unit) |
+| phase V event queue regression | **tested** | same default run: suspended receiver resumed printing `65536<TAB>hello` |
+| `rednet` | **blocked(no-rednet-surface)** | re-gated below; tables no longer block it |
+| functions/coroutines (`coroutine.yield`) | **not ported** | probe below: still `attempt to call a nil value` |
+
+**Rednet re-gate (slice-13 probes re-run; `rednet-reggate-probe.log`, temporary test
+removed afterwards).** The table literal now runs (`ok lines=["3\t2"]`), and a
+`rednet.lookup`-shaped array can cross the boundary (`LuaValue::array`, the `echo`
+round-trip in phase W). What remains is everything else rednet is built on:
+
+```
+probe rednet.lookup table shape: line 1: attempt to call a nil value (global 'rednet.lookup')
+probe rednet.receive multi: line 1: attempt to call a nil value (global 'rednet.receive')
+probe coroutine.yield: line 1: attempt to call a nil value (global 'coroutine.yield')
+probe os.getComputerID: line 1: attempt to call a nil value (global 'os.getComputerID')
+probe rednet value: ok lines=["nil"]
+```
+
+So `rednet` is **not** unblocked by tables alone: it still needs its `rednet.*`
+surface, a persistent computer-id allocation (`os.getComputerID` and addressing),
+and a suspending receive (the queue's `Abort::Suspend` mechanism can carry it, as
+`os.pullEvent` does; a generic `coroutine.yield` is a separate surface). Not
+implemented here, per the brief.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–W, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.13`):
+
+```
+== V: the event queue — a suspended program hears the modem network ==
+  the resumed receiver's pullEvent print: 65536<TAB>hello
+== W: Lua tables — a constructor indexes and lengths on screen ==
+  the table program's print(t[1], #t): 3<TAB>2
+  nested indexed assignment t[1][2] = 9: 9
+  echo's table return indexed and lengthed: 3<TAB>2
+  the third computer after the table programs (still boot lines): CraftOS 1.9|no ROM: see|/computercraft
+PASS: (0.2.13) … (+ EXIT:0)
+```
+
+Phase V stays green in the same run, before W. `SELFTEST=tables` inverts the
+length and ends `FAIL: the table program's print(t[1], #t): expected [3<TAB>9],
+got [3<TAB>2]` + `EXIT:1` at phase W (`e2e-selftest-tables.log`), after phase V
+passed in that run too. The older `SELFTEST` legs were not re-run at 0.2.13; their
+logs remain the 0.2.11/0.2.12 runs and are not claimed here. No screenshot leg was
+run (`--offscreen` chat/screen readouts only; the claim has no rendered output),
+so no visual check is claimed.
+
+**Delivered package 0.2.13:** **147,915 B**, sha256
+`aa4df3e35cc3f97293137a6203b5ce34a3fc2d6351d7f85ab42106361e7fe6a9`, 183 entries, no
+packed `Cargo.lock`; two builds `cmp`-identical (`tables-0.2.13-build.log`).
+`check` exit 0 (`computercraft 0.2.13 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
+`HORIZON_SDK_BASE` at the pin channel) (`tables-0.2.13-check-fits.log`);
+`verify-sdk-package.py computercraft` exit 0 (1/1; its tests/clippy lines read the
+older `sdk-test.log`/`sdk-fmt-test-clippy.log`, the fresh 149-test ladder is
+`tables-0.2.13-ladder.log`).
+
+### Changelog for the update (append to the 0.2.12 record)
+
+> Changes in 0.2.13 — **Lua tables in the subset**. Programs can now build tables
+> (`local t = {3, 4}`), index and assign them (`t[1]`, `t.x`, `t[1][2] = 9`), and
+> take their length (`#t`); `peripheral.getNames` answers the table upstream
+> answers instead of one tab-separated string, and a table handed to a peripheral
+> comes back indexable. Tables are values in this subset — assignment copies,
+> `==` is structural, `#` is the contiguous prefix — because an owned ordered map
+> is what deterministic replay and the saved event queue can snapshot unchanged;
+> events carrying tables now encode recursively in the computer's saved compound.
+> `rednet` is re-gated behind this: its table shape works, and what remains is the
+> `rednet.*` surface, computer ids and a suspending receive. Complete CCPL source
+> inside the package.
+
 ## Next slice
 
-**Family:** **`rednet`** — named groups of computers exchanging messages over the modem
-network. **Gap line:** verbatim from this slice's table, §"Slice 12": *"`rednet` | **not ported**
-| queued behind this slice; it needs the event queue (now present) and tables/coroutines."*
+**Family:** **`rednet`** — named computer groups exchanging messages over the modem
+network. **Gap line:** verbatim from this slice's table, §"Slice 14": *"`rednet` |
+**blocked(no-rednet-surface)** | re-gated below; tables no longer block it"*.
 
-**Why it fits the tier (`deep`):** it is further runtime and block-entity behaviour behind the
-existing computer and modem network — a `rednet.open(side)`/`send`/`receive` surface over the
-queue this slice delivered, not new content. The gate to run first is the tables gap:
-`rednet.receive()` upstream answers `senderId, message, distance` (all capturable by the
-multiple-return this slice added) and `rednet.lookup` answers a table, which the subset cannot
-hold; either scope the slice to open/send/receive with the tab-separated deviation the
-peripheral builtins already use, or stop `blocked(no-tables)` naming it.
+**Why it fits the tier (`deep`):** further runtime/block-entity behaviour behind the
+existing computer, modem network and event queue — `rednet.open/send/receive/lookup`
+plus the persistent computer-id surface they address by. Tables (now present) carry
+`lookup`'s answer and message values; the suspending receive reuses slice 12's
+queue suspension rather than a generic `coroutine.yield`. Still no new content or
+renderer; cable-graph wired routing stays queued behind it.
 
-**In-game assertion:** load on the receiver
-`local s,m = rednet.receive() print(s, m)` (behind whatever open call the gate settles),
-`modemsend`/`rednet.send` from the sender, and require the receiver's `/computercraft screen`
-`lines` to be exactly `<senderId><TAB>hello` after the next tick — with `SELFTEST=rednet`
-inverting it to `EXIT:1`. Keep cable-graph wired routing queued behind it.
+**In-game assertion:** give each arena computer a persistent id in its saved
+compound; the sender runs `rednet.send(<receiverId>, "hello")` (or the routed
+equivalent the slice designs) and the receiver's `local s, m = rednet.receive()
+print(s, m)` shows exactly `<senderId><TAB>hello` on its `/computercraft screen`
+`lines` after the tick, `rednet.lookup()` answers a table containing the receiver
+id, a third computer's `receive` stays silent, and `SELFTEST=rednet` inverts the
+expected line to end `FAIL`/`EXIT:1` — with phase V/W green in the same run.
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.12, 140,918 B, sha256 `c98a50194e864e2fe4f0159a2fdeab8a66a9e27593f04575f3eb54ddbe4e4aa6`, 183 entries, at the pin
+**Current — 0.2.13, 147,915 B, sha256 `aa4df3e35cc3f97293137a6203b5ce34a3fc2d6351d7f85ab42106361e7fe6a9`, 183 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-14 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.13-tables.log` (the red compile run,
+`TEST_EXIT:101`), `tables-0.2.13-ladder.log` (fmt 0, clippy `-D warnings` 0, **149 passed**),
+`tables-0.2.13-build.log` (two builds `cmp`-identical), `tables-0.2.13-check-fits.log`
+(`check`/`fits` 0 at `11cd443` with `HORIZON_SDK_BASE` at the pin channel),
+`tables-0.2.13-verify-package.log` (exit 0, 1/1), `tables-0.2.13-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.13`), `rednet-reggate-probe.log` (the slice-13
+probes re-run), and `e2e-default.log` (phases A–W, G; phase V green, phase W printing
+exactly `3<TAB>2`) / `e2e-selftest-tables.log` (`FAIL` + `EXIT:1` at phase W) — the same
+two logs are copied to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs
+were not re-run at 0.2.13; `check-e2e-logs.py computercraft --strict` counts both copies.
+
+**Previous — 0.2.12, 140,918 B, sha256 `c98a50194e864e2fe4f0159a2fdeab8a66a9e27593f04575f3eb54ddbe4e4aa6`, 183 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Gate logs and the two verdict logs
 are in `../_shared/evidence/computercraft/repin-11cd443/`: `sdk-fmt-test-clippy.log` (fmt 0,
 **136 passed, 0 failed**, clippy `-D warnings` 0), `sdk-check.log`/`sdk-fits.log` (`computercraft
@@ -1032,7 +1254,12 @@ are in `../_shared/evidence/computercraft/repin-11cd443/`: `sdk-fmt-test-clippy.
 `red-0.2.12-events.log` (the red run), and `e2e-default.log` / `e2e-selftest-event.log`; the
 default leg re-proves phases A-U/V/G. The eleven older `SELFTEST` legs in the evidence folder
 are the 0.2.11 runs (not re-run at 0.2.12); `check-e2e-logs.py computercraft --strict` ->
-`logs=17 ok=17` (both evidence copies counted).
+`logs=17 ok=17` (both evidence copies counted). Slice 13 (the rednet tables gate) re-ran the
+ladder and both legs on this unchanged package:
+`rednet-tables-gate-2026-12-10.md` (the measurement), `rednet-gate-ladder.log` (fmt/clippy 0,
+136 passed), `rednet-gate-check-fits.log` (check/fits 0), and fresh `e2e-default.log` /
+`e2e-selftest-event.log` copies — package sha256 unchanged
+(`c98a50194e864e2fe4f0159a2fdeab8a66a9e27593f04575f3eb54ddbe4e4aa6`).
 
 **Previous — 0.2.10, 118,329 B, sha256 `66a9babd4c424…5d698`, 181 entries.** All at the pin
 `0a875da91dbb0fdcb7ba8c42c11341aa229af51a` / mixins `e59da909…`; every current log is stamped with

@@ -184,6 +184,7 @@ fn channel_argument(method: &str, arguments: &[LuaValue]) -> Result<f64, String>
                 LuaValue::Bool(_) => "boolean",
                 LuaValue::Str(_) => "string",
                 LuaValue::Number(_) => "number",
+                LuaValue::Table(_) => "table",
             }
         )),
         None => Err(format!(

@@ -20,9 +20,11 @@ name = "CC: Tweaked"
 # isOpen answers from the computer's channel set (kept on its modem), modemopen/modemclose change it,
 # and modemsend transmits a modem_message on the pin's typed clientbound payload. 0.2.12 is the
 # event queue: a running program calls os.pullEvent('modem_message'), suspends, is resumed on the
-# next tick when the router has enqueued the event, and prints the artefact's arguments.
+# next tick when the router has enqueued the event, and prints the artefact's arguments. 0.2.13
+# adds Lua tables to the subset (constructor, indexing, length and table-valued peripheral
+# answers such as getNames; value semantics, snapshot-encoded into the saved event queue).
 # The registry entry, the file name and the release must agree.
-version = "0.2.12"
+version = "0.2.13"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -73,8 +75,11 @@ client frame is claimed. At 0.2.12 a running program hears the network: os.pullE
 program, the router queues the event, and the next tick resumes it by deterministic replay
 so print(c, m) shows the channel and message; a program that is not waiting keeps the
 0.2.11 terminal line. rednet is not modelled, and cable-graph routing for wired-only links
-is not carried.
-The ROM, tables/functions/coroutines, rednet and the wider event kinds, the monitors' colour terminals, the drive's
+is not carried. At 0.2.13 the Lua subset holds tables — a constructor, indexing, assignment
+and length, with table-valued answers such as peripheral.getNames — as values that encode
+into the saved event queue and rebuild identically on every deterministic-replay resume;
+assignment copies a table rather than sharing it (a recorded deviation from Lua).
+The ROM, functions/coroutines, rednet and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types
 are recorded gaps."""
