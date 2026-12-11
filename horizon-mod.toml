@@ -42,8 +42,13 @@ name = "CC: Tweaked"
 # before any target is written (so the swap reads the old pair), pads missing
 # values with nil, discards extras, and abandons the pass whole when a
 # right-hand call suspends, for deterministic replay to re-derive.
+# 0.2.20 is multiple returns from user functions: `return 1, 2` carries a
+# value list, a call in the last slot of an expression list (assignment,
+# return, call arguments, a trailing table-constructor field) expands to
+# every value, other slots truncate to the first (or nil for none), and a
+# suspension inside a multi-return function replays identically.
 # The registry entry, the file name and the release must agree.
-version = "0.2.19"
+version = "0.2.20"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -134,6 +139,13 @@ fewer right-hand values than targets pad with nil, extra values are evaluated
 and discarded, locals, globals and table-index targets all take part, and a
 named call in the last right-hand slot expands as it already did in a `local`
 list; a suspension mid-assignment abandons the pass whole for replay.
+At 0.2.20 user functions return value lists: `return 1, 2` parses, a call in
+the last slot of an assignment, return, call-argument or trailing
+table-constructor list expands to every returned value, a call in any other
+slot or a single-value context truncates to the first value (nil when the
+function returns none), an empty return pads assignment targets with nil,
+and a suspension inside a multi-return function abandons the pass whole so
+deterministic replay re-derives the identical values.
 The ROM, coroutines and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types

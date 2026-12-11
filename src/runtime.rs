@@ -753,8 +753,11 @@ enum Stmt {
         body: Vec<Stmt>,
     },
     Do(Vec<Stmt>),
-    /// `return` or `return expr` (one value; multiple returns stay a gap).
-    Return(Option<Box<Expr>>),
+    /// `return`, `return expr`, or `return expr, …`: an expression list
+    /// (empty for a bare `return`). Multiple returns from user functions
+    /// (0.2.20): the list expands exactly like an assignment right-hand
+    /// list — a call in the last slot contributes every value it returns.
+    Return(Vec<Expr>),
     /// `break`: unwinds only to the innermost enclosing loop. It is a
     /// distinct flow signal from `Return` (see [`Flow`]); a `break` that
     /// escapes a function body or the chunk is a runtime error.
@@ -1057,18 +1060,23 @@ impl Parser {
             return Ok(Stmt::Do(body));
         }
         if self.eat_keyword(Keyword::Return) {
-            let value = if matches!(self.peek(), Token::Eof)
+            // A return list like any other explist (`return 1, 2`): empty
+            // when the next token ends the block, one or more expressions
+            // otherwise.
+            let mut values = Vec::new();
+            if !(matches!(self.peek(), Token::Eof)
                 || self.check_keyword(Keyword::End)
                 || self.check_keyword(Keyword::Else)
                 || self.check_keyword(Keyword::Elseif)
                 || self.check_keyword(Keyword::Until)
-                || self.check(Symbol::Semi)
+                || self.check(Symbol::Semi))
             {
-                None
-            } else {
-                Some(Box::new(self.expression()?))
-            };
-            return Ok(Stmt::Return(value));
+                values.push(self.expression()?);
+                while self.eat(Symbol::Comma) {
+                    values.push(self.expression()?);
+                }
+            }
+            return Ok(Stmt::Return(values));
         }
         if self.eat_keyword(Keyword::Function) {
             // `function name(...) … end` and `function t.f(...) … end` are an
@@ -1754,16 +1762,21 @@ type FlowResult<T> = Result<T, Abort>;
 /// How a block ends. `Break` is distinct from `Return`: only the innermost
 /// enclosing loop catches it (and then execution continues after that loop),
 /// while `Return` unwinds every block to the function (or chunk) boundary
-/// carrying its value. A `Break` that reaches a function-call boundary or
+/// carrying its values. A `Break` that reaches a function-call boundary or
 /// the top of the chunk is refused as `<break> outside loop` — it never
 /// unwinds silently into a caller. The signal is transient to one execution
-/// pass: it is never stored or snapshotted, and suspension (`Abort::Suspend`)
-/// abandons the pass whole, so deterministic replay re-derives the same
-/// break from the same AST and it cannot re-fire spuriously.
+/// pass: it is never stored or snapshotted — in particular the value list a
+/// `Return` carries lives only in this in-memory signal and is consumed by
+/// the call that raised it, never written to a saved-event snapshot — and
+/// suspension (`Abort::Suspend`) abandons the pass whole, so deterministic
+/// replay re-derives the same values (or the same break) from the same AST
+/// and nothing can re-fire spuriously. A function that falls off its end
+/// returns the empty list: zero values, which a list context pads with
+/// `nil` and a single-value context reads as `nil` (Lua's arity rules).
 #[derive(Debug, Clone, PartialEq)]
 enum Flow {
     Normal,
-    Return(Value),
+    Return(Vec<Value>),
     Break,
 }
 
@@ -1820,30 +1833,60 @@ impl Machine<'_> {
     /// Evaluates an expression list in order, keeping every answer: Lua's
     /// explist rule is that only the **last** expression expands a call's
     /// multiple returns, which is how `local t,c,r,m = os.pullEvent(...)`
-    /// binds — and, since this slice, how a plain multiple assignment binds
-    /// the same way. A named call in the last slot goes through
-    /// [`Self::call_named_multi`] (the multi-value builtins expand; a
-    /// program function contributes its one return, there being no multiple
-    /// returns from user functions in this subset); a call in any other
-    /// slot is evaluated as a single value, its first return. Every
-    /// expression is evaluated even when the caller will discard extras,
-    /// so their side effects happen, as in Lua.
+    /// binds — and, since multiple assignment, how a plain multiple
+    /// assignment binds the same way. Both a named call (`pair()`, a
+    /// builtin such as `os.pullEvent`) and a computed-callee call
+    /// (`t.f()`, `(function() … end)()`) expand in the last slot through
+    /// [`Self::call_multi`]; a call in any other slot is evaluated as a
+    /// single value (its first return, or `nil` when it returns none).
+    /// A call in the last slot of a call's own argument list expands the
+    /// same way, so `print(pair())` prints both values. Every expression
+    /// is evaluated even when the caller will discard extras, so their
+    /// side effects happen, as in Lua.
     fn evaluate_list(&mut self, values: &[Expr]) -> FlowResult<Vec<Value>> {
         let mut resolved: Vec<Value> = Vec::new();
         for (index, expression) in values.iter().enumerate() {
             if index + 1 == values.len()
-                && let Expr::Call { callee, args } = expression
+                && matches!(expression, Expr::Call { .. } | Expr::CallValue { .. })
             {
-                let mut arguments = Vec::with_capacity(args.len());
-                for argument in args {
-                    arguments.push(self.evaluate(argument)?);
-                }
-                resolved.extend(self.call_named_multi(callee, &arguments)?);
+                resolved.extend(self.call_multi(expression)?);
                 continue;
             }
             resolved.push(self.evaluate(expression)?);
         }
         Ok(resolved)
+    }
+
+    /// Calls the call expression `expression` and keeps every value it
+    /// returns: a named call through [`Self::call_named_multi`], a
+    /// computed-callee call through [`Self::call_value_multi`]. The
+    /// argument list is itself an explist, so a call in its last slot
+    /// expands. A non-call expression answers its single value.
+    fn call_multi(&mut self, expression: &Expr) -> FlowResult<Vec<Value>> {
+        match expression {
+            Expr::Call { callee, args } => {
+                let arguments = self.evaluate_list(args)?;
+                self.call_named_multi(callee, &arguments)
+            }
+            Expr::CallValue { callee, args } => {
+                let callee = self.evaluate(callee)?;
+                let arguments = self.evaluate_list(args)?;
+                self.call_value_multi(callee, &arguments)
+            }
+            other => Ok(vec![self.evaluate(other)?]),
+        }
+    }
+
+    /// Calls a computed callee value and keeps every value it returns.
+    fn call_value_multi(&mut self, callee: Value, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        match callee {
+            Value::Function(function) => self.call_function(&function, arguments),
+            other => Err(LuaError::runtime(
+                self.line,
+                format!("attempt to call a {} value", other.type_name()),
+            )
+            .into()),
+        }
     }
 
     /// Runs one statement and reports how it ended the block.
@@ -2003,11 +2046,11 @@ impl Machine<'_> {
                 });
             }
             Stmt::Do(body) => return self.run_body(body),
-            Stmt::Return(value) => {
-                let returned = match value {
-                    Some(expression) => self.evaluate(expression)?,
-                    None => Value::Nil,
-                };
+            Stmt::Return(values) => {
+                // The return list is an explist: a call in its last slot
+                // expands to every value it returns, a call anywhere else
+                // truncates to one. A bare `return` carries the empty list.
+                let returned = self.evaluate_list(values)?;
                 return Ok(Flow::Return(returned));
             }
             Stmt::Break => return Ok(Flow::Break),
@@ -2133,12 +2176,18 @@ impl Machine<'_> {
         Some(value)
     }
 
-    /// Calls a value that must be a function, with already-evaluated
-    /// arguments. The captured frames become the call's scope chain under a
-    /// fresh parameter frame, so upvalues are shared and the caller's scopes
-    /// are restored afterwards — on a suspension too, though a suspended run
-    /// is abandoned whole and rebuilt by replay.
-    fn call_function(&mut self, function: &LuaFunction, arguments: &[Value]) -> FlowResult<Value> {
+    /// Calls a function value with already-evaluated arguments and keeps
+    /// every value it returns (0.2.20): a `return` list as-is, the empty
+    /// list when the body falls off its end. The captured frames become
+    /// the call's scope chain under a fresh parameter frame, so upvalues
+    /// are shared and the caller's scopes are restored afterwards — on a
+    /// suspension too, though a suspended run is abandoned whole and
+    /// rebuilt by replay, re-deriving the identical value list.
+    fn call_function(
+        &mut self,
+        function: &LuaFunction,
+        arguments: &[Value],
+    ) -> FlowResult<Vec<Value>> {
         self.tick()?;
         if self.call_depth >= MAX_CALL_DEPTH {
             return Err(LuaError::runtime(
@@ -2166,8 +2215,8 @@ impl Machine<'_> {
             // of its own must not unwind into the caller's loop: the call
             // boundary refuses it, exactly as Lua parses it away.
             Flow::Break => Err(LuaError::runtime(self.line, "<break> outside loop").into()),
-            Flow::Return(value) => Ok(value),
-            Flow::Normal => Ok(Value::Nil),
+            Flow::Return(values) => Ok(values),
+            Flow::Normal => Ok(Vec::new()),
         }
     }
 
@@ -2179,7 +2228,7 @@ impl Machine<'_> {
             return match &value {
                 Value::Function(function) => {
                     let function = (**function).clone();
-                    Ok(vec![self.call_function(&function, arguments)?])
+                    self.call_function(&function, arguments)
                 }
                 other => Err(LuaError::runtime(
                     self.line,
@@ -2620,7 +2669,23 @@ impl Machine<'_> {
             Expr::Table(fields) => {
                 let mut table = LuaTable::default();
                 let mut position = 0usize;
-                for field in fields {
+                for (index, field) in fields.iter().enumerate() {
+                    // Lua's constructor rule: only a call in the very last
+                    // field expands to every value it returns, each taking
+                    // the next position; any earlier positional call is a
+                    // single (truncated) value.
+                    if index + 1 == fields.len()
+                        && let TableField::Positional(expression) = field
+                        && matches!(expression, Expr::Call { .. } | Expr::CallValue { .. })
+                    {
+                        for value in self.call_multi(expression)? {
+                            position += 1;
+                            table.set(Value::Number(position as f64), value).map_err(
+                                |message| Abort::Error(LuaError::runtime(self.line, message)),
+                            )?;
+                        }
+                        continue;
+                    }
                     let stored = match field {
                         TableField::Positional(expression) => {
                             position += 1;
@@ -2663,35 +2728,27 @@ impl Machine<'_> {
                     captured: self.scopes.clone(),
                 })))
             }
-            Expr::CallValue { callee, args } => {
-                let callee = self.evaluate(callee)?;
-                let mut values = Vec::with_capacity(args.len());
-                for argument in args {
-                    values.push(self.evaluate(argument)?);
-                }
-                match callee {
-                    Value::Function(function) => self.call_function(&function, &values),
-                    other => Err(LuaError::runtime(
-                        self.line,
-                        format!("attempt to call a {} value", other.type_name()),
-                    )
-                    .into()),
-                }
+            Expr::CallValue { .. } => {
+                // A single-value context (an operand, an index, a non-last
+                // explist slot): the call's values truncate to the first,
+                // or `nil` when it returns none.
+                Ok(self
+                    .call_multi(expression)?
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Nil))
             }
             Expr::Binary {
                 operator,
                 left,
                 right,
             } => self.binary(*operator, left, right),
-            Expr::Call { callee, args } => {
-                let mut values = Vec::with_capacity(args.len());
-                for argument in args {
-                    values.push(self.evaluate(argument)?);
-                }
-                // In a single-value context a call answers its first value (Lua's rule
-                // for every explist slot but the last).
+            Expr::Call { .. } => {
+                // In a single-value context a call answers its first value
+                // (Lua's rule for every explist slot but the last), or
+                // `nil` when it returns none.
                 Ok(self
-                    .call_named_multi(callee, &values)?
+                    .call_multi(expression)?
                     .into_iter()
                     .next()
                     .unwrap_or(Value::Nil))
@@ -3175,6 +3232,150 @@ mod tests {
             matches!(&error, LuaError::Syntax { message, .. } if message.contains("cannot assign there")),
             "unexpected error: {error}"
         );
+    }
+
+    // ----------------------------------------------------- multiple returns
+
+    #[test]
+    fn multiple_returns_expand_in_last_assignment_slot() {
+        // `local a, b = pair()` binds every value pair() returns.
+        assert_eq!(
+            out("local function pair() return 1, 2 end local a, b = pair() print(a, b)"),
+            ["1\t2"]
+        );
+        // The plain multiple-assignment form expands the same way.
+        assert_eq!(
+            out(
+                "local function pair() return 1, 2 end local a, b = 0, 0 a, b = pair() print(a, b)"
+            ),
+            ["1\t2"]
+        );
+        // A return list expands a call in its last slot, so the values flow
+        // through a forwarding function unchanged.
+        assert_eq!(
+            out("local function pair() return 1, 2 end \
+                 local function fwd() return pair() end \
+                 local a, b = fwd() print(a, b)"),
+            ["1\t2"]
+        );
+    }
+
+    #[test]
+    fn single_value_contexts_truncate_multiple_returns() {
+        // One target: only the first return is kept.
+        assert_eq!(
+            out("local function pair() return 1, 2 end local x = pair() print(x)"),
+            ["1"]
+        );
+        // An arithmetic operand is a single-value context.
+        assert_eq!(
+            out("local function pair() return 1, 2 end print(pair() + 10)"),
+            ["11"]
+        );
+        // Print's argument list is an explist: a call last expands, a call
+        // before a later argument truncates to its first value.
+        assert_eq!(
+            out("local function pair() return 1, 2 end print(pair())"),
+            ["1\t2"]
+        );
+        assert_eq!(
+            out("local function pair() return 1, 2 end print(pair(), 3)"),
+            ["1\t3"]
+        );
+    }
+
+    #[test]
+    fn a_call_before_the_last_slot_does_not_expand() {
+        // Assignment RHS: `pair(), 3` binds 1 and 3, the 2 is discarded.
+        assert_eq!(
+            out("local function pair() return 1, 2 end local a, b = pair(), 3 print(a, b)"),
+            ["1\t3"]
+        );
+        // Return list: the same truncation inside the returning function.
+        assert_eq!(
+            out("local function pair() return 1, 2 end \
+                 local function outer() return pair(), 3 end \
+                 local a, b = outer() print(a, b)"),
+            ["1\t3"]
+        );
+    }
+
+    #[test]
+    fn zero_returns_pad_with_nil() {
+        // Falling off the end and a bare `return` both return zero values:
+        // in a list they pad with nil, in a single slot they read as nil.
+        assert_eq!(
+            out("local function none() end local a, b = none() print(a, b)"),
+            ["nil\tnil"]
+        );
+        assert_eq!(
+            out("local function none() return end local x = none() print(x)"),
+            ["nil"]
+        );
+        assert_eq!(
+            out("local function none() all = 1 end local a, b = 9, 9 a, b = none(), 7 print(a, b)"),
+            ["nil\t7"]
+        );
+    }
+
+    #[test]
+    fn multiple_returns_from_a_computed_callee_expand_last() {
+        // A call through a table field and an immediately-invoked anonymous
+        // function expand exactly like a named call in the last slot.
+        assert_eq!(
+            out(
+                "local function pair() return 1, 2 end local t = {f = pair} \
+                 local a, b = t.f() print(a, b)"
+            ),
+            ["1\t2"]
+        );
+        assert_eq!(
+            out("local a, b = (function() return 1, 2 end)() print(a, b)"),
+            ["1\t2"]
+        );
+    }
+
+    #[test]
+    fn table_constructor_expands_only_a_trailing_call() {
+        assert_eq!(
+            out(
+                "local function pair() return 1, 2 end local t = {0, pair()} \
+                 print(#t, t[1], t[2], t[3])"
+            ),
+            ["3\t0\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function pair() return 1, 2 end local t = {pair(), 3} \
+                 print(#t, t[1], t[2])"
+            ),
+            ["2\t1\t3"]
+        );
+    }
+
+    #[test]
+    fn suspension_inside_a_multiple_return_function_replays_identically() {
+        // The function suspends at os.pullEvent mid-call; with no event the
+        // pass abandons whole, and replay with the event queued re-derives
+        // the same pair from the same AST.
+        let program = "local function waitpair() local e, c = os.pullEvent('modem_message') \
+                       return 1, 2 end local a, b = waitpair() print(a, b)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert_eq!(lines, Vec::<String>::new());
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1\t2"]);
     }
 
     #[test]
@@ -4224,10 +4425,19 @@ mod tests {
     }
 
     #[test]
-    fn a_function_without_a_return_answers_nil_and_a_missing_argument_is_nil() {
+    fn a_function_without_a_return_answers_no_value_and_a_missing_argument_is_nil() {
+        // Since multiple returns (0.2.20) a fall-through function returns
+        // zero values, as in Lua: in a single-value slot that reads as
+        // `nil`, and as print's last (only) argument it expands to no
+        // argument at all, so the outer print writes an empty line. The
+        // missing argument inside the call is still `nil`.
         assert_eq!(
             out("local function f(x) print(x) end print(f())"),
-            ["nil", "nil"]
+            ["nil", ""]
+        );
+        assert_eq!(
+            out("local function f() end local x = f() print(x)"),
+            ["nil"]
         );
     }
 

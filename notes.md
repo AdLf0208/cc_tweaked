@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.19` (multiple assignment in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.20` (multiple returns in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -74,6 +74,11 @@ evaluates every right-hand value before any target is written, pads missing
 values with `nil`, discards extras, takes locals, globals and table-index
 targets, and abandons the pass whole when a right-hand call suspends, for
 deterministic replay to re-derive. `runtime.rs` changes again;
+`0.2.20` is **slice 21 — multiple returns** (§"Slice 21" below): user
+functions return value lists (`return 1, 2`), a call in the last slot of an
+expression list expands to every value, other single-value contexts
+truncate to the first (or `nil` for zero returns), and a suspension inside
+a multi-return function replays identically. `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -128,7 +133,9 @@ One block, one program, one observable:
    `local`, assignment and multiple assignment (0.2.19; nearest scope, else
    global; every RHS value evaluated before any target is written),
    `if`/`elseif`/`else`,
-   `while`, numeric `for` with step, `do … end`, `return`, `break` (0.2.17),
+   `while`, numeric `for` with step, `do … end`, `return` with a value list
+   (multiple returns, 0.2.20; expansion only in the last explist slot),
+   `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
    comments, blocks and scopes, Lua's precedence table (`..` right-associative,
@@ -329,8 +336,8 @@ recorded above, not by reproducing a broken behaviour.
   not installed here and adding a VM is a slice of its own.
 - **Language features**: tables, functions and closures, `break` (0.2.17 done),
   `repeat`/`until` (0.2.18 done), multiple assignment (0.2.19 done),
-  `in`/generic `for`, multiple returns (user functions still return one
-  value), metamethods,
+  multiple returns (0.2.20 done),
+  `in`/generic `for`, metamethods,
   `pcall`/`error`, string/table/math/os libraries, `require`/`dofile`,
   coroutines (the basis of every CC API), varargs, `#` on tables, integer
   division `//`, `goto`, long strings `[[…]]`, hex literals, `\ddd` escapes.
@@ -1974,30 +1981,157 @@ native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`
 > the pass whole so deterministic replay re-derives it identically.
 > Complete CCPL source inside the package.
 
+## Slice 21 (0.2.20) — multiple returns in the Lua subset
+
+**The gap line it comes from** (§"Slice 20", `## Next slice`): *"multiple
+returns from user functions — the next §Gaps language-features item
+(`call_function`/`Flow::Return` carry one value today; only multi-value
+builtins expand; generic `for` stays behind the iterator-library surface)."*
+This slice retires the multiple-returns item on that line.
+
+**The design, stated before the parser changed.**
+
+- **`Flow::Return` carries `Vec<Value>` transiently.** The list lives only
+  in that in-memory flow signal and is consumed by the call that raised
+  it (`call_function` now answers the whole list); it is never stored or
+  snapshotted raw — the saved-event snapshot boundary is untouched, and a
+  function value still cannot cross it. A suspension inside the returning
+  function abandons the pass whole (`Abort::Suspend` propagates, scopes
+  restored), so deterministic replay re-derives the identical list from
+  the identical AST.
+- **Expansion only in the last slot of a list context.** `evaluate_list`
+  (already the shared explist for `local` and multiple assignment) now
+  expands a call in the last slot whether it is a named call
+  (`pair()`, `os.pullEvent(...)`) or a computed-callee call (`t.f()`,
+  `(function() … end)()`), through one `call_multi` helper. The same
+  explist rule now governs a `return` list, a call's own argument list
+  (`print(pair())` prints both values, as in Lua), and — Lua's constructor
+  rule — a table constructor whose **very last field** is a positional
+  call (`{0, pair()}` stores three entries; `{pair(), 3}` stores two).
+- **Lua's arity rules elsewhere, stated once.** A call in any non-last
+  slot, and a call in any single-value context (a `local x =`,
+  an arithmetic operand, an index), truncates to its first value. A
+  function that returns **zero values** (falls off its end, or a bare
+  `return`) truncates to `nil` in a single-value context, pads missing
+  assignment/`local` targets with `nil`, truncates to one `nil` in a
+  non-last slot, and expands to **zero** values in the last slot — so
+  `print(f())` for a no-return `f` now prints an empty line, where this
+  subset used to answer a single `nil`. That one pre-existing unit test
+  was corrected to the Lua rule (its companion single-slot assertion
+  still reads `nil`); no other behaviour changed.
+- **Builtins keep the model they already had.** The multi-value builtins
+  (`os.pullEvent`, `rednet.receive`) still answer their lists through
+  `call_named_multi`/`invoke_multi`, and the single-value builtins still
+  answer one `nil` (so `print(print("a"))` still prints `a` then `nil`,
+  the subset's recorded deviation, unchanged).
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.20-returns.log`).**
+The seven new runtime tests against the parser that refused the return-list
+comma: `217 passed; 6 failed`, `TEST_EXIT:101` — every failure is
+`unexpected symbol near 'Comma'` at `return 1, 2` (the seventh,
+zero-returns, already passed under the old one-value model, which padded
+identically). Green: **223 tests** (216 before + 7 `runtime`), clippy
+`-D warnings` 0, `fmt --check` clean (`returns-0.2.20-ladder.log`).
+`runtime.rs` sha256 `09dc1030d8e676016661a42e2fb4c0f7e8e9b934c5385fe79c0b4e99d4d4d79b`.
+
+**Coverage of the multiple-returns slice**
+
+| family | state | how |
+|---|---|---|
+| `return 1, 2`; `local a, b = pair()` and `a, b = pair()` bind both | **tested** | unit; in game phase AD: screen exactly `1<TAB>2` |
+| forwarding: `return pair()` in last slot expands through the caller | **tested** | unit |
+| truncation: `local x = pair()` keeps 1; an operand truncates | **tested** | unit; in game phase AD: exactly `1` |
+| non-last call: `pair(), 3` binds `1, 3` (assignment and return list) | **tested** | unit; in game phase AD: exactly `1<TAB>3` |
+| zero returns: fall-off and bare `return` pad `nil`/`nil`; non-last reads `nil` | **tested** | unit; in game phase AD: exactly `nil<TAB>nil` |
+| computed callee expands last: `t.f()`, `(function() … end)()` | **tested** | unit |
+| call arguments are an explist: `print(pair())` → `1<TAB>2`, `print(pair(), 3)` → `1<TAB>3` | **tested** | unit |
+| table constructor: trailing `{0, pair()}` expands (3 entries); `{pair(), 3}` truncates (2) | **tested** | unit |
+| suspension inside a multi-return function awaits silent, then replays to the same pair | **tested** | unit: `Awaiting{modem_message}` with no lines, then `Done` printing `1<TAB>2` with the event queued |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) regression | **tested** | same default run, before AD: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello`, `timer<TAB>true`, `alarm<TAB>true`, `42`, `1<TAB>2`, `1\|2\|3`, `1\|2\|3`, `2<TAB>1` |
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AD, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.20`). The harness's parsed line format is the screen
+readout's `lines` array joined with `|` — one terminal line per `print`:
+
+```
+== AD: multiple returns — expansion only in the last explist slot ==
+  the multiple-returns program's print(a, b): 1	2
+  the truncated single-target program's print(x): 1
+  the non-last-call program's print(a, b): 1	3
+  the zero-returns program's print(a, b) (nil pads): nil	nil
+  the third computer unchanged by the returns programs: nil
+PASS: (0.2.20) … (+ EXIT:0)
+```
+
+Phases V, W, X, Y, Z, AA, AB and AC are green earlier in the same run.
+`SELFTEST=returns` expects the truncated `1` and ends
+`FAIL: the multiple-returns program's print(a, b): expected [1], got [1<TAB>2] …`
++ `EXIT:1` at phase AD (`e2e-selftest-returns.log`; V/W/X/Y/Z/AA/AB/AC
+green before it in that run). No screenshot leg was run (`--offscreen`
+chat/screen readouts only; the claim has no rendered output), so no visual
+check is claimed. The older `SELFTEST` legs were not re-run at 0.2.20;
+their logs remain the earlier runs and are not claimed here.
+
+**Delivered package 0.2.20:** **178,721 B**, sha256
+`d5f516ea4c3a9911b85b428d3ce36fca5b3a1ce2ec1ccf7d4fc478caf820f2bc`, 185 entries, no
+packed `Cargo.lock`; two builds `cmp`-identical (`returns-0.2.20-build.log`).
+`check` exit 0 (`computercraft 0.2.20 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
+`HORIZON_SDK_BASE` at the pin channel and `--build` naming the full pin sha)
+(`returns-0.2.20-check-fits.log`); `verify-sdk-package.py computercraft` exit 0
+(1/1; its tests/clippy lines read older sdk logs, the fresh 223-test ladder is
+`returns-0.2.20-ladder.log`).
+
+### Changelog for the update (append to the 0.2.19 record)
+
+> Changes in 0.2.20 — **multiple returns from user functions in the Lua subset**.
+> Programs can now write `return 1, 2`: a function carries a value list, and
+> a call in the last slot of an assignment, return, call-argument or
+> trailing table-constructor list expands to every value (`local a, b =
+> pair()` binds 1 and 2, `print(pair())` prints both), while a call in any
+> other slot or a single-value context truncates to the first value — nil
+> when the function returns none, with zero returns padding assignment
+> targets with nil. A suspension inside a multi-return function abandons
+> the pass whole so deterministic replay re-derives the identical values.
+> Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **multiple returns** from user functions in the Lua subset —
-the next item on the §"Gaps" language-features line that this slice's
-measurement left precisely scoped (*"multiple returns (user functions
-still return one value)"*; generic `for` stays behind the missing
-iterator-library surface, so it is not the next slice). **What was found:**
-`call_function` answers one `Value` and `Flow::Return` carries one value,
-so a `return 1, 2` today is unparseable and `call_named_multi` wraps a
-user function's single answer in a one-element list; only the multi-value
-builtins (`os.pullEvent`, `rednet.receive`) actually expand. **Why it fits
-the tier (`deep`):** further runtime behaviour behind the existing
-computer, no new content or renderer; the design is the same explist model
-as multiple assignment — `return` takes an expression list, a call in
-last explist position (named **or** computed callee) expands to all of
-them, and truncation/padding follow assignment's arity rules, all
-replay-identical. **In-game assertion:** load
-`local function pair() return 1, 2 end local a, b = pair() print(a, b)` and
-require screen lines exactly `1<TAB>2`, `SELFTEST=returns` inverting to
-`FAIL`/`EXIT:1`, and phases V/W/X/Y/Z/AA/AB/AC green in the same run.
+**Family:** **varargs** (`...`) in the Lua subset — the next item on the
+§"Gaps" language-features line that this slice's explist model now makes
+precisely scoped (*"`in`/generic `for` stays behind the missing
+iterator-library surface, so it is not the next slice"*; metamethods and
+`pcall`/`error` are larger surfaces). **What was found:** params are named
+only today and there is no `...` expression, so `function f(...) return ... end`
+is unparseable; the design is the same explist model as this slice — the
+call's argument list (already an explist trailing-expanded) is captured
+under the function's vararg slot in its parameter frame, `...` evaluates
+to that list in function scope, and truncation/padding follow assignment's
+arity rules, all replay-identical (arguments are values, rebuilt per
+pass). **Why it fits the tier (`deep`):** further runtime behaviour behind
+the existing computer, no new content or renderer. **In-game assertion:**
+load `local function f(...) return ... end local a, b = f(1, 2) print(a, b)`
+and require screen lines exactly `1<TAB>2`, `SELFTEST=varargs` inverting
+to `FAIL`/`EXIT:1`, and phases V/W/X/Y/Z/AA/AB/AC/AD green in the same run.
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.19, 176,739 B, sha256 `c58d1416f2ae77b2ca09375395459a74942c96e67fc45d800b6a558834f7745a`, 185 entries, at the pin
+**Current — 0.2.20, 178,721 B, sha256 `d5f516ea4c3a9911b85b428d3ce36fca5b3a1ce2ec1ccf7d4fc478caf820f2bc`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-21 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.20-returns.log` (the runtime red run,
+`217 passed; 6 failed`, `TEST_EXIT:101`), `returns-0.2.20-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **223 passed**), `returns-0.2.20-build.log`
+(two lock-free builds `cmp`-identical), `returns-0.2.20-check-fits.log` (`check` 0, `fits` 0
+with `--build` naming the full pin sha), `returns-0.2.20-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.20`), and `e2e-default.log` (phases A–AD, G;
+phase AD printing exactly `1<TAB>2`, `1`, `1<TAB>3` and `nil<TAB>nil`, phases
+V/W/X/Y/Z/AA/AB/AC green earlier in the same run) /
+`e2e-selftest-returns.log` (`FAIL` + `EXIT:1` at phase AD) — the same two logs are copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.20; `check-e2e-logs.py computercraft --strict` counts both copies.
+
+**Previous — 0.2.19, 176,739 B, sha256 `c58d1416f2ae77b2ca09375395459a74942c96e67fc45d800b6a558834f7745a`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-20 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.19-assignment.log` (the runtime red run,
 `0 passed; 7 failed`, `TEST_EXIT:101`), `assignment-0.2.19-ladder.log` (fmt 0, clippy
