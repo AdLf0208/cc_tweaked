@@ -86,8 +86,17 @@ name = "CC: Tweaked"
 # detected (blocked(invalid-order-detection)), a comparator metatable
 # __lt is never consulted (blocked(metamethod-lt)), and a mutation made
 # through pcall does not write back (blocked(pcall-table-writeback)).
+# 0.2.28 is the math library: math.floor, math.ceil, math.abs, math.min,
+# math.max, math.sqrt, math.exp, math.log, the trig and hyperbolic
+# functions, math.deg, math.rad, math.modf, math.frexp, math.ldexp,
+# math.fmod, the math.pi and math.huge constants, and math.random with
+# math.randomseed over a per-pass seeded stream that deterministic
+# replay re-derives identically. The % operator keeps its truncating
+# remainder reading (recorded deviation; math.fmod is the truncating
+# remainder under its own name), and the 5.3 integer functions are not
+# ported because the subset has one number type.
 # The registry entry, the file name and the release must agree.
-version = "0.2.27"
+version = "0.2.28"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -254,7 +263,18 @@ prefix with its optional comparator. Tables are values in this subset,
 so a mutating call writes its result back when its table argument is a
 plain name (a statement-form table.sort(t) sorts t), a comparator
 suspension abandons the pass for deterministic replay, and a mutation
-attempted through pcall does not write back. Complete CCPL source
+attempted through pcall does not write back. At 0.2.28 the Lua subset
+has the math library: math.floor, math.ceil, math.abs, math.min,
+math.max, math.sqrt, math.exp, math.log (with the optional base),
+math.sin, math.cos, math.tan, math.asin, math.acos, math.atan,
+math.atan2, math.sinh, math.cosh, math.tanh, math.deg, math.rad,
+math.modf, math.frexp, math.ldexp and math.fmod over the subset's
+numbers, the math.pi and math.huge constants as field reads, and
+math.random with math.randomseed over a seeded generator held for one
+run pass, so a suspension's deterministic replay re-derives the
+identical draw sequence and an unseeded stream starts from a fixed seed
+every run. The functions are also callable builtin values with no
+snapshot form. Complete CCPL source
 inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as

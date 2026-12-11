@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.27` (metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, and the table library, in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.28` (metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, and the math library, in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -123,6 +123,12 @@ builtin values with no snapshot form; `find`/`match`/`gmatch`/`gsub` are
 subset's owned value tables, mutating calls writing back to a plain-name
 table argument and a comparator suspension replaying identically;
 `runtime.rs` changes again;
+`0.2.28` is **slice 29 — the math library** (§"Slice 29" below):
+`math.floor`/`ceil`/`abs`/`min`/`max`, `sqrt`/`exp`/`log`, the trig and
+hyperbolic functions, `deg`/`rad`, `modf`/`frexp`/`ldexp`/`fmod`, the
+`pi`/`huge` constants as field reads, and `random`/`randomseed` over a
+per-pass seeded stream that deterministic replay re-derives identically;
+`runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -204,6 +210,12 @@ One block, one program, one observable:
    positions adjust against `#t`, mutations are atomic clones written
    back to a plain-name argument, `sort`'s comparator is called
    sequentially so a suspension replays identically),
+   the math library (0.2.28: `floor`/`ceil`/`abs`/`min`/`max`/`sqrt`/
+   `exp`/`log`, the trig and hyperbolic functions, `deg`/`rad`, `modf`/
+   `frexp`/`ldexp`/`fmod`, the `pi`/`huge` constants as field reads, and
+   a seeded `random`/`randomseed` stream held for one pass so replay
+   re-derives it; the `%` operator keeps its truncating remainder,
+   recorded as a deviation),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -415,7 +427,11 @@ recorded above, not by reproducing a broken behaviour.
   subset; `find`/`match`/`gmatch`/`gsub` `blocked(pattern-engine)`, see
   slice 27), table library (0.2.27 done: `insert`/`remove`/`concat`/
   `pack`/`unpack`/`move`/`sort` over value tables, see slice 28),
-  math/os libraries, `require`/`dofile`,
+  math library (0.2.28 done: floor/ceil/abs/min/max, sqrt/exp/log, trig
+  and hyperbolic functions, deg/rad, modf/frexp/ldexp/fmod, pi/huge
+  constants and a seeded random stream, see slice 29; the `%` operator's
+  truncating remainder is a recorded deviation there), os library,
+  `require`/`dofile`,
   coroutines (the basis of every CC API), `#` on tables, integer
   division `//`, `goto`, long strings / hex literals / decimal escapes (0.2.23 done).
 - **Peripherals and the world — the asking half is DONE (slice 3, 0.2.3); the
@@ -2938,29 +2954,151 @@ entries, no packed `Cargo.lock`; two builds `cmp`-identical
 > never consults a __lt metamethod nor detects an inconsistent
 > comparator. Complete CCPL source inside the package.
 
+## Slice 29 (0.2.28) — the math library
+
+**The gap line it comes from** (slice 28's `## Next slice`): *"the math
+library — probe first, then implement only the `math.*` surface the probe
+proves mintable over the subset's typed values within the step budget,
+what a stateful call such as `math.random` would mean under deterministic
+suspension replay, and whether constants such as `math.pi` can be minted
+by field read when the bare library name stays nil. In-game assertion:
+`print(math.floor(3.7), math.max(1, 9, 4))` → screen exactly `3<TAB>9`;
+`SELFTEST=mathlib` inverting to `FAIL`/`EXIT:1`, phases V–AK green."*
+The full probe is
+`../_shared/evidence/computercraft/repin-11cd443/mathlib-probe-0.2.28.md`;
+the verdicts below are its summary.
+
+**Probe first (recorded measurement).** At 0.2.27 every number is one
+`f64` (`LuaValue::Number(f64)`) — which is also Lua 5.2's own model, so
+the math surface rides the number model directly — and a `Machine` is
+constructed fresh inside every `run_events_with` call and discarded when
+the pass ends or suspends, so per-pass transient state already lives
+there (`steps`, `cursor`, the vararg stack). That construction is what
+lets `math.random` ride replay: its generator state is a `Machine`
+field seeded deterministically and re-seeded only by the program's own
+`randomseed` calls, nothing is snapshotted, and replay re-runs the seed
+and every draw in program order. The empirical half is the red run
+below: no `math.*` callee exists and a `math.<field>` read answers `nil`.
+
+**Coverage of the math slice**
+
+| family | state | how |
+|---|---|---|
+| `math.floor` / `math.ceil` / `math.abs` | **tested** | unit: `floor(3.7)` is 3, `floor(-3.7)` is -4, `ceil(3.2)` is 4, `ceil(-3.7)` is -3, `abs(-9)` is 9, integral results print as integers through the existing number format |
+| `math.min` / `math.max` | **tested** | unit: variadic extremes, a single argument, negatives, zero arguments refused as `bad argument #1 ... (number expected, got no value)`, and Lua's comparison-loop NaN reading (a NaN never replaces an earlier value, a leading NaN stays) |
+| `math.sqrt` / `math.exp` / `math.log` | **tested** | unit: `sqrt(16)` is 4, `sqrt(-1)` prints `nan`, `exp(0)` is 1, `log(1)` is 0, `log(0)` prints `-inf`, the optional base (the 5.3 shape, as `table.move` adopted) pinned by rounding; non-finite arguments ride through (`floor(huge)` is `inf`, `sin(huge)` is `nan`) |
+| trig / hyperbolic / `deg` / `rad` | **tested** | unit: `sin(0)`/`cos(0)`/`tan(0)`, the `asin`/`acos`/`atan` zeroes, `atan2(1, 1)` and `sin(pi/2)`/`cos(pi)` pinned at thousandths, `sinh(0)`/`cosh(0)`/`tanh(0)`, `deg(1)` and `rad(180)` at thousandths |
+| `math.modf` / `math.frexp` / `math.ldexp` | **tested** | unit: `modf(3.25)` answers `3<TAB>0.25` (two values, truncating in a single-value context), `frexp(8)` answers `0.5<TAB>4`, `ldexp` scales exactly in bounded power-of-two chunks and saturates to `inf`/`0` |
+| `math.fmod` | **tested** | unit: the truncating remainder under its own name — `fmod(-5, 3)` is -2, `fmod(5, -3)` is 2, `fmod(5, 0)` prints `nan` |
+| the `%` operator | **deviation recorded, unchanged** | the subset's `%` is Rust's truncating remainder, so `-5 % 3` reads -2 where Lua 5.2's floor-modulo reads 1; fixing shipped arithmetic is the next operator-semantics slice (see `## Next slice`), and `math.fmod` above is correct under the truncating definition it names |
+| `math.pi` / `math.huge` constants | **tested** | unit: field reads answering plain numbers (`floor(pi * 100)` is 314, `huge` prints `inf`), an unknown field and the bare name `math` answer `nil` |
+| `math.random` / `math.randomseed` | **tested** | unit: seed 42's first three draws in [1, 100] are 55, 78, 43 (computed independently of the code), reseeding reproduces the stream, the unseeded first draw is 82 from the fixed default seed, `random(5, 5)` is 5, an empty interval refuses before any draw, and a draw before an `os.pullEvent` suspension and the draw after it are the stream's first two values on both passes (suspension replay) |
+| builtin values (`local f = math.floor`, table fields, shadowing) | **tested** | unit: minted builtin values callable through locals and table fields, a program-defined `math` table shadows the library, a defined `math` (even nil) refuses reads and calls as an index/call of nil |
+| a math builtin at a snapshot boundary | **tested** | unit: a rednet send of a math builtin refuses like a function; answers are plain numbers |
+| `//` integer division; `math.maxinteger`/`tointeger`/`type`/`ult` | **not ported** | Lua 5.2 has no `//` operator and the lexer has no such token (`math.floor(a / b)` is the route); the integer functions are Lua 5.3's and the subset has one number type for them to name |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) + AE (varargs) + AF (pcall) + AG (literals) + AH (generic for) + AI (metamethods) + AJ (strings) + AK (tables) regression | **tested** | same default run, before AL |
+
+**Semantics adopted (each unit-tested):** one number model — every
+argument and answer is the subset's `f64`, nothing coerces a string (a
+non-number is the typed bad-argument error, callee-named `math.X`), and
+integer positions truncate toward zero as everywhere else. Non-finite
+inputs ride the f64 functions as in Lua (`sqrt(-1)` is NaN, `log(0)` is
+`-inf`), through a math-specific argument helper rather than the finite
+gate the format/index positions use. `min`/`max` fold with Lua's own
+comparison loop, so NaN behaviour is the C loop's, stated. The random
+generator is xorshift64* held only in the per-pass `Machine`: `random()`
+answers [0, 1) from the top 53 bits, `random(n)` and `random(m, n)`
+answer one draw modulo the span, an empty interval refuses before
+drawing, and the unseeded stream starts from a fixed seed every run —
+the recorded deviation bought for replay determinism (upstream seeds
+from the host). Snapshot rule, stated: answers are plain numbers; the
+functions are minted builtin values with no snapshot form — a saved
+event encodes them as nil, a rednet send refuses them, and replay
+re-mints them per pass.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.28-mathlib.log`).**
+
+```
+test result: FAILED. 306 passed; 14 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+
+Every failure is the absent library (`attempt to call a nil value
+(global 'math.floor')` and siblings). Green: **320 tests** (306 before
++ 14), clippy `-D warnings` 0, `fmt --check` clean
+(`mathlib-0.2.28-ladder.log`). `runtime.rs` sha256
+`6ff77a8ee0a651201b90a91e9aea8fb77e8433ad8bc579c5b1c4c6aec4f5693f`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AL, G):
+
+```
+== AL: the math library — floor, max, ceil, abs, min and the seeded random ==
+  the math floor/max program's print(math.floor(3.7), math.max(1, 9, 4)): 3<TAB>9
+  the math ceil/abs/min program's print: 1<TAB>9<TAB>2
+  the math randomseed program's print: 55<TAB>78
+  the third computer unchanged by the math programs: nil
+PASS: … (+ EXIT:0)
+```
+
+Phases V through AK are green earlier in the same run.
+`SELFTEST=mathlib` expects `4<TAB>9` and ends
+`FAIL: the math floor/max program's print(math.floor(3.7), math.max(1, 9, 4)): expected [4<TAB>9], got [3<TAB>9] …` +
+`EXIT:1` at phase AL (`e2e-selftest-mathlib.log`; V–AK green before
+it in that run). No screenshot leg was run (`--offscreen` chat/screen
+readouts only; the claim has no rendered output), so no visual check
+is claimed. The older `SELFTEST` legs were not re-run at 0.2.28; their
+logs remain the earlier runs and are not claimed here.
+
+**Delivered package 0.2.28:** **220,181 B**, sha256
+`322115bf7d4cefc8a378477adeaa8020abb664f03761d4f7dfbd7e4dc52d6d24`, 185
+entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`mathlib-0.2.28-build.log`). `check` exit 0 (`computercraft 0.2.28
+(native-mod, format native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit
+0 (`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin channel and
+`--build` naming the full pin sha) (`mathlib-0.2.28-check-fits.log`);
+`verify-sdk-package.py computercraft` exit 0 (1/1;
+`mathlib-0.2.28-verify-package.log`).
+
+### Changelog for the update (append to the 0.2.27 record)
+
+> Changes in 0.2.28 — **the math library**. Programs can now call
+> math.floor, math.ceil, math.abs, math.min, math.max, math.sqrt,
+> math.exp, math.log (with the optional base), math.sin, math.cos,
+> math.tan, math.asin, math.acos, math.atan, math.atan2, math.sinh,
+> math.cosh, math.tanh, math.deg, math.rad, math.modf, math.frexp,
+> math.ldexp and math.fmod over the subset's numbers, read the math.pi
+> and math.huge constants, and draw from math.random after
+> math.randomseed: the generator is held for one run pass, so a
+> suspension's deterministic replay re-derives the identical sequence
+> and an unseeded stream starts from a fixed seed. The functions are
+> callable builtin values with no snapshot form, and the percent
+> operator keeps its truncating remainder (recorded deviation).
+> Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **the math library — probe first, then implement only the
-`math.*` surface the probe proves mintable.**
-This is the next library item on §"Gaps" after the table library
-(0.2.27 done), ahead of the os library. **What was found:** slices
-27–28 proved dotted builtin namespaces ride the evaluator the same
-way (named calls plus minted builtin values, program-defined roots
-shadowing both, no snapshot form), and this subset's numbers are
-typed int/float values with a truncation convention for integer
-arguments, so the question is empirical: which `math.*` calls answer
-over those number values within the step budget, what a stateful call
-such as `math.random` would mean under deterministic suspension
-replay, and whether constants such as `math.pi` can be minted by a
-field read when the bare library name itself stays `nil`?
-**Why it fits the tier (`deep`):** evaluator behaviour behind the
-existing computer, no new content or API surface; a piece that cannot
-ride the number/replay rules stops `blocked(math-library-surface)`
-for that piece with the measurement.
-**In-game assertion:** load
-`print(math.floor(3.7), math.max(1, 9, 4))` and require screen lines
-exactly `3<TAB>9`; `SELFTEST=mathlib` inverting the first element to
-`FAIL`/`EXIT:1`, and phases V–AK green in the same run.
+**Family:** **operator semantics — probe first, then fix the `%`
+operator to Lua's floor-modulo and add the `//` integer-division
+operator.**
+This comes from slice 29's probe finding, recorded in its coverage
+table: the subset's `%` operator is Rust's truncating remainder, so
+`-5 % 3` reads -2 where Lua's floor-modulo reads 1, and the lexer has
+no `//` token at all. **What was found:** slice 29 adopted `math.fmod`
+under the truncating definition that function names, which left the
+operator itself as the one shipped arithmetic reading that disagrees
+with Lua; the fix is a deliberate behaviour change to slices 1-28's
+arithmetic (floor-modulo for `%`, floor for `//`), so it wants its own
+fail-capable slice rather than a silent correction inside the math
+slice. The os library stays the item after it.
+**Why it fits the tier (`deep`):** lexer and evaluator behaviour behind
+the existing computer, no new content or API surface; the existing
+arithmetic tests pin the truncating cases that must not move (positive
+operands are identical under both readings).
+**In-game assertion:** load `print(-5 % 3, -7 // 2)` and require screen
+lines exactly `1<TAB>-4`; `SELFTEST=operators` inverting the first
+element to `FAIL`/`EXIT:1` at the new phase, phases V–AL green in the
+same run.
 (The pattern functions stay `blocked(pattern-engine)` — a Lua pattern
 engine is its own slice — and the remaining metamethod pieces from
 slice 26, plus slice 28's `blocked(pcall-table-writeback)`,
@@ -2969,7 +3107,24 @@ recorded open.)
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.27, 212,848 B, sha256 `f9775156948aca50dd5364cbcc217ab254d14a857f886eead6aa9486ee821c98`, 185 entries, at the pin
+**Current — 0.2.28, 220,181 B, sha256 `322115bf7d4cefc8a378477adeaa8020abb664f03761d4f7dfbd7e4dc52d6d24`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-29 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `mathlib-probe-0.2.28.md` (the per-function
+probe and the adopted readings), `red-0.2.28-mathlib.log` (the runtime red run,
+`306 passed; 14 failed`, `TEST_EXIT:101`), `mathlib-0.2.28-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **320 passed**), `mathlib-0.2.28-build.log`
+(two lock-free builds `cmp`-identical), `mathlib-0.2.28-check-fits.log` (`check` 0, `fits` 0
+with `--build` naming the full pin sha), `mathlib-0.2.28-verify-package.log` (exit 0, 1/1),
+`mathlib-0.2.28-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.28`), and `e2e-default.log` (phases A–AL, G;
+phase AL printing exactly `3<TAB>9`, `1<TAB>9<TAB>2` and `55<TAB>78`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK green earlier in the same run) /
+`e2e-selftest-mathlib.log` (`FAIL` + `EXIT:1` at phase AL, expected
+`4<TAB>9`, got `3<TAB>9`) — the same two logs are copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.28; `check-e2e-logs.py computercraft --strict` counts both copies.
+
+**Previous — 0.2.27, 212,848 B, sha256 `f9775156948aca50dd5364cbcc217ab254d14a857f886eead6aa9486ee821c98`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-28 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `tablelib-probe-0.2.27.md` (the per-function
 probe and the adopted readings), `red-0.2.27-tablelib.log` (the runtime red run,

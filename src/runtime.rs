@@ -36,6 +36,14 @@ pub const MAX_TABLE_ENTRIES: usize = 10_000;
 /// the server thread's stack before it spent its steps.
 pub const MAX_CALL_DEPTH: usize = 256;
 
+/// The seed `math.random`'s generator starts from in every pass until a
+/// program calls `math.randomseed` (slice 29). Deterministic replay
+/// re-runs the program with a fresh `Machine` on every pass, so the
+/// unseeded stream must start from this fixed value for a resumed run to
+/// re-derive the identical draws; upstream seeds from the host instead
+/// (the recorded deviation in `notes.md`).
+const RANDOM_DEFAULT_SEED: u64 = 0x853C_49E6_748F_EA9B;
+
 /// One scope frame, shared between the running program and every closure
 /// that captured it: a closure captures the frames (by `Rc`), so assignment
 /// through an upvalue is visible to every closure over that frame and to the
@@ -331,9 +339,10 @@ pub enum Outcome {
 /// event answers.
 ///
 /// The continuation is deterministic replay: the queue is the program's only stateful
-/// input and the interpreter has no time, no randomness and no world writes of its own, so
-/// re-running the chunk with the same event prefix reaches the same suspended call with the
-/// same scopes. The caller keeps the queue, and only re-runs a suspended program when
+/// input and the interpreter has no time, no world writes of its own, and no randomness
+/// beyond `math.random`'s per-pass generator re-seeded from the program's own calls
+/// (slice 29), so re-running the chunk with the same event prefix reaches the same
+/// suspended call with the same scopes and the same draw sequence. The caller keeps the queue, and only re-runs a suspended program when
 /// [`crate::events::ready_to_run`] says a matching event arrived since it suspended.
 ///
 /// # Errors
@@ -357,6 +366,7 @@ pub fn run_events_with(
         call_depth: 0,
         next_function_id: 1,
         vararg_stack: Vec::new(),
+        rng_state: RANDOM_DEFAULT_SEED,
     };
     match machine.run(&chunk) {
         Ok(()) => Ok(Outcome::Done),
@@ -1719,7 +1729,11 @@ pub enum LuaValue {
 /// mutating functions (`insert`/`remove`/`move`/`sort`) answer a mutated
 /// copy internally, which a direct call writes back to a plain-name
 /// argument (the slice-26 statement-form rule, generalised in
-/// `call_multi`). Every other named builtin (`print`, `os.pullEvent`, …)
+/// `call_multi`). The `Math*` variants are the math library (slice 29):
+/// a `math.floor` field read mints the value and a named `math.floor(…)`
+/// call reaches the same implementation; `math.random` draws from the
+/// per-pass generator on the `Machine`, so replay re-derives its stream.
+/// Every other named builtin (`print`, `os.pullEvent`, …)
 /// stays a name, not a value, as before. Equality is
 /// by kind, as a function's identity is; a builtin never equals a
 /// program-defined function. Like a function, a builtin has no snapshot
@@ -1773,6 +1787,58 @@ pub enum BuiltinFunction {
     TableMove,
     /// `table.sort(list[, comp])`: sorts the array prefix in place.
     TableSort,
+    /// `math.floor(x)`: the greatest integral value not above `x`.
+    MathFloor,
+    /// `math.ceil(x)`: the smallest integral value not below `x`.
+    MathCeil,
+    /// `math.abs(x)`: the absolute value.
+    MathAbs,
+    /// `math.min(x, …)`: the smallest argument, by Lua's comparison loop.
+    MathMin,
+    /// `math.max(x, …)`: the largest argument, by Lua's comparison loop.
+    MathMax,
+    /// `math.sqrt(x)`: the square root.
+    MathSqrt,
+    /// `math.exp(x)`: e to the x.
+    MathExp,
+    /// `math.log(x[, base])`: the natural logarithm, or the `base` one.
+    MathLog,
+    /// `math.sin(x)`: the sine in radians.
+    MathSin,
+    /// `math.cos(x)`: the cosine in radians.
+    MathCos,
+    /// `math.tan(x)`: the tangent in radians.
+    MathTan,
+    /// `math.asin(x)`: the inverse sine in radians.
+    MathAsin,
+    /// `math.acos(x)`: the inverse cosine in radians.
+    MathAcos,
+    /// `math.atan(x)`: the inverse tangent in radians.
+    MathAtan,
+    /// `math.atan2(y, x)`: the angle of `(x, y)` in radians.
+    MathAtan2,
+    /// `math.sinh(x)`: the hyperbolic sine.
+    MathSinh,
+    /// `math.cosh(x)`: the hyperbolic cosine.
+    MathCosh,
+    /// `math.tanh(x)`: the hyperbolic tangent.
+    MathTanh,
+    /// `math.deg(x)`: radians to degrees.
+    MathDeg,
+    /// `math.rad(x)`: degrees to radians.
+    MathRad,
+    /// `math.modf(x)`: the integral and fractional parts, two values.
+    MathModf,
+    /// `math.frexp(x)`: mantissa and exponent, two values.
+    MathFrexp,
+    /// `math.ldexp(x, e)`: `x * 2^e`.
+    MathLdexp,
+    /// `math.fmod(x, y)`: the truncating remainder.
+    MathFmod,
+    /// `math.random([m[, n]])`: the per-pass generator's next draw.
+    MathRandom,
+    /// `math.randomseed(n)`: reseeds the per-pass generator.
+    MathRandomseed,
 }
 
 /// A Lua function value: parameters, a body (owned AST), and the captured
@@ -2289,6 +2355,124 @@ fn is_table_builtin(builtin: BuiltinFunction) -> bool {
     )
 }
 
+/// The math-library builtin a field name denotes (`floor`, `random`, …),
+/// or `None` when the `math` library has no such function (the read then
+/// answers `nil`, as a `string.*` unknown field does). The `pi` and
+/// `huge` constants are not functions and are answered by the minting
+/// read itself, not here.
+fn math_builtin_of(field: &str) -> Option<BuiltinFunction> {
+    Some(match field {
+        "floor" => BuiltinFunction::MathFloor,
+        "ceil" => BuiltinFunction::MathCeil,
+        "abs" => BuiltinFunction::MathAbs,
+        "min" => BuiltinFunction::MathMin,
+        "max" => BuiltinFunction::MathMax,
+        "sqrt" => BuiltinFunction::MathSqrt,
+        "exp" => BuiltinFunction::MathExp,
+        "log" => BuiltinFunction::MathLog,
+        "sin" => BuiltinFunction::MathSin,
+        "cos" => BuiltinFunction::MathCos,
+        "tan" => BuiltinFunction::MathTan,
+        "asin" => BuiltinFunction::MathAsin,
+        "acos" => BuiltinFunction::MathAcos,
+        "atan" => BuiltinFunction::MathAtan,
+        "atan2" => BuiltinFunction::MathAtan2,
+        "sinh" => BuiltinFunction::MathSinh,
+        "cosh" => BuiltinFunction::MathCosh,
+        "tanh" => BuiltinFunction::MathTanh,
+        "deg" => BuiltinFunction::MathDeg,
+        "rad" => BuiltinFunction::MathRad,
+        "modf" => BuiltinFunction::MathModf,
+        "frexp" => BuiltinFunction::MathFrexp,
+        "ldexp" => BuiltinFunction::MathLdexp,
+        "fmod" => BuiltinFunction::MathFmod,
+        "random" => BuiltinFunction::MathRandom,
+        "randomseed" => BuiltinFunction::MathRandomseed,
+        _ => return None,
+    })
+}
+
+/// The callee name a math builtin's bad-argument errors carry.
+fn math_callee(builtin: BuiltinFunction) -> &'static str {
+    match builtin {
+        BuiltinFunction::MathFloor => "math.floor",
+        BuiltinFunction::MathCeil => "math.ceil",
+        BuiltinFunction::MathAbs => "math.abs",
+        BuiltinFunction::MathMin => "math.min",
+        BuiltinFunction::MathMax => "math.max",
+        BuiltinFunction::MathSqrt => "math.sqrt",
+        BuiltinFunction::MathExp => "math.exp",
+        BuiltinFunction::MathLog => "math.log",
+        BuiltinFunction::MathSin => "math.sin",
+        BuiltinFunction::MathCos => "math.cos",
+        BuiltinFunction::MathTan => "math.tan",
+        BuiltinFunction::MathAsin => "math.asin",
+        BuiltinFunction::MathAcos => "math.acos",
+        BuiltinFunction::MathAtan => "math.atan",
+        BuiltinFunction::MathAtan2 => "math.atan2",
+        BuiltinFunction::MathSinh => "math.sinh",
+        BuiltinFunction::MathCosh => "math.cosh",
+        BuiltinFunction::MathTanh => "math.tanh",
+        BuiltinFunction::MathDeg => "math.deg",
+        BuiltinFunction::MathRad => "math.rad",
+        BuiltinFunction::MathModf => "math.modf",
+        BuiltinFunction::MathFrexp => "math.frexp",
+        BuiltinFunction::MathLdexp => "math.ldexp",
+        BuiltinFunction::MathFmod => "math.fmod",
+        BuiltinFunction::MathRandom => "math.random",
+        BuiltinFunction::MathRandomseed => "math.randomseed",
+        _ => unreachable!("non-math builtins have no math callee name"),
+    }
+}
+
+/// `math.frexp`'s split, from the f64 bits: the mantissa in [0.5, 1) for a
+/// nonzero finite `x` and the exponent that restores it, exactly (the
+/// scaling is a power of two throughout). Zero answers `(0, 0)` and a
+/// non-finite input answers `(x, 0)`, as C's `frexp` leaves them.
+fn frexp(value: f64) -> (f64, i64) {
+    if value == 0.0 || !value.is_finite() {
+        return (value, 0);
+    }
+    let bits = value.to_bits();
+    let exponent_field = ((bits >> 52) & 0x7FF) as i64;
+    if exponent_field == 0 {
+        // Subnormal: one exact scaling by 2^64 makes it normal.
+        let (mantissa, exponent) = frexp(value * 18_446_744_073_709_551_616.0);
+        return (mantissa, exponent - 64);
+    }
+    let mantissa = f64::from_bits((bits & !(0x7FFu64 << 52)) | (1022u64 << 52));
+    (mantissa, exponent_field - 1022)
+}
+
+/// `math.ldexp`'s scaling: `value * 2^exponent` by exact powers of two in
+/// bounded chunks, so the only rounding is the answer's own overflow to
+/// infinity or underflow to zero. A zero, infinite or NaN value answers
+/// itself whatever the exponent, as C's `ldexp` does.
+fn ldexp(mut value: f64, mut exponent: i64) -> f64 {
+    if value == 0.0 || !value.is_finite() {
+        return value;
+    }
+    let up = 2.0f64.powi(256);
+    let down = 2.0f64.powi(-256);
+    while exponent >= 256 {
+        value *= up;
+        exponent -= 256;
+        if !value.is_finite() {
+            return value;
+        }
+    }
+    while exponent <= -256 {
+        value *= down;
+        exponent += 256;
+        if value == 0.0 {
+            return value;
+        }
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let rest = exponent as i32;
+    value * 2.0f64.powi(rest)
+}
+
 /// One `string.format` conversion's flags (`%05d`, `%-8s`, …).
 struct Flags {
     left: bool,
@@ -2379,6 +2563,12 @@ struct Machine<'a> {
     /// the pass whole and replay re-derives every pack from the already
     /// evaluated argument lists, exactly as it re-derives scopes.
     vararg_stack: Vec<Option<Vec<Value>>>,
+    /// The `math.random` generator's state (slice 29): transient to one
+    /// execution pass like `steps` and `cursor`, never stored or
+    /// snapshotted. A pass starts from [`RANDOM_DEFAULT_SEED`] and
+    /// `math.randomseed` reseeds from its argument alone, so deterministic
+    /// replay re-derives the identical draw sequence in program order.
+    rng_state: u64,
 }
 
 impl Machine<'_> {
@@ -2617,6 +2807,32 @@ impl Machine<'_> {
                 // before they reach here and keep their write-back.
                 Ok(self.table_builtin_multi(builtin, arguments)?.0)
             }
+            BuiltinFunction::MathFloor
+            | BuiltinFunction::MathCeil
+            | BuiltinFunction::MathAbs
+            | BuiltinFunction::MathMin
+            | BuiltinFunction::MathMax
+            | BuiltinFunction::MathSqrt
+            | BuiltinFunction::MathExp
+            | BuiltinFunction::MathLog
+            | BuiltinFunction::MathSin
+            | BuiltinFunction::MathCos
+            | BuiltinFunction::MathTan
+            | BuiltinFunction::MathAsin
+            | BuiltinFunction::MathAcos
+            | BuiltinFunction::MathAtan
+            | BuiltinFunction::MathAtan2
+            | BuiltinFunction::MathSinh
+            | BuiltinFunction::MathCosh
+            | BuiltinFunction::MathTanh
+            | BuiltinFunction::MathDeg
+            | BuiltinFunction::MathRad
+            | BuiltinFunction::MathModf
+            | BuiltinFunction::MathFrexp
+            | BuiltinFunction::MathLdexp
+            | BuiltinFunction::MathFmod
+            | BuiltinFunction::MathRandom
+            | BuiltinFunction::MathRandomseed => self.math_builtin_multi(builtin, arguments),
         }
     }
 
@@ -2864,6 +3080,7 @@ impl Machine<'_> {
             | BuiltinFunction::TableSort => {
                 unreachable!("non-string builtins are not string functions")
             }
+            _ => unreachable!("non-string builtins are not string functions"),
         }
     }
 
@@ -3174,7 +3391,239 @@ impl Machine<'_> {
             | BuiltinFunction::StringGsub => {
                 unreachable!("non-table builtins are not table functions")
             }
+            _ => unreachable!("non-table builtins are not table functions"),
         }
+    }
+
+    /// The math library (slice 29), called by name (`math.floor(…)`) or as
+    /// a minted builtin value: one door, both ways. Every answer is a
+    /// plain number (or two), so snapshots are the ordinary number forms;
+    /// `math.random` is the one stateful call and its state is the
+    /// `Machine`'s transient `rng_state`, re-derived by deterministic
+    /// replay from the program's own `randomseed` calls (see the probe).
+    fn math_builtin_multi(
+        &mut self,
+        builtin: BuiltinFunction,
+        arguments: &[Value],
+    ) -> FlowResult<Vec<Value>> {
+        let callee = math_callee(builtin);
+        match builtin {
+            BuiltinFunction::MathFloor
+            | BuiltinFunction::MathCeil
+            | BuiltinFunction::MathAbs
+            | BuiltinFunction::MathSqrt
+            | BuiltinFunction::MathExp
+            | BuiltinFunction::MathSin
+            | BuiltinFunction::MathCos
+            | BuiltinFunction::MathTan
+            | BuiltinFunction::MathAsin
+            | BuiltinFunction::MathAcos
+            | BuiltinFunction::MathAtan
+            | BuiltinFunction::MathSinh
+            | BuiltinFunction::MathCosh
+            | BuiltinFunction::MathTanh
+            | BuiltinFunction::MathDeg
+            | BuiltinFunction::MathRad => {
+                let value = self.math_number_argument(callee, arguments, 0)?;
+                let answered = match builtin {
+                    BuiltinFunction::MathFloor => value.floor(),
+                    BuiltinFunction::MathCeil => value.ceil(),
+                    BuiltinFunction::MathAbs => value.abs(),
+                    BuiltinFunction::MathSqrt => value.sqrt(),
+                    BuiltinFunction::MathExp => value.exp(),
+                    BuiltinFunction::MathSin => value.sin(),
+                    BuiltinFunction::MathCos => value.cos(),
+                    BuiltinFunction::MathTan => value.tan(),
+                    BuiltinFunction::MathAsin => value.asin(),
+                    BuiltinFunction::MathAcos => value.acos(),
+                    BuiltinFunction::MathAtan => value.atan(),
+                    BuiltinFunction::MathSinh => value.sinh(),
+                    BuiltinFunction::MathCosh => value.cosh(),
+                    BuiltinFunction::MathTanh => value.tanh(),
+                    BuiltinFunction::MathDeg => value.to_degrees(),
+                    BuiltinFunction::MathRad => value.to_radians(),
+                    _ => unreachable!("one-argument math functions only"),
+                };
+                Ok(vec![Value::Number(answered)])
+            }
+            BuiltinFunction::MathMin | BuiltinFunction::MathMax => {
+                // Lua's own loop: the first argument is the running best
+                // and a later one replaces it only when it compares
+                // strictly smaller (min) or larger (max), so a NaN never
+                // replaces an earlier value and a leading NaN stays.
+                let mut best = self.math_number_argument(callee, arguments, 0)?;
+                for index in 1..arguments.len() {
+                    // Each extra comparison is work the step budget
+                    // counts, like a table.sort comparator call.
+                    self.tick()?;
+                    let value = self.math_number_argument(callee, arguments, index)?;
+                    if (builtin == BuiltinFunction::MathMin && value < best)
+                        || (builtin == BuiltinFunction::MathMax && value > best)
+                    {
+                        best = value;
+                    }
+                }
+                Ok(vec![Value::Number(best)])
+            }
+            BuiltinFunction::MathLog => {
+                let value = self.math_number_argument(callee, arguments, 0)?;
+                let answered = match self.math_optional_number_argument(callee, arguments, 1)? {
+                    None => value.ln(),
+                    Some(base) => value.ln() / base.ln(),
+                };
+                Ok(vec![Value::Number(answered)])
+            }
+            BuiltinFunction::MathAtan2 => {
+                let y = self.math_number_argument(callee, arguments, 0)?;
+                let x = self.math_number_argument(callee, arguments, 1)?;
+                Ok(vec![Value::Number(y.atan2(x))])
+            }
+            BuiltinFunction::MathModf => {
+                let value = self.math_number_argument(callee, arguments, 0)?;
+                Ok(vec![
+                    Value::Number(value.trunc()),
+                    Value::Number(value - value.trunc()),
+                ])
+            }
+            BuiltinFunction::MathFrexp => {
+                let value = self.math_number_argument(callee, arguments, 0)?;
+                let (mantissa, exponent) = frexp(value);
+                Ok(vec![
+                    Value::Number(mantissa),
+                    Value::Number(exponent as f64),
+                ])
+            }
+            BuiltinFunction::MathLdexp => {
+                let value = self.math_number_argument(callee, arguments, 0)?;
+                let exponent = self.math_integer_argument(callee, arguments, 1)?;
+                Ok(vec![Value::Number(ldexp(value, exponent))])
+            }
+            BuiltinFunction::MathFmod => {
+                let value = self.math_number_argument(callee, arguments, 0)?;
+                let divisor = self.math_number_argument(callee, arguments, 1)?;
+                // Rust's `%` is the truncating remainder `math.fmod`
+                // defines (the sign follows the dividend) — not the
+                // floor-modulo Lua's `%` operator names.
+                Ok(vec![Value::Number(value % divisor)])
+            }
+            BuiltinFunction::MathRandom => self.math_random(arguments),
+            BuiltinFunction::MathRandomseed => {
+                let seed = self.math_integer_argument(callee, arguments, 0)?;
+                self.rng_state = (seed as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+                if self.rng_state == 0 {
+                    self.rng_state = RANDOM_DEFAULT_SEED;
+                }
+                Ok(Vec::new())
+            }
+            _ => unreachable!("non-math builtins are not math functions"),
+        }
+    }
+
+    /// `math.random([m[, n]])`: no argument answers a float in [0, 1)
+    /// from the draw's top 53 bits; one or two integer arguments answer
+    /// an integer in the stated interval from one draw modulo its span.
+    /// An empty interval refuses before any draw, so a caught error
+    /// leaves the stream where the program left it on every replay pass.
+    fn math_random(&mut self, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        let callee = "math.random";
+        if arguments.is_empty() {
+            let draw = self.next_random_u64();
+            #[allow(clippy::cast_precision_loss)]
+            let unit = (draw >> 11) as f64 * (1.0 / 9_007_199_254_740_992.0);
+            return Ok(vec![Value::Number(unit)]);
+        }
+        let (low, high, empty_at) = if arguments.len() == 1 {
+            let upper = self.math_integer_argument(callee, arguments, 0)?;
+            (1i64, upper, 1usize)
+        } else {
+            (
+                self.math_integer_argument(callee, arguments, 0)?,
+                self.math_integer_argument(callee, arguments, 1)?,
+                2usize,
+            )
+        };
+        if low > high {
+            return Err(LuaError::runtime(
+                self.line,
+                format!("bad argument #{empty_at} to '{callee}' (interval is empty)"),
+            )
+            .into());
+        }
+        let span = (i128::from(high) - i128::from(low) + 1) as u64;
+        let picked = (i128::from(low) + i128::from(self.next_random_u64() % span)) as f64;
+        Ok(vec![Value::Number(picked)])
+    }
+
+    /// One xorshift64* draw from the per-pass generator state.
+    fn next_random_u64(&mut self) -> u64 {
+        let mut state = self.rng_state;
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        self.rng_state = state;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// A required math number argument: any `Number`, including the
+    /// non-finite values Lua's math library accepts (`number_argument`'s
+    /// finite gate is for format and index positions, not this library).
+    fn math_number_argument(
+        &self,
+        callee: &str,
+        arguments: &[Value],
+        index: usize,
+    ) -> Result<f64, LuaError> {
+        match arguments.get(index) {
+            Some(Value::Number(number)) => Ok(*number),
+            Some(other) => Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "bad argument #{} to '{callee}' (number expected, got {})",
+                    index + 1,
+                    other.type_name()
+                ),
+            )),
+            None => Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "bad argument #{} to '{callee}' (number expected, got no value)",
+                    index + 1
+                ),
+            )),
+        }
+    }
+
+    /// An optional math number argument: `None` when absent or `nil`.
+    fn math_optional_number_argument(
+        &self,
+        callee: &str,
+        arguments: &[Value],
+        index: usize,
+    ) -> Result<Option<f64>, LuaError> {
+        match arguments.get(index) {
+            None | Some(Value::Nil) => Ok(None),
+            Some(Value::Number(number)) => Ok(Some(*number)),
+            Some(other) => Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "bad argument #{} to '{callee}' (number expected, got {})",
+                    index + 1,
+                    other.type_name()
+                ),
+            )),
+        }
+    }
+
+    /// The `#index` math argument as an integer: a number truncated
+    /// toward zero (the cast saturates for a non-finite input, as every
+    /// other float-to-integer narrowing in this subset behaves).
+    fn math_integer_argument(
+        &self,
+        callee: &str,
+        arguments: &[Value],
+        index: usize,
+    ) -> Result<i64, LuaError> {
+        Ok(self.math_number_argument(callee, arguments, index)? as i64)
     }
 
     /// A position adjusted against a border: a negative position counts
@@ -4380,6 +4829,14 @@ impl Machine<'_> {
             // fallback the same implementation answers through.
             return self.call_builtin_multi(builtin, arguments);
         }
+        if let Some(field) = callee.strip_prefix("math.")
+            && let Some(builtin) = math_builtin_of(field)
+        {
+            // The math library by name (slice 29): the same door a minted
+            // builtin value takes. A program-defined `math` shadows this
+            // before it is reached (see `call_named_multi`).
+            return self.call_builtin_multi(builtin, arguments);
+        }
         if callee == "os.pullEvent" {
             let filter = match arguments.first() {
                 None => None,
@@ -4927,6 +5384,31 @@ impl Machine<'_> {
                     return Ok(match &key {
                         Value::Str(field) => {
                             table_builtin_of(field).map_or(Value::Nil, Value::Builtin)
+                        }
+                        _ => Value::Nil,
+                    });
+                }
+                // The same minting read for the undefined global `math`
+                // (slice 29): a known function field mints its builtin
+                // value, the `pi`/`huge` constants answer as plain
+                // numbers, an unknown field answers nil, and a defined
+                // `math` shadows the library exactly as `string`/`table`
+                // do. The bare name itself stays nil.
+                if let Expr::Name(root) = &**base
+                    && root == "math"
+                    && !self.is_defined("math")
+                {
+                    return Ok(match &key {
+                        Value::Str(field) => {
+                            if let Some(builtin) = math_builtin_of(field) {
+                                Value::Builtin(builtin)
+                            } else {
+                                match field.as_str() {
+                                    "pi" => Value::Number(core::f64::consts::PI),
+                                    "huge" => Value::Number(f64::INFINITY),
+                                    _ => Value::Nil,
+                                }
+                            }
                         }
                         _ => Value::Nil,
                     });
@@ -8144,5 +8626,297 @@ mod tests {
         let (outcome, lines) = events_run(program, &events);
         assert_eq!(outcome, Outcome::Done);
         assert_eq!(lines, ["1\t2\t3"]);
+    }
+
+    // ------------------------------------------------------------- math library
+
+    #[test]
+    fn math_floor_ceil_and_abs_print_as_integers() {
+        assert_eq!(out("print(math.floor(3.7))"), ["3"]);
+        assert_eq!(out("print(math.floor(-3.7))"), ["-4"]);
+        assert_eq!(out("print(math.ceil(3.2))"), ["4"]);
+        assert_eq!(out("print(math.ceil(-3.7))"), ["-3"]);
+        assert_eq!(out("print(math.abs(-9))"), ["9"]);
+        assert_eq!(out("print(math.abs(0))"), ["0"]);
+        assert_eq!(out("print(math.floor(3.7), math.max(1, 9, 4))"), ["3\t9"]);
+    }
+
+    #[test]
+    fn math_min_and_max_take_any_number_of_arguments() {
+        assert_eq!(out("print(math.min(4, 2, 8), math.max(4, 2, 8))"), ["2\t8"]);
+        assert_eq!(out("print(math.min(5), math.max(-3))"), ["5\t-3"]);
+        assert_eq!(out("print(math.min(-1, -5, 0))"), ["-5"]);
+        // Lua's comparison loop: a NaN compares false against everything,
+        // so it never replaces an earlier value, and a leading NaN stays.
+        assert_eq!(out("print(math.max(1, 0 / 0))"), ["1"]);
+        assert_eq!(out("print(math.min(0 / 0, 1))"), ["nan"]);
+        let error = err("print(math.min())");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #1 to 'math.min' (number expected, got no value)"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn math_sqrt_exp_and_log_ride_the_f64_functions() {
+        assert_eq!(out("print(math.sqrt(16))"), ["4"]);
+        assert_eq!(out("print(math.floor(math.sqrt(2) * 1000))"), ["1414"]);
+        assert_eq!(out("print(math.sqrt(-1))"), ["nan"]);
+        assert_eq!(out("print(math.exp(0))"), ["1"]);
+        assert_eq!(out("print(math.floor(math.exp(1) * 1000))"), ["2718"]);
+        assert_eq!(out("print(math.log(1))"), ["0"]);
+        assert_eq!(out("print(math.floor(math.log(100) * 1000))"), ["4605"]);
+        assert_eq!(out("print(math.log(0))"), ["-inf"]);
+        // The optional base (the 5.3 shape): log(8, 2) is 3 to within the
+        // f64 rounding of the two logarithms, pinned by rounding here.
+        assert_eq!(out("print(math.floor(math.log(8, 2) + 0.5))"), ["3"]);
+    }
+
+    #[test]
+    fn math_trig_hyperbolic_and_degree_conversions() {
+        assert_eq!(
+            out("print(math.sin(0), math.cos(0), math.tan(0))"),
+            ["0\t1\t0"]
+        );
+        assert_eq!(
+            out("print(math.asin(0), math.acos(1), math.atan(0))"),
+            ["0\t0\t0"]
+        );
+        assert_eq!(
+            out(
+                "print(math.floor(math.sin(math.pi / 2) * 1000), math.floor(math.cos(math.pi) * 1000), math.floor(math.atan2(1, 1) * 1000))"
+            ),
+            ["1000\t-1000\t785"]
+        );
+        assert_eq!(
+            out("print(math.sinh(0), math.cosh(0), math.tanh(0))"),
+            ["0\t1\t0"]
+        );
+        assert_eq!(
+            out("print(math.floor(math.deg(1) * 1000), math.floor(math.rad(180) * 1000))"),
+            ["57295\t3141"]
+        );
+    }
+
+    #[test]
+    fn math_modf_frexp_and_ldexp_answer_their_second_values() {
+        assert_eq!(out("print(math.modf(3.25))"), ["3\t0.25"]);
+        assert_eq!(
+            out("local a, b = math.modf(-3.25) print(a, b)"),
+            ["-3\t-0.25"]
+        );
+        // A single-value context truncates to the first answer, as every
+        // multi-return call does in this subset.
+        assert_eq!(out("local i = math.modf(3.25) print(i)"), ["3"]);
+        assert_eq!(out("print(math.frexp(8))"), ["0.5\t4"]);
+        assert_eq!(out("print(math.frexp(3))"), ["0.75\t2"]);
+        assert_eq!(out("print(math.frexp(0))"), ["0\t0"]);
+        assert_eq!(
+            out("print(math.ldexp(0.75, 2), math.ldexp(1, -2))"),
+            ["3\t0.25"]
+        );
+        assert_eq!(out("print(math.ldexp(1, 2000))"), ["inf"]);
+        assert_eq!(out("print(math.ldexp(1, -2000))"), ["0"]);
+    }
+
+    #[test]
+    fn math_fmod_is_the_truncating_remainder() {
+        // math.fmod's own definition: the sign follows the dividend, so
+        // -5 mod 3 by fmod is -2 where Lua's % operator (below, unchanged
+        // by this slice) floors to 1.
+        assert_eq!(
+            out("print(math.fmod(-5, 3), math.fmod(5, -3), math.fmod(5.5, 2))"),
+            ["-2\t2\t1.5"]
+        );
+        assert_eq!(out("print(math.fmod(5, 0))"), ["nan"]);
+    }
+
+    #[test]
+    fn math_constants_are_field_reads() {
+        assert_eq!(out("print(math.floor(math.pi * 100))"), ["314"]);
+        assert_eq!(out("print(math.huge)"), ["inf"]);
+        assert_eq!(out("print(math.min(math.huge, 5))"), ["5"]);
+        assert_eq!(out("print(math.floor(math.huge))"), ["inf"]);
+        // The bare name stays nil, like string/table/os, and an unknown
+        // field answers nil from the same read.
+        assert_eq!(out("print(math)"), ["nil"]);
+        assert_eq!(out("print(math.nonsense)"), ["nil"]);
+    }
+
+    #[test]
+    fn math_non_finite_arguments_ride_through() {
+        assert_eq!(out("print(math.sqrt(math.huge))"), ["inf"]);
+        assert_eq!(out("print(math.sin(math.huge))"), ["nan"]);
+        assert_eq!(out("print(math.exp(1000))"), ["inf"]);
+        assert_eq!(out("print(math.abs(0 - math.huge))"), ["inf"]);
+    }
+
+    #[test]
+    fn math_random_answers_the_seeded_stream() {
+        // The values are the xorshift64* stream seeded by randomseed(42),
+        // computed independently of this code (see the slice-29 probe).
+        assert_eq!(
+            out("math.randomseed(42) print(math.random(100), math.random(100), math.random(100))"),
+            ["55\t78\t43"]
+        );
+        assert_eq!(
+            out(
+                "math.randomseed(42) local a = math.random(100) math.randomseed(42) print(a, math.random(100))"
+            ),
+            ["55\t55"]
+        );
+        assert_eq!(out("math.randomseed(42) print(math.random(6))"), ["3"]);
+        assert_eq!(
+            out("math.randomseed(42) print(math.floor(math.random() * 1000000))"),
+            ["32021"]
+        );
+        // The unseeded stream starts from the fixed default seed, so the
+        // first draw is the same on every run (the recorded deviation).
+        assert_eq!(out("print(math.random(100))"), ["82"]);
+        assert_eq!(out("print(math.random(5, 5))"), ["5"]);
+        assert_eq!(
+            out("math.randomseed(42) print(math.random(1000000))"),
+            ["32155"]
+        );
+    }
+
+    #[test]
+    fn math_random_refuses_an_empty_interval_before_drawing() {
+        let error = err("print(math.random(0))");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #1 to 'math.random' (interval is empty)"),
+            "unexpected error: {error}"
+        );
+        let error = err("print(math.random(5, 2))");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #2 to 'math.random' (interval is empty)"),
+            "unexpected error: {error}"
+        );
+        // The 16-column test terminal wraps the long message mid-word.
+        assert_eq!(
+            out("print(pcall(math.random, 0))"),
+            [
+                "false\tbad argument #1 to 'math.random' (interval is",
+                " empty)"
+            ]
+        );
+    }
+
+    #[test]
+    fn math_random_replays_identically_after_a_suspension() {
+        // The draw before the suspension and the draw after it must be
+        // the stream's first two values on both passes: replay restarts
+        // the generator from randomseed(42) and re-derives every draw.
+        let program = "math.randomseed(42) print(math.random(100)) local e, c = os.pullEvent('modem_message') print(math.random(100), c)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert_eq!(lines, ["55"]);
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["55", "78\t65536"]);
+    }
+
+    #[test]
+    fn math_arguments_are_typed_and_callee_named() {
+        let cases = [
+            (
+                "print(math.floor(\"x\"))",
+                "bad argument #1 to 'math.floor' (number expected, got string)",
+            ),
+            (
+                "print(math.floor())",
+                "bad argument #1 to 'math.floor' (number expected, got no value)",
+            ),
+            (
+                "print(math.sqrt({}))",
+                "bad argument #1 to 'math.sqrt' (number expected, got table)",
+            ),
+            (
+                "print(math.atan2(1))",
+                "bad argument #2 to 'math.atan2' (number expected, got no value)",
+            ),
+            (
+                "print(math.log(8, \"x\"))",
+                "bad argument #2 to 'math.log' (number expected, got string)",
+            ),
+            (
+                "print(math.max(1, \"a\"))",
+                "bad argument #2 to 'math.max' (number expected, got string)",
+            ),
+            (
+                "print(math.random(\"x\"))",
+                "bad argument #1 to 'math.random' (number expected, got string)",
+            ),
+        ];
+        for (program, wanted) in cases {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Runtime { message, .. } if message == wanted),
+                "{program}: unexpected error: {error}"
+            );
+        }
+        // The minted-value form refuses with the same wording (wrapped
+        // mid-word by the 16-column test terminal).
+        assert_eq!(
+            out("print(pcall(math.floor, \"x\"))"),
+            [
+                "false\tbad argument #1 to 'math.floor' (number expec",
+                "ted, got string)"
+            ]
+        );
+    }
+
+    #[test]
+    fn math_builtins_are_values_and_a_defined_math_shadows_them() {
+        assert_eq!(
+            out("local f = math.floor print(f(3.7), f(-3.7))"),
+            ["3\t-4"]
+        );
+        assert_eq!(
+            out("local t = {} t.m = math.max print(t.m(1, 9, 4))"),
+            ["9"]
+        );
+        assert_eq!(
+            out("local math = {floor = function(x) return 99 end} print(math.floor(3.7))"),
+            ["99"]
+        );
+        // A defined math (even as nil) shadows the library, exactly as a
+        // defined string/table does: a read indexes nil, and the call
+        // form resolves the dotted path to nil and refuses the call.
+        let error = err("local math = nil print(math.floor)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to index a nil value")),
+            "unexpected error: {error}"
+        );
+        let error = err("local math = nil print(math.floor(3.7))");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to call a nil value")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_math_builtin_cannot_be_sent_over_rednet() {
+        let mut terminal = Terminal::new(51, 19);
+        let error = run_with(
+            "rednet.send(9, math.floor)",
+            &mut terminal,
+            &mut RednetStub::default(),
+        )
+        .expect_err("a builtin value cannot cross the snapshot boundary");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("function")),
+            "unexpected error: {error}"
+        );
     }
 }
