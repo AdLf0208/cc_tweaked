@@ -1777,7 +1777,8 @@ impl PartialEq for LuaFunction {
     }
 }
 
-/// One [`LuaValue::Table`]: a deterministic map from scalar keys to values.
+/// One [`LuaValue::Table`]: a deterministic map from scalar keys to values,
+/// plus its metatable when one is attached (`setmetatable`, slice 26).
 ///
 /// The trade-off, stated once: upstream Lua tables are mutable references keyed by
 /// identity, which needs a shared heap the deterministic-replay continuation
@@ -1786,9 +1787,23 @@ impl PartialEq for LuaFunction {
 /// scalars, so it survives the replay and the saved-event queue unchanged.
 /// The visible cost is recorded in `notes.md`: assignment copies (`b = a;
 /// b[1] = 9` leaves `a[1]` alone) and `==` is structural, not identity.
+///
+/// The metatable rides the same owned-value rule: `setmetatable` copies the
+/// metatable table in, assignment copies it with the table, and
+/// `getmetatable` answers a copy. Sharing and true cycles therefore do not
+/// exist in this subset (a cycle would be an infinite owned tree); the
+/// recorded cost, pinned by unit tests, is that rewriting the metatable
+/// variable after attaching it does not reach the table. A metatable holding
+/// a function has no snapshot form, exactly like a function value itself:
+/// deterministic replay re-mints it identically on every pass, and the
+/// saved-event encoding carries a data-only metatable deterministically
+/// (see `encode_value` in `lib.rs`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LuaTable {
     entries: BTreeMap<TableKey, LuaValue>,
+    /// The attached metatable, if any: an owned finite tree like every value
+    /// here, never a shared reference back to the table it describes.
+    metatable: Option<Box<LuaTable>>,
 }
 
 /// A table key: a bool, a number (by ordered bits, so `-0.0` and `0.0` agree and
@@ -1929,6 +1944,17 @@ impl LuaTable {
             .map(|(key, value)| (key.to_value(), value.clone()))
             .collect()
     }
+
+    /// The raw `name` entry of this table's metatable (`__index`, `__add`,
+    /// `__call`, `__metatable`, …), or `nil` when there is no metatable or no
+    /// such entry. Metamethod lookup is raw in Lua: the metatable's own
+    /// metatable is not consulted for its fields.
+    fn metamethod(&self, name: &str) -> LuaValue {
+        self.metatable
+            .as_ref()
+            .and_then(|metatable| metatable.get(&LuaValue::Str(name.to_owned())).ok())
+            .unwrap_or(LuaValue::Nil)
+    }
 }
 
 impl LuaValue {
@@ -1995,6 +2021,42 @@ impl LuaValue {
             _ => Vec::new(),
         }
     }
+
+    /// A copy of this table's metatable as a value, or `None` when it has
+    /// none (or is not a table): the host-side read the saved-event
+    /// encoding walks, and the answer `getmetatable` copies to a program.
+    #[must_use]
+    pub fn metatable(&self) -> Option<Self> {
+        match self {
+            Self::Table(table) => table
+                .metatable
+                .as_ref()
+                .map(|metatable| Self::Table(metatable.clone())),
+            _ => None,
+        }
+    }
+
+    /// Attaches `metatable` to this table (`None` removes it), copying the
+    /// metatable table in, as the subset's value semantics require.
+    ///
+    /// # Errors
+    /// `self` is not a table, or `metatable` is present and not a table.
+    pub fn set_metatable(&mut self, metatable: Option<Self>) -> Result<(), String> {
+        let Self::Table(table) = self else {
+            return Err("attempt to set a metatable on a non-table value".to_owned());
+        };
+        match metatable {
+            None => table.metatable = None,
+            Some(Self::Table(metatable)) => table.metatable = Some(metatable),
+            Some(other) => {
+                return Err(format!(
+                    "bad argument #2 to 'setmetatable' (table or nil expected, got {})",
+                    other.type_name()
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The interpreter's own name for [`LuaValue`]; the values it works with are the public ones, so
@@ -2034,15 +2096,41 @@ impl Value {
 
 /// Whether `value` is a function or a table holding one anywhere inside it:
 /// the values a snapshot boundary (a rednet message, a saved event) cannot
-/// carry in this subset.
+/// carry in this subset. A table's metatable is part of the value for this
+/// check (slice 26): a `__index`/`__add`/`__call` function in it refuses a
+/// rednet send exactly as a function entry does, so no snapshot boundary
+/// silently loses the metamethod a later read would consult.
 fn contains_function(value: &Value) -> bool {
     match value {
         Value::Function(_) | Value::Builtin(_) => true,
-        Value::Table(table) => table
-            .sorted_entries()
-            .iter()
-            .any(|(key, entry)| contains_function(key) || contains_function(entry)),
+        Value::Table(table) => contains_function_table(table),
         _ => false,
+    }
+}
+
+fn contains_function_table(table: &LuaTable) -> bool {
+    table
+        .sorted_entries()
+        .iter()
+        .any(|(key, entry)| contains_function(key) || contains_function(entry))
+        || table
+            .metatable
+            .as_ref()
+            .is_some_and(|metatable| contains_function_table(metatable))
+}
+
+/// How far an `__index` table chain may walk before the read refuses:
+/// Lua's own guard against a chain that loops (here a chain built n times
+/// by a program, since owned copies cannot cycle). The subset's bound.
+const MAX_INDEX_CHAIN: usize = 100;
+
+/// The raw metamethod `name` of `value`'s metatable, or `nil` — the lookup
+/// every consultation point (`__index`, `__add`, `__call`) shares. Only a
+/// table can carry one in this subset.
+fn metamethod_of(value: &Value, name: &str) -> Value {
+    match value {
+        Value::Table(table) => table.metamethod(name),
+        _ => Value::Nil,
     }
 }
 
@@ -2211,7 +2299,22 @@ impl Machine<'_> {
         match expression {
             Expr::Call { callee, args } => {
                 let arguments = self.evaluate_list(args)?;
-                self.call_named_multi(callee, &arguments)
+                let answered = self.call_named_multi(callee, &arguments)?;
+                // Slice 26 write-back: tables are values here, so the
+                // `setmetatable` builtin attaches to a copy and answers it;
+                // the statement form `setmetatable(t, mt)` discards that
+                // answer. When the table argument is a plain name, write
+                // the answered table back to it, so the statement form
+                // attaches (and `nil` removes) exactly as assignment form
+                // does. Any other argument shape keeps the copy semantics
+                // (use the returned value), recorded in `notes.md`.
+                if callee == "setmetatable"
+                    && let Some(Expr::Name(name)) = args.first()
+                    && let Some(value) = answered.first()
+                {
+                    self.assign(name, value.clone());
+                }
+                Ok(answered)
             }
             Expr::CallValue { callee, args } => {
                 let callee = self.evaluate(callee)?;
@@ -2224,10 +2327,24 @@ impl Machine<'_> {
     }
 
     /// Calls a computed callee value and keeps every value it returns.
+    /// A table callee consults its `__call` metamethod (slice 26) with the
+    /// table itself as the first argument, as Lua does; without one the
+    /// attempt-to-call error is unchanged.
     fn call_value_multi(&mut self, callee: Value, arguments: &[Value]) -> FlowResult<Vec<Value>> {
         match callee {
             Value::Function(function) => self.call_function(&function, arguments),
             Value::Builtin(builtin) => self.call_builtin_multi(builtin, arguments),
+            Value::Table(_) => {
+                let metamethod = metamethod_of(&callee, "__call");
+                if metamethod == Value::Nil {
+                    return Err(
+                        LuaError::runtime(self.line, "attempt to call a table value").into(),
+                    );
+                }
+                let mut forwarded = vec![callee];
+                forwarded.extend(arguments.iter().cloned());
+                self.call_value_multi(metamethod, &forwarded)
+            }
             other => Err(LuaError::runtime(
                 self.line,
                 format!("attempt to call a {} value", other.type_name()),
@@ -2755,6 +2872,28 @@ impl Machine<'_> {
                     let builtin = *builtin;
                     self.call_builtin_multi(builtin, arguments)
                 }
+                // A table reached by name or by a dotted field is callable
+                // exactly when its `__call` metamethod makes it so (slice
+                // 26), through the same door as a computed callee.
+                Value::Table(_) => self.call_value_multi(value.clone(), arguments),
+                // A dotted callee that resolved to nil may have an absent
+                // intermediate field an `__index` metamethod answers
+                // (`t.m(...)`): walk the path again, this time consulting
+                // `__index` at each step, and call what it answers. A plain
+                // name keeps today's attempt-to-call error untouched.
+                Value::Nil if callee.contains('.') => {
+                    let walked = self.dotted_index(callee)?;
+                    match &walked {
+                        Value::Function(_) | Value::Builtin(_) | Value::Table(_) => {
+                            self.call_value_multi(walked, arguments)
+                        }
+                        other => Err(LuaError::runtime(
+                            self.line,
+                            format!("attempt to call a {} value", other.type_name()),
+                        )
+                        .into()),
+                    }
+                }
                 other => Err(LuaError::runtime(
                     self.line,
                     format!("attempt to call a {} value", other.type_name()),
@@ -2763,6 +2902,67 @@ impl Machine<'_> {
             };
         }
         self.invoke_multi(callee, arguments)
+    }
+
+    /// The value at a dotted callee path (`t.m…`), consulting `__index` at
+    /// each step: the `&mut` counterpart of [`Self::resolved_callee`]'s raw
+    /// walk, used only when that raw walk answered `nil`, so a present
+    /// field's value is never re-read through a metamethod. A non-table
+    /// intermediate answers `nil`, as the raw walk does.
+    fn dotted_index(&mut self, callee: &str) -> FlowResult<Value> {
+        let mut parts = callee.split('.');
+        let root = parts.next().unwrap_or_default();
+        let mut value = self.lookup(root);
+        for field in parts {
+            if !matches!(value, Value::Table(_)) {
+                return Ok(Value::Nil);
+            }
+            value = self.index_value(value, &Value::Str(field.to_owned()))?;
+        }
+        Ok(value)
+    }
+
+    /// Reads `base[key]` as a program does (slice 26): a present entry
+    /// answers at once and never consults `__index`; an absent one consults
+    /// the table's `__index` metamethod — a function (or minted builtin)
+    /// called through [`Self::call_value_multi`] with `(base, key)`, a
+    /// table read again (its own `__index` consulted in turn, bounded by
+    /// [`MAX_INDEX_CHAIN`]), anything else called and refused as Lua's
+    /// call errors. No metatable, or no `__index` in it, keeps today's
+    /// absent-key `nil`. A suspension inside the metamethod propagates
+    /// uncatchably: the pass is abandoned whole and deterministic replay
+    /// re-mints the metatable identically and re-derives the answer.
+    fn index_value(&mut self, base: Value, key: &Value) -> FlowResult<Value> {
+        let mut current = base;
+        for _ in 0..MAX_INDEX_CHAIN {
+            let Value::Table(table) = &current else {
+                return Err(LuaError::runtime(
+                    self.line,
+                    format!("attempt to index a {} value", current.type_name()),
+                )
+                .into());
+            };
+            let present = table
+                .get(key)
+                .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
+            if present != Value::Nil {
+                return Ok(present);
+            }
+            let metamethod = table.metamethod("__index");
+            match metamethod {
+                Value::Nil => return Ok(Value::Nil),
+                Value::Table(_) => current = metamethod,
+                metamethod => {
+                    let arguments = [current.clone(), key.clone()];
+                    return Ok(self
+                        .call_value_multi(metamethod, &arguments)?
+                        .into_iter()
+                        .next()
+                        .unwrap_or(Value::Nil));
+                }
+            }
+        }
+        Err(LuaError::runtime(self.line, "'__index' chain too long; possible loop").into())
     }
 
     /// Calls a global and keeps every value it answers: `os.pullEvent` answers its event
@@ -2812,6 +3012,63 @@ impl Machine<'_> {
             // A direct `next(t[, k])` call is the same step the `pairs`
             // iterator takes, answering the next pair or one `nil`.
             return self.builtin_next(arguments, "next");
+        }
+        if callee == "setmetatable" {
+            // `setmetatable(table, metatable-or-nil)`: attaches a copy of
+            // the metatable (tables are values here) and answers the table
+            // itself, as Lua does. A table whose metatable carries a
+            // `__metatable` field is protected: Lua refuses to change it,
+            // and so does this subset.
+            let mut table = self.table_argument(callee, arguments)?;
+            let metatable = match arguments.get(1) {
+                Some(value @ (Value::Table(_) | Value::Nil)) => value.clone(),
+                Some(other) => {
+                    return Err(LuaError::runtime(
+                        self.line,
+                        format!(
+                            "bad argument #2 to 'setmetatable' (table or nil expected, got {})",
+                            other.type_name()
+                        ),
+                    )
+                    .into());
+                }
+                None => {
+                    return Err(LuaError::runtime(
+                        self.line,
+                        "bad argument #2 to 'setmetatable' (table or nil expected, got no value)",
+                    )
+                    .into());
+                }
+            };
+            if let Value::Table(existing) = &table
+                && existing.metamethod("__metatable") != Value::Nil
+            {
+                return Err(
+                    LuaError::runtime(self.line, "cannot change a protected metatable").into(),
+                );
+            }
+            let attachment = match metatable {
+                Value::Nil => None,
+                Value::Table(metatable) => Some(Value::Table(metatable)),
+                _ => unreachable!("checked above"),
+            };
+            table
+                .set_metatable(attachment)
+                .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
+            return Ok(vec![table]);
+        }
+        if callee == "getmetatable" {
+            // `getmetatable(table)`: a copy of the attached metatable, or
+            // its `__metatable` field when the metatable is protected, or
+            // `nil` when there is none.
+            let table = self.table_argument(callee, arguments)?;
+            if let Value::Table(table) = &table {
+                let lock = table.metamethod("__metatable");
+                if lock != Value::Nil {
+                    return Ok(vec![lock]);
+                }
+            }
+            return Ok(vec![table.metatable().unwrap_or(Value::Nil)]);
         }
         if callee == "os.pullEvent" {
             let filter = match arguments.first() {
@@ -2970,7 +3227,12 @@ impl Machine<'_> {
     /// inner boundary first.
     fn pcall(&mut self, arguments: &[Value]) -> FlowResult<Vec<Value>> {
         let callable = match arguments.first() {
-            Some(value @ (Value::Function(_) | Value::Builtin(_))) => value.clone(),
+            // A table is callable exactly when its `__call` metamethod says
+            // so (slice 26); `call_value_multi` refuses it otherwise and the
+            // refusal is caught here like any other error.
+            Some(value @ (Value::Function(_) | Value::Builtin(_) | Value::Table(_))) => {
+                value.clone()
+            }
             _ => {
                 let other = arguments.first().cloned().unwrap_or(Value::Nil);
                 return Ok(vec![
@@ -3328,16 +3590,9 @@ impl Machine<'_> {
             Expr::Index { base, key } => {
                 let base = self.evaluate(base)?;
                 let key = self.evaluate(key)?;
-                match &base {
-                    Value::Table(table) => table
-                        .get(&key)
-                        .map_err(|message| Abort::Error(LuaError::runtime(self.line, message))),
-                    other => Err(LuaError::runtime(
-                        self.line,
-                        format!("attempt to index a {} value", other.type_name()),
-                    )
-                    .into()),
-                }
+                // Present keys answer raw; absent keys consult `__index`
+                // (slice 26, see `index_value`).
+                self.index_value(base, &key)
             }
             Expr::Function {
                 params,
@@ -3392,6 +3647,51 @@ impl Machine<'_> {
         }
     }
 
+    /// One arithmetic operation (slice 26): two numbers compute as before;
+    /// otherwise the operands' `name` metamethod (`__add`, `__sub`, …) is
+    /// consulted — the left operand's first, then the right's, as Lua
+    /// does — and answers the operation's value; with no metamethod the
+    /// typed error is unchanged (left operand judged first, as before).
+    fn arithmetic(
+        &mut self,
+        name: &str,
+        operator: Operator,
+        left: Value,
+        right: Value,
+    ) -> FlowResult<Value> {
+        if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
+            let (a, b) = (*a, *b);
+            return Ok(Value::Number(match operator {
+                Operator::Add => a + b,
+                Operator::Subtract => a - b,
+                Operator::Multiply => a * b,
+                Operator::Divide => a / b,
+                Operator::Modulo => a % b,
+                Operator::Power => a.powf(b),
+                _ => unreachable!("arithmetic operators only"),
+            }));
+        }
+        for operand in [&left, &right] {
+            let metamethod = metamethod_of(operand, name);
+            if metamethod != Value::Nil {
+                return Ok(self
+                    .call_value_multi(metamethod, &[left.clone(), right.clone()])?
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Nil));
+            }
+        }
+        Ok(Value::Number(match operator {
+            Operator::Add => self.number(left)? + self.number(right)?,
+            Operator::Subtract => self.number(left)? - self.number(right)?,
+            Operator::Multiply => self.number(left)? * self.number(right)?,
+            Operator::Divide => self.number(left)? / self.number(right)?,
+            Operator::Modulo => self.number(left)? % self.number(right)?,
+            Operator::Power => self.number(left)?.powf(self.number(right)?),
+            _ => unreachable!("arithmetic operators only"),
+        }))
+    }
+
     fn binary(&mut self, operator: Operator, left: &Expr, right: &Expr) -> FlowResult<Value> {
         if operator == Operator::And {
             let value = self.evaluate(left)?;
@@ -3412,12 +3712,12 @@ impl Machine<'_> {
         let left = self.evaluate(left)?;
         let right = self.evaluate(right)?;
         match operator {
-            Operator::Add => Ok(Value::Number(self.number(left)? + self.number(right)?)),
-            Operator::Subtract => Ok(Value::Number(self.number(left)? - self.number(right)?)),
-            Operator::Multiply => Ok(Value::Number(self.number(left)? * self.number(right)?)),
-            Operator::Divide => Ok(Value::Number(self.number(left)? / self.number(right)?)),
-            Operator::Modulo => Ok(Value::Number(self.number(left)? % self.number(right)?)),
-            Operator::Power => Ok(Value::Number(self.number(left)?.powf(self.number(right)?))),
+            Operator::Add => self.arithmetic("__add", operator, left, right),
+            Operator::Subtract => self.arithmetic("__sub", operator, left, right),
+            Operator::Multiply => self.arithmetic("__mul", operator, left, right),
+            Operator::Divide => self.arithmetic("__div", operator, left, right),
+            Operator::Modulo => self.arithmetic("__mod", operator, left, right),
+            Operator::Power => self.arithmetic("__pow", operator, left, right),
             Operator::Concat => {
                 let text = |value: &Value| match value {
                     Value::Str(text) => Some(text.clone()),
@@ -5695,6 +5995,222 @@ mod tests {
         assert_eq!(
             out("for i = 1, 3 do print(i) end for k, v in pairs({a = 1}) do print(k, v) end"),
             ["1", "2", "3", "a\t1"]
+        );
+    }
+
+    // ------------------------------------------------------------- metamethods
+
+    #[test]
+    fn metamethod_index_function_answers_absent_keys_only() {
+        assert_eq!(
+            out("local t = setmetatable({}, {__index = function(_, k) return k end}) print(t.x)"),
+            ["x"]
+        );
+        // A present key never consults __index.
+        assert_eq!(
+            out(
+                "local t = setmetatable({x = \"present\"}, {__index = function(_, k) return \"meta\" end}) print(t.x, t.y)"
+            ),
+            ["present\tmeta"]
+        );
+        // Without a metatable an absent key is still nil, as before.
+        assert_eq!(out("print({}.x)"), ["nil"]);
+    }
+
+    #[test]
+    fn metamethod_index_table_form_and_chain() {
+        assert_eq!(
+            out("local p = {x = 42} local t = setmetatable({}, {__index = p}) print(t.x, t.z)"),
+            ["42\tnil"]
+        );
+        assert_eq!(
+            out(
+                "local p1 = {x = 7} local p2 = setmetatable({}, {__index = p1}) local t = setmetatable({}, {__index = p2}) print(t.x)"
+            ),
+            ["7"]
+        );
+    }
+
+    #[test]
+    fn metamethod_index_chain_too_long_errors() {
+        let error = err(
+            "local p = {x = 1} for i = 1, 150 do p = setmetatable({}, {__index = p}) end print(p.x)",
+        );
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("chain too long")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn metamethod_index_non_function_non_table_is_called_and_errors() {
+        let error = err("local t = setmetatable({}, {__index = 42}) print(t.x)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to call a number value")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn setmetatable_and_getmetatable_round_trip_the_attachment() {
+        assert_eq!(
+            out(
+                "local mt = {marker = \"m\"} local t = setmetatable({}, mt) print(getmetatable(t).marker) print(getmetatable({})) print(getmetatable(t) == mt)"
+            ),
+            ["m", "nil", "true"]
+        );
+        // setmetatable answers the table itself, and nil removes the metatable.
+        assert_eq!(
+            out(
+                "local t = setmetatable({x = 1}, {__index = function() return 9 end}) setmetatable(t, nil) print(t.y, getmetatable(t))"
+            ),
+            ["nil\tnil"]
+        );
+        assert_eq!(out("print(setmetatable({}, {}))"), ["table"]);
+        // The statement form attaches too (the answered copy is written
+        // back to the named table, slice 26).
+        assert_eq!(
+            out("local t = {} setmetatable(t, {__index = function(_, k) return k end}) print(t.x)"),
+            ["x"]
+        );
+    }
+
+    #[test]
+    fn setmetatable_rejects_non_tables() {
+        let error = err("local t = setmetatable(1, {})");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #1 to 'setmetatable' (table expected, got number)"),
+            "unexpected error: {error}"
+        );
+        let error = err("setmetatable({}, 1)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #2 to 'setmetatable' (table or nil expected, got number)"),
+            "unexpected error: {error}"
+        );
+        let error = err("print(getmetatable(1))");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #1 to 'getmetatable' (table expected, got number)"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_metatable_is_copied_on_attach_in_this_subset() {
+        // Tables are values here (slice 14): attaching copies the metatable,
+        // so rewriting the variable afterwards does not reach the table.
+        assert_eq!(
+            out(
+                "local mt = {__index = function(_, k) return \"first\" end} local t = setmetatable({}, mt) mt.__index = function(_, k) return \"second\" end print(t.x)"
+            ),
+            ["first"]
+        );
+    }
+
+    #[test]
+    fn add_metamethod_consults_left_then_right_table() {
+        // The left operand's __add wins over the right operand's.
+        assert_eq!(
+            out(
+                "local a = setmetatable({v = 3}, {__add = function(x, y) return x.v + y.v end}) local b = setmetatable({v = 4}, {__add = function(x, y) return 100 end}) print(a + b)"
+            ),
+            ["7"]
+        );
+        // With a number on the left, the right table's __add is consulted.
+        assert_eq!(
+            out(
+                "local t = setmetatable({v = 6}, {__add = function(x, y) return y.v + 100 end}) print(1 + t)"
+            ),
+            ["106"]
+        );
+    }
+
+    #[test]
+    fn arithmetic_without_a_metamethod_keeps_the_typed_error() {
+        let error = err("print({} + 1)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to perform arithmetic on a table value")),
+            "unexpected error: {error}"
+        );
+        assert_eq!(out("print(1 + 2)"), ["3"]);
+    }
+
+    #[test]
+    fn call_metamethod_makes_a_table_callable() {
+        assert_eq!(
+            out(
+                "local t = setmetatable({}, {__call = function(self, x) return x * 2 end}) print(t(21)) local ok, v = pcall(t, 10) print(ok, v)"
+            ),
+            ["42", "true\t20"]
+        );
+        let error = err("local t = {} print(t(1))");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to call a table value")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_method_call_through_index_metamethod() {
+        assert_eq!(
+            out(
+                "local t = setmetatable({}, {__index = function(_, k) return function(x) return x * 3 end end}) print(t.m(14))"
+            ),
+            ["42"]
+        );
+    }
+
+    #[test]
+    fn a_protected_metatable_answers_its_lock_and_refuses_change() {
+        assert_eq!(
+            out(
+                "local t = setmetatable({}, {__metatable = \"locked\", __index = function(_, k) return k end}) print(getmetatable(t), t.x)"
+            ),
+            ["locked\tx"]
+        );
+        let error =
+            err("local t = setmetatable({}, {__metatable = \"locked\"}) setmetatable(t, {})");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("cannot change a protected metatable")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn suspension_inside_an_index_metamethod_replays_identically() {
+        let program = "local t = setmetatable({}, {__index = function(_, k) local e, c = os.pullEvent('modem_message') return c end}) print(t.x)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["65536"]);
+    }
+
+    #[test]
+    fn a_table_whose_metatable_holds_a_function_cannot_be_sent_over_rednet() {
+        let mut terminal = Terminal::new(51, 19);
+        let error = run_with(
+            "rednet.send(9, setmetatable({}, {__index = function() return 1 end}))",
+            &mut terminal,
+            &mut RednetStub::default(),
+        )
+        .expect_err("a metatable function cannot cross the snapshot boundary");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("function")),
+            "unexpected error: {error}"
         );
     }
 }

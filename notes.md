@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.24` (generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.25` (metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -103,6 +103,15 @@ deterministic key order, a user function can be the iterator with an
 explicit state and control, and a suspension inside the loop replays
 identically because the triple is re-minted per pass, never snapshotted.
 `runtime.rs` changes again;
+`0.2.25` is **slice 26 — metamethods**
+(§"Slice 26" below): `setmetatable`/`getmetatable` attach a metatable copy to
+a table value, absent-key reads consult `__index` (function and table forms;
+present keys never do), non-number arithmetic consults `__add` and its
+siblings (left operand first, then the right), a table with `__call` is
+callable, a protected metatable answers its `__metatable` field and refuses
+change, a suspension inside a metamethod replays identically, and a
+data-only metatable encodes into the saved event queue. `runtime.rs`
+changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -169,6 +178,12 @@ One block, one program, one observable:
    generic `for` (0.2.24: `pairs`/`ipairs` mint a builtin iterator
    triple, `next` walks the table, a user function can drive the loop
    with explicit state and control; stops on a nil first answer),
+   metamethods (0.2.25: `setmetatable`/`getmetatable` attach a metatable
+   copy; an absent key consults `__index` as a function called with
+   `(table, key)` or as a table read in turn, a present key never does;
+   non-number arithmetic consults `__add`/`__sub`/`__mul`/`__div`/`__mod`/
+   `__pow`, left operand first; a table with `__call` is callable with
+   itself first; a `__metatable` field protects the attachment),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -371,7 +386,10 @@ recorded above, not by reproducing a broken behaviour.
 - **Language features**: tables, functions and closures, `break` (0.2.17 done),
   `repeat`/`until` (0.2.18 done), multiple assignment (0.2.19 done),
   multiple returns (0.2.20 done), varargs (0.2.21 done),
-  `in`/generic `for` (0.2.24 done), metamethods,
+  `in`/generic `for` (0.2.24 done), metamethods (0.2.25 done: `__index`,
+  `__add` and siblings, `__call`, protected metatables; `__newindex`, `__len`,
+  `__concat`, comparisons, `__unm`, `__tostring` and `rawget`/`rawset`/`rawlen`
+  stay open, see slice 26),
   `pcall`/`error` (0.2.22 done), string/table/math/os libraries, `require`/`dofile`,
   coroutines (the basis of every CC API), `#` on tables, integer
   division `//`, `goto`, long strings / hex literals / decimal escapes (0.2.23 done).
@@ -2488,33 +2506,217 @@ and `--build` naming the full pin sha) (`genericfor-0.2.24-check-fits.log`);
 > re-minted on every pass and never snapshotted. Numeric for is
 > unchanged. Complete CCPL source inside the package.
 
+## Slice 26 (0.2.25) — metamethods: `setmetatable`, `__index`, `__add`, `__call`
+
+**The gap line it comes from** (§"Slice 25", `## Next slice`): *"**Metamethods
+— probe first.** Family: probe whether a metatable can ride the
+value-table/snapshot rules so absent-key indexing calls `__index` and
+non-number arithmetic consults `__add` (next item on notes §Gaps after
+generic `for`, 0.2.24 done; fits `deep` as evaluator behaviour with no new
+API/content)."* The probe below is that measurement; every adopted piece
+rode the rules, so this slice implements instead of stopping
+`blocked(metamethod-surface)` — the blocked pieces are named per piece.
+
+**Probe first (recorded measurement, before any production code).**
+Inventory of the 0.2.24 surface, each piece measured:
+
+| piece | measurement | verdict |
+|---|---|---|
+| table value representation | `LuaTable` is an owned `BTreeMap<TableKey, LuaValue>` (slice 14) with no metatable field; assignment clones deeply, `==` is structural | attach is mintable by adding one `metatable: Option<Box<LuaTable>>` field; the copy rules below follow from the owned tree |
+| snapshot encoding | `encode_value` (`src/lib.rs`) walks `entries()` only; a function or minted builtin encodes as nil (`t = "z"`), the recorded `blocked(function-snapshot)` safety net; senders refuse functions via `contains_function` | a data-only metatable can ride a new `m` companion compound deterministically; a metamethod function cannot snapshot and must be transient-only (re-minted by replay, as function values already are) |
+| attach / share / cycle | no attach exists to measure; owned trees cannot contain a cycle, and a copied metatable cannot be shared by identity | attach **mintable**; sharing-by-identity and true cycles **blocked(owned-value)** — recorded deviations pinned by test, consistent with slice 14's copy semantics |
+| absent-key `__index`, function form | function and builtin values are already called through the one `call_value_multi` door (slices 17/25), with suspensions propagating as `Abort::Suspend` | **mintable in the evaluator** |
+| absent-key `__index`, table form | a table read is a pure `BTreeMap` lookup; chaining table-to-table needs only a loop bound | **mintable**, bounded by `MAX_INDEX_CHAIN` = 100 |
+| `__add` consultation | `binary()` funnels every arithmetic operator through `number()`'s one typed error; no metamethod lookup exists | **mintable at that one point**: both-numbers unchanged, else left metamethod, else right, else today's error |
+| `__call` consultation | `call_value_multi` is the one computed-call door; named/dotted calls special-case function values in `call_named_multi` | **mintable**: route tables through `call_value_multi` there too |
+| suspension inside a metamethod | a suspended pass is abandoned whole (slices 12/17/25); `call_function` restores scopes on the suspension path | **replay-safe if the metatable stays transient** — re-minted identically per pass, never snapshotted raw |
+| protected metatables | the lock is one raw field lookup (`__metatable`) in the attached copy | **cheap — adopted** |
+
+**Lua semantics, stated before coding.**
+
+- **Attach/copy.** `setmetatable(t, mt)` copies `mt` onto `t` (and `nil`
+  removes it) and answers `t`; `getmetatable(t)` answers a copy of the
+  attachment, or the `__metatable` field when protected, or `nil`. Because
+  tables are values, the statement form writes the answered table back
+  when its first argument is a plain name (`setmetatable(t, mt)` attaches
+  exactly like `t = setmetatable(t, mt)`); any other argument shape keeps
+  the copy semantics — use the returned value. Rewriting the metatable
+  variable after attaching does not reach the table, `getmetatable`'s
+  answer is a copy whose edits do not reach it either, and two tables
+  given one metatable variable hold independent copies (the recorded
+  owned-value deviations). Bad arguments keep the subset's wording:
+  `bad argument #1 to 'setmetatable' (table expected, got number)`, `#2`
+  `(table or nil expected, got …)`.
+- **Reads.** A present key answers raw and never consults `__index`. An
+  absent key consults it: a function/builtin is called with `(table, key)`
+  and answers its first value (or nil); a table is read in turn (its own
+  `__index` consulted, at most 100 steps, then
+  `'__index' chain too long; possible loop`); any other value is called
+  and refused with the attempt-to-call error. A dotted method call
+  `t.m(...)` whose raw field is absent walks the path again consulting
+  `__index`, so a metamethod-supplied function is callable by name too.
+- **Arithmetic.** Two numbers compute exactly as before. Otherwise the
+  operator's metamethod (`__add`, `__sub`, `__mul`, `__div`, `__mod`,
+  `__pow`) is consulted on the left operand first, then the right, called
+  with both operands, and answers its first value; with none, today's
+  typed error stands verbatim.
+- **Calls.** A table whose metatable holds `__call` is callable with
+  itself as the first argument — through computed calls, named and dotted
+  calls, and `pcall` (which now passes tables to the same door so the
+  refusal without `__call` is caught as `attempt to call a table value`).
+- **Protection.** A metatable holding `__metatable` answers that field
+  from `getmetatable` and refuses `setmetatable` with
+  `cannot change a protected metatable`; reads through it still work.
+- **Snapshot/replay.** Locals are never snapshotted — replay re-executes
+  the chunk and re-mints the attachment and every metamethod closure
+  identically (creation order is deterministic), including a suspension
+  inside the metamethod itself. The saved-event encoding gains an `m`
+  companion compound carrying a data-only metatable recursively
+  (pre-metatable saves decode with no metatable, unchanged); a metamethod
+  function inside an encoded metatable becomes nil, the same safety net
+  as a bare function, and `contains_function` now walks metatables so a
+  rednet send of such a table is refused outright.
+- **Equality** stays structural, metatable included (two copies of one
+  table with one metatable compare equal).
+
+**Not adopted, recorded per piece:** `__newindex` (indexed assignment
+still writes raw entries, no autovivification — `blocked(metamethod-newindex)`
+for that piece); `__len` (`#` is still the raw border), `__unm`, `__concat`,
+`__eq`/`__lt`/`__le` (typed errors and structural equality unchanged);
+`__tostring` (a table still prints `table`); `rawget`/`rawset`/`rawlen`;
+`__index` consultation inside the builtin `ipairs`/`next` iterators and in
+host-side reads (both raw, as before); method definitions `function t:m()`
+(slice 17's gap, untouched); sharing and cycles
+(`blocked(owned-value)` above); a function metamethod in a snapshot
+(`blocked(function-snapshot)`, transient replay instead).
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.25-metamethods.log`).**
+The fourteen new tests (thirteen runtime, one saved-encoding) against the
+0.2.24 evaluator: `267 passed; 13 failed`, `TEST_EXIT:101` — every failure
+`attempt to call a nil value (global 'setmetatable')`, except the
+absent-metamethod regression pin, which already passed. One intermediate
+red during green (280 passed, 1 failed): the removal leg wrote
+`setmetatable(t, nil)` as a statement and the answered copy was discarded,
+so the table kept its metatable — the write-back rule above is the fix the
+test demanded, not a test change. Green: **281 tests** (266 before + 14
+runtime + 1 saved-encoding), clippy `-D warnings` 0, `fmt --check` clean
+(`metamethods-0.2.25-ladder.log`). `runtime.rs`
+sha256 `617ed81e42cd0d4f6875163af8303589f5561adecf149da808c4832d9b53e97e`.
+
+**Coverage of the metamethods slice**
+
+| family | state | how |
+|---|---|---|
+| `setmetatable({}, {__index = function(_, k) return k end}) print(t.x)` | **tested** | unit; in game phase AI: screen exactly `x` |
+| present key never consults `__index`; absent without metatable still nil | **tested** | unit |
+| `__index` table form and table chain | **tested** | unit (`42`, chained `7`); loop past 100 steps errors `chain too long` |
+| `__index` non-function/non-table called and refused | **tested** | unit: `attempt to call a number value` |
+| `setmetatable`/`getmetatable` attach, answer, remove; bad-argument wording | **tested** | unit |
+| copy-on-attach (later metatable edits do not reach the table) | **tested** | unit: still `first` after the variable's `__index` is rewritten |
+| `__add` left-then-right consultation; numbers unchanged | **tested** | unit; in game phase AI: exactly `7` (left's answer, not right's 100) |
+| arithmetic with no metamethod keeps the typed error | **tested** | unit: `attempt to perform arithmetic on a table value` |
+| `__call` callable table, incl. through `pcall` | **tested** | unit; in game phase AI: exactly `42` |
+| method call through `__index` (`t.m(14)`) | **tested** | unit: `42` |
+| protected metatable (`__metatable` lock, change refused) | **tested** | unit: `locked<TAB>x`, then the refusal error |
+| suspension inside `__index` replays identically | **tested** | unit (both verdicts: `Awaiting{modem_message}` silent, then `65536`) |
+| data-only metatable in the saved event encoding | **tested** | unit (lib): a table-form `__index` round-trips `encode_event`/`decode_event` |
+| a table whose metatable holds a function over rednet | **blocked(function-snapshot)** | refused by `contains_function` walking the metatable; unit-tested refusal, transient replay carries it instead |
+| sharing by identity; true cycles | **blocked(owned-value)** | finite owned trees cannot cycle and copies are not shared (slice 14's stated cost); chain bound refuses the deep-chain analogue |
+| `__newindex`, `__len`, `__unm`, `__concat`, comparisons, `__tostring`, `rawget`/`rawset`/`rawlen` | **not ported** | recorded above; today's raw behaviour and errors unchanged |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) + AE (varargs) + AF (pcall) + AG (literals) + AH (generic for) regression | **tested** | same default run, before AI |
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AI, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.25`):
+
+```
+== AI: metamethods — setmetatable, __index, __add and __call ==
+  the metamethod __index program's print(t.x): x
+  the metamethod __add program's print(a + b): 7
+  the metamethod __call program's print(t(21)): 42
+  the third computer unchanged by the metamethod programs: nil
+PASS: … (+ EXIT:0)
+```
+
+Phases V, W, X, Y, Z, AA, AB, AC, AD, AE, AF, AG and AH are green earlier
+in the same run. `SELFTEST=metamethods` expects the answered key `z` and
+ends `FAIL: the metamethod __index program's print(t.x): expected [z],
+got [x] …` + `EXIT:1` at phase AI
+(`e2e-selftest-metamethods.log`; V–AH green before it in that run). No
+screenshot leg was run (`--offscreen` chat/screen readouts only; the claim
+has no rendered output), so no visual check is claimed. The older
+`SELFTEST` legs were not re-run at 0.2.25; their logs remain the earlier
+runs and are not claimed here.
+
+**Delivered package 0.2.25:** **195,923 B**, sha256
+`22f05ffabacf1d5f6e7903d78afc7fbc854e50d112714a53aac9b9f837714f16`, 185
+entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`metamethods-0.2.25-build.log`). `check` exit 0 (`computercraft 0.2.25
+(native-mod, format native-1/11cd443…/e59da909…, for 26.3)`), `fits`
+exit 0 (`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin channel
+and `--build` naming the full pin sha) (`metamethods-0.2.25-check-fits.log`);
+`verify-sdk-package.py computercraft` exit 0 (1/1;
+`metamethods-0.2.25-verify-package.log`).
+
+### Changelog for the update (append to the 0.2.24 record)
+
+> Changes in 0.2.25 — **metamethods in the Lua subset**. Programs can now
+> attach a metatable with setmetatable and read it back with getmetatable:
+> an absent key consults __index as a function called with the table and
+> key, or as a table read in turn, while a present key never consults it;
+> arithmetic on a non-number consults __add and its sibling metamethods,
+> the left operand's first; and a table whose metatable holds __call can
+> be called with itself first. A metatable holding a __metatable field
+> answers that field from getmetatable and refuses to change. Tables are
+> values in this subset, so the metatable is copied on attach (the
+> statement form setmetatable(t, mt) writes the answered table back to a
+> named t), a suspension inside a metamethod replays identically, a
+> data-only metatable encodes into the saved event queue, and a table
+> whose metatable holds a function cannot be sent over rednet, exactly
+> like a function value. Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **metamethods — probe first, then implement only the
-`__index`/`__add` surface the probe proves mintable.**
-This is the next language item on §"Gaps" after generic `for` (0.2.24
-done), ahead of the string/table/math/os libraries. **What was
-found:** slice 24's proposal left metamethods as "a larger surface:
-metatables would touch indexing, arithmetic and length on every
-value" — but slices 17 (function values), 21 (multiple returns) and
-25 (a builtin iterator value minted by a builtin) have since changed
-what the evaluator can carry, so the question is now empirical: can a
-metatable be carried as a value beside these *value* tables
-(deterministic `BTreeMap` order, copy-on-assign) such that indexing an
-absent key calls `__index` and arithmetic on a non-number consults
-`__add`, without a snapshot a replay could not repeat? **Why it fits
-the tier (`deep`):** evaluator behaviour behind the existing computer,
-no new content or API surface; if the probe shows a metatable cannot
-ride the value/snapshot rules, the slice stops as
-`blocked(metamethod-surface)` with the measurement, as slice 13 did
-for rednet. **In-game assertion:** load
-`local t = setmetatable({}, {__index = function(_, k) return k end}) print(t.x)` and require screen
-lines exactly `x`; `SELFTEST=metamethods` inverting the answered key to
-`FAIL`/`EXIT:1`, and phases V–AH green in the same run.
+**Family:** **the string library — probe first, then implement only the
+`string.*` surface the probe proves mintable.**
+This is the next language item on §"Gaps" after metamethods (0.2.25
+done), ahead of the table/math/os libraries. **What was found:** slice
+26 proved a dotted builtin namespace can ride the evaluator (and that a
+program-defined `string` table would shadow it, as for every global in
+the subset), so the question is now empirical: which `string.*` calls
+(`upper`, `lower`, `sub`, `len`, `rep`, `format`, `%`-patterns) can be
+answered as named builtins over the subset's UTF-8 strings within the
+existing byte/step budgets, and which need pattern machinery the subset
+has no room for? **Why it fits the tier (`deep`):** evaluator behaviour
+behind the existing computer, no new content or API surface; if the
+probe shows a family cannot ride the subset's string rules, the slice
+stops `blocked(string-library-surface)` for that piece with the
+measurement. **In-game assertion:** load
+`print(string.upper("hi"), string.sub("hello", 2, 3))` and require screen
+lines exactly `HI<TAB>el`; `SELFTEST=strings` inverting the upper-cased
+word to `FAIL`/`EXIT:1`, and phases V–AI green in the same run. (The
+remaining metamethod pieces — `__newindex`, `__len`, `__concat`,
+comparisons, `__unm`, `__tostring`, `rawget`/`rawset`/`rawlen` — stay
+recorded open in slice 26 and can be re-probed at any later pin.)
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.24, 190,422 B, sha256 `9a4509eece34d83abc651169a5f00164f1bd6e41fa5477514316bd23689ab8c6`, 185 entries, at the pin
+**Current — 0.2.25, 195,923 B, sha256 `22f05ffabacf1d5f6e7903d78afc7fbc854e50d112714a53aac9b9f837714f16`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-26 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.25-metamethods.log` (the runtime red run,
+`267 passed; 13 failed`, `TEST_EXIT:101`), `metamethods-0.2.25-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **281 passed**), `metamethods-0.2.25-build.log`
+(two lock-free builds `cmp`-identical), `metamethods-0.2.25-check-fits.log` (`check` 0, `fits` 0
+with `--build` naming the full pin sha), `metamethods-0.2.25-verify-package.log` (exit 0, 1/1),
+`metamethods-0.2.25-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.25`), and `e2e-default.log` (phases A–AI, G;
+phase AI printing exactly `x`, `7` and `42`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH green earlier in the same run) /
+`e2e-selftest-metamethods.log` (`FAIL` + `EXIT:1` at phase AI) — the same two logs are copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.25; `check-e2e-logs.py computercraft --strict` counts both copies.
+
+**Previous — 0.2.24, 190,422 B, sha256 `9a4509eece34d83abc651169a5f00164f1bd6e41fa5477514316bd23689ab8c6`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-25 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.24-genericfor.log` (the runtime red run,
 `251 passed; 15 failed`, `TEST_EXIT:101`), `genericfor-0.2.24-ladder.log` (fmt 0, clippy

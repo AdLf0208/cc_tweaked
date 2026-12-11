@@ -465,6 +465,19 @@ fn encode_value(value: &runtime::LuaValue) -> Compound {
                 })
                 .collect();
             arg.insert("v".into(), Tag::List(entries));
+            // Slice 26: the metatable rides the same recursive encoding in
+            // its own `m` compound, so a data-only metatable (a table-form
+            // `__index` of plain data) survives the saved queue
+            // deterministically. A metamethod function inside it encodes
+            // as nil, exactly like a bare function value above: senders
+            // refuse such a value outright (`contains_function` now walks
+            // metatables), and a suspended program's metatable is re-minted
+            // identically by deterministic replay, never read back here.
+            // A save written before metatables has no `m` and decodes to a
+            // table with none, as before.
+            if let Some(metatable) = value.metatable() {
+                arg.insert("m".into(), Tag::Compound(encode_value(&metatable)));
+            }
         }
     }
     arg
@@ -496,7 +509,17 @@ fn decode_value(tag: &Tag, depth: usize) -> runtime::LuaValue {
                     ))
                 })
                 .collect();
-            runtime::LuaValue::table(pairs).unwrap_or(runtime::LuaValue::Nil)
+            let mut value = runtime::LuaValue::table(pairs).unwrap_or(runtime::LuaValue::Nil);
+            // The metatable companion shape (`m`), when the save carries
+            // one: decoded at the same depth bound and attached only when
+            // it decodes to a table.
+            if let Some(metatable_tag) = arg.get(&"m".into()) {
+                let metatable = decode_value(metatable_tag, depth + 1);
+                if matches!(metatable, runtime::LuaValue::Table(_)) {
+                    let _ = value.set_metatable(Some(metatable));
+                }
+            }
+            value
         }
         _ => runtime::LuaValue::Nil,
     }
@@ -2136,6 +2159,37 @@ mod tests {
         assert_eq!(back.wait_timer, Some(first));
         // The remaining ticks are the deadline that survives: 40 - 7 left.
         assert_eq!(back.timers.pending[0].left, 33);
+    }
+
+    #[test]
+    fn a_data_metatable_survives_the_saved_event_encoding() {
+        // Slice 26: a metatable holding only data (here a table-form
+        // `__index`) round-trips the saved queue deterministically, entries
+        // and metatable alike. A metamethod function has no snapshot form
+        // (see `encode_value`); replay re-mints it instead.
+        let prototype = runtime::LuaValue::table(vec![(
+            runtime::LuaValue::Str("y".to_owned()),
+            runtime::LuaValue::Number(2.0),
+        )])
+        .expect("a prototype table");
+        let metatable = runtime::LuaValue::table(vec![(
+            runtime::LuaValue::Str("__index".to_owned()),
+            prototype,
+        )])
+        .expect("a metatable");
+        let mut table = runtime::LuaValue::table(vec![(
+            runtime::LuaValue::Str("x".to_owned()),
+            runtime::LuaValue::Number(1.0),
+        )])
+        .expect("a table");
+        table
+            .set_metatable(Some(metatable))
+            .expect("the metatable attaches");
+        let event = events::Event {
+            name: "rednet_message".to_owned(),
+            args: vec![table],
+        };
+        assert_eq!(decode_event(&encode_event(&event)), Some(event));
     }
 
     #[test]

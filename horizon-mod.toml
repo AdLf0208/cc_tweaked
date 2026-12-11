@@ -65,8 +65,14 @@ name = "CC: Tweaked"
 # answer, break exits it, return unwinds the function, and a suspension
 # inside it replays identically (the triple is re-minted per pass, never
 # snapshotted).
+# 0.2.25 is metamethods: setmetatable and getmetatable attach a metatable
+# copy to a table value, absent-key reads consult __index (function and
+# table forms), non-number arithmetic consults __add and its siblings, and
+# a table whose metatable holds __call can be called; a suspension inside
+# a metamethod replays identically and a data-only metatable encodes into
+# the saved event queue.
 # The registry entry, the file name and the release must agree.
-version = "0.2.24"
+version = "0.2.25"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -202,6 +208,14 @@ first, break exits it, return unwinds the enclosing function, and a suspension
 inside it abandons the pass whole so deterministic replay re-mints the triple and
 re-derives every step identically; the pairs and ipairs iterator is a builtin
 function value with no snapshot form.
+At 0.2.25 the subset has metamethods: setmetatable and getmetatable attach and read a metatable
+copy on a table value, an absent key consults __index as a function or as a table (present keys
+never do), arithmetic on a non-number consults __add and its sibling metamethods (left operand
+first, then the right), and a table whose metatable holds __call can be called with the table
+as its first argument. A protected metatable (one holding __metatable) answers that field from
+getmetatable and refuses to change. A suspension inside a metamethod abandons the pass whole
+for deterministic replay, and a data-only metatable encodes into the saved event queue; a
+metatable holding a function cannot be sent over rednet, exactly like a function value.
 The ROM, coroutines and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types
