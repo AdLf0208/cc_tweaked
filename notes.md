@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.25` (metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.26` (metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, and the string library, in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -112,6 +112,12 @@ callable, a protected metatable answers its `__metatable` field and refuses
 change, a suspension inside a metamethod replays identically, and a
 data-only metatable encodes into the saved event queue. `runtime.rs`
 changes again;
+`0.2.26` is **slice 27 — the string library** (§"Slice 27" below):
+`string.upper`/`lower`/`len`/`sub`/`rep`/`reverse`/`byte`/`char` and a
+`string.format` subset over the subset's UTF-8 strings (`len` counts bytes
+like `#`; positions count chars), callable as named builtins and as minted
+builtin values with no snapshot form; `find`/`match`/`gmatch`/`gsub` are
+`blocked(pattern-engine)`. `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -184,6 +190,10 @@ One block, one program, one observable:
    non-number arithmetic consults `__add`/`__sub`/`__mul`/`__div`/`__mod`/
    `__pow`, left operand first; a table with `__call` is callable with
    itself first; a `__metatable` field protects the attachment),
+   the string library (0.2.26: `upper`/`lower`/`len`/`sub`/`rep`/
+   `reverse`/`byte`/`char` and a `format` subset — `len` counts bytes
+   like `#`, positions count chars over UTF-8 strings, results pass the
+   byte budget; the pattern functions are `blocked(pattern-engine)`),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -390,7 +400,10 @@ recorded above, not by reproducing a broken behaviour.
   `__add` and siblings, `__call`, protected metatables; `__newindex`, `__len`,
   `__concat`, comparisons, `__unm`, `__tostring` and `rawget`/`rawset`/`rawlen`
   stay open, see slice 26),
-  `pcall`/`error` (0.2.22 done), string/table/math/os libraries, `require`/`dofile`,
+  `pcall`/`error` (0.2.22 done), string library (0.2.26 done:
+  `upper`/`lower`/`len`/`sub`/`rep`/`reverse`/`byte`/`char` and a `format`
+  subset; `find`/`match`/`gmatch`/`gsub` `blocked(pattern-engine)`, see
+  slice 27), table/math/os libraries, `require`/`dofile`,
   coroutines (the basis of every CC API), `#` on tables, integer
   division `//`, `goto`, long strings / hex literals / decimal escapes (0.2.23 done).
 - **Peripherals and the world — the asking half is DONE (slice 3, 0.2.3); the
@@ -2675,33 +2688,180 @@ and `--build` naming the full pin sha) (`metamethods-0.2.25-check-fits.log`);
 > whose metatable holds a function cannot be sent over rednet, exactly
 > like a function value. Complete CCPL source inside the package.
 
+## Slice 27 (0.2.26) — the string library
+
+**The gap line it comes from** (slice 26's `## Next slice`): *"the string
+library, probe first — implement only the `string.*` surface that rides the
+subset's UTF-8 string/budget rules; in-game assertion
+`print(string.upper("hi"), string.sub("hello", 2, 3))` → screen exactly
+`HI<TAB>el`, `SELFTEST=strings` inverting to `FAIL`/`EXIT:1`, phases V–AI
+green."* The full probe is
+`../_shared/evidence/computercraft/repin-11cd443/strings-probe-0.2.26.md`;
+the verdicts below are its summary.
+
+**Probe first (recorded measurement).** At 0.2.25 no `string.*` callee
+exists: the red run answers `attempt to call a nil value (global
+'string.upper')` (and siblings). Strings are valid UTF-8 `String` values,
+`#` counts bytes, built strings stop at `MAX_STRING_BYTES`, named dotted
+builtins dispatch when the root is undefined, and slice 25's
+`BuiltinFunction` values already ride the one computed-call door with no
+snapshot form. There is no pattern engine anywhere in the runtime, and the
+parser has no colon-call suffix.
+
+**Indexing decision (stated before coding).** `len` and `#` count **bytes**
+(`#` already did, pinned by `length_counts_bytes_like_lua`). `sub`, `byte`
+and `reverse` count **Unicode chars**, `char` takes **codepoints**, and
+`upper`/`lower` map case over Unicode chars: byte-wise slicing could split
+a scalar into text this subset cannot hold, so positions count chars.
+ASCII is identical to Lua's byte semantics in every position; the
+non-ASCII readings are pinned deviations (`string.len("héllo")` is 6,
+`string.sub("héllo", 2, 2)` is `é`, `string.byte("héllo", 2)` is 233,
+`string.upper("ß")` is `SS`, where Lua 5.2's ASCII-only mapping would
+leave it alone).
+
+**Coverage of the string slice**
+
+| family | state | how |
+|---|---|---|
+| `string.upper` / `string.lower` | **tested** | unit: ASCII, `é`/`É` cases, `ß` expanding to `SS`; bad-argument wording pinned |
+| `string.len` | **tested** | unit: byte count mirroring `#` (`6` for `héllo`) |
+| `string.sub` | **tested** | unit: `2, 3` → `el`, negative indices, defaults, overflow and empty ranges, char position of `é` |
+| `string.rep` | **tested** | unit: plain, `n <= 0` empty, separator joins, budget refused before allocating |
+| `string.reverse` | **tested** | unit: ASCII and `héllo` char reversal |
+| `string.byte` | **tested** | unit: single and range multiple returns, out-of-range answers no values, codepoint of `é` |
+| `string.char` | **tested** | unit: codepoints built, empty call, out-of-range and surrogate refused |
+| `string.format` (subset) | **tested** | unit: `%s %d %i %f %x %X %o %c` and `%%` with flags, width and precision (zero flag ignored beside precision or minus, `#` prefixes, `%f` default precision 6, `%x` through u64 bits); unadopted conversions and a dangling percent refused as invalid options, missing and mistyped arguments refused as bad arguments |
+| `string.find` / `match` / `gmatch` / `gsub` | **blocked(pattern-engine)** | no pattern engine in the subset; named and value calls raise `string.<name> is blocked(pattern-engine)`, unit-tested per function and proven in game for `find` |
+| string indexing and value reads (`("hi").upper`, `string.upper`) | **tested** | unit: minted builtin values callable through locals, table fields and `pcall`; unknown fields answer `nil`; a program-defined `string` shadows the library |
+| builtin values at a snapshot boundary | **tested** | unit: a rednet send of `string.upper` refuses like a function; results are plain strings |
+| a string builtin call across a suspension | **tested** | unit: `Awaiting{modem_message}` silent, then done printing exactly `HI<TAB>el<TAB>65536` |
+| `s:upper()` colon call; `string.dump`; `print(string)` as a table | **not ported** | no colon-call suffix in the parser (dot form `s.upper("x")` works, as Lua's dot form does); no bytecode form; the bare name stays `nil` like `peripheral`/`os`/`rednet` |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) + AE (varargs) + AF (pcall) + AG (literals) + AH (generic for) + AI (metamethods) regression | **tested** | same default run, before AJ |
+
+**Semantics adopted (each unit-tested):** numbers are not coerced to
+strings (the subset's standing deviation: `string.upper(1)` is the typed
+bad-argument error, callee-named `string.upper`); integer arguments
+truncate toward zero; `byte`'s range form answers one value per position
+and no values out of range, so in `print`'s last slot an out-of-range
+`byte` expands to zero arguments and an empty line, as in Lua; `rep`
+checks its full size (copies plus separators) against the byte budget
+before allocating; `format` results pass the same budget, including
+padding. Snapshot rule, stated: string results are plain strings;
+builtin values encode as nil in a saved event and are refused by rednet
+sends, and deterministic replay re-mints them per pass — exactly slice
+25's iterator precedent.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.26-strings.log`).**
+
+```
+test result: FAILED. 281 passed; 13 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+
+Every failure is the absent library. One intermediate red during green
+(`291 passed; 3 failed`): two of my test expectations were wrong against
+Lua's own rules — an out-of-range `string.byte` in `print`'s last slot
+expands to zero arguments (an empty line, not `nil`), and a literal
+separator inside a format string is output text, not a tab — fixed in the
+tests; the third was real: `dotted_index` refused a string base before
+`index_value` could answer `s.upper(...)`, fixed in the code. Green:
+**294 tests** (281 before + 13), clippy `-D warnings` 0, `fmt --check`
+clean (`strings-0.2.26-ladder.log`). `runtime.rs` sha256
+`95582b2091defc64829a3616b886fa09568ed84ef4972406c0cc241c822d2e83`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AJ, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.26`):
+
+```
+== AJ: the string library — upper, sub, format, len, rep and the blocked patterns ==
+  the string upper/sub program's print(string.upper("hi"), string.sub("hello", 2, 3)): HI<TAB>el
+  the string format/len/rep program's print: n=00042<TAB>5<TAB>abab
+  string.find is blocked(pattern-engine) in game: error: line 1: s|tring.find is bl|ocked(pattern-en|gine)
+  the third computer unchanged by the string programs: nil
+PASS: … (+ EXIT:0)
+```
+
+Phases V through AI are green earlier in the same run. `SELFTEST=strings`
+expects `XX<TAB>el` and ends `FAIL: the string upper/sub program's print:
+expected [XX<TAB>el], got [HI<TAB>el] …` + `EXIT:1` at phase AJ
+(`e2e-selftest-strings.log`; V–AI green before it in that run). No
+screenshot leg was run (`--offscreen` chat/screen readouts only; the claim
+has no rendered output), so no visual check is claimed. The older
+`SELFTEST` legs were not re-run at 0.2.26; their logs remain the earlier
+runs and are not claimed here.
+
+**Delivered package 0.2.26:** **205,173 B**, sha256
+`543c4f53aa0659e68c2002b20baf3005c3d596a960a0e82f6274fb3829a81477`, 185
+entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`strings-0.2.26-build.log`). `check` exit 0 (`computercraft 0.2.26
+(native-mod, format native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit
+0 (`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin channel and
+`--build` naming the full pin sha) (`strings-0.2.26-check-fits.log`);
+`verify-sdk-package.py computercraft` exit 0 (1/1;
+`strings-0.2.26-verify-package.log`).
+
+### Changelog for the update (append to the 0.2.25 record)
+
+> Changes in 0.2.26 — **the string library**. Programs can now call
+> string.upper, string.lower, string.len, string.sub, string.rep,
+> string.reverse, string.byte and string.char, and a string.format subset
+> (the percent conversions s, d, i, f, x, X, o and c with flags, width
+> and precision). Length counts bytes exactly like the length operator;
+> positions count the UTF-8 string's characters, so ASCII programs read
+> exactly as Lua's byte positions do and a non-ASCII position never
+> splits a character. Results respect the same byte budget as
+> concatenation, the functions are callable values with no snapshot form
+> (a suspension replays identically and a send over rednet refuses them
+> like a function), and the pattern functions find, match, gmatch and
+> gsub stay blocked(pattern-engine). Complete CCPL source inside the
+> package.
+
 ## Next slice
 
-**Family:** **the string library — probe first, then implement only the
-`string.*` surface the probe proves mintable.**
-This is the next language item on §"Gaps" after metamethods (0.2.25
-done), ahead of the table/math/os libraries. **What was found:** slice
-26 proved a dotted builtin namespace can ride the evaluator (and that a
-program-defined `string` table would shadow it, as for every global in
-the subset), so the question is now empirical: which `string.*` calls
-(`upper`, `lower`, `sub`, `len`, `rep`, `format`, `%`-patterns) can be
-answered as named builtins over the subset's UTF-8 strings within the
-existing byte/step budgets, and which need pattern machinery the subset
-has no room for? **Why it fits the tier (`deep`):** evaluator behaviour
-behind the existing computer, no new content or API surface; if the
-probe shows a family cannot ride the subset's string rules, the slice
-stops `blocked(string-library-surface)` for that piece with the
-measurement. **In-game assertion:** load
-`print(string.upper("hi"), string.sub("hello", 2, 3))` and require screen
-lines exactly `HI<TAB>el`; `SELFTEST=strings` inverting the upper-cased
-word to `FAIL`/`EXIT:1`, and phases V–AI green in the same run. (The
-remaining metamethod pieces — `__newindex`, `__len`, `__concat`,
-comparisons, `__unm`, `__tostring`, `rawget`/`rawset`/`rawlen` — stay
-recorded open in slice 26 and can be re-probed at any later pin.)
+**Family:** **the table library — probe first, then implement only the
+`table.*` surface the probe proves mintable.**
+This is the next library item on §"Gaps" after the string library
+(0.2.26 done), ahead of the math/os libraries. **What was found:** slice
+27 proved a second dotted builtin namespace rides the evaluator the same
+way (named calls plus minted builtin values, program-defined roots
+shadowing both), and slice 14's tables are owned values with a
+deterministic key order, so the question is empirical: which `table.*`
+calls (`insert`, `remove`, `concat`, `pack`, `unpack`, `move`, `sort`)
+answer over value tables within the entry/step budgets, in place or as
+answers, and what `sort`'s default order is over this subset's table
+values? **Why it fits the tier (`deep`):** evaluator behaviour behind
+the existing computer, no new content or API surface; a piece that
+cannot ride the value-table rules stops
+`blocked(table-library-surface)` for that piece with the measurement.
+**In-game assertion:** load
+`local t = {3, 1, 2} table.sort(t) print(t[1], t[2], t[3])` and require
+screen lines exactly `1<TAB>2<TAB>3`; `SELFTEST=tablelib` inverting the
+first element to `FAIL`/`EXIT:1`, and phases V–AJ green in the same run.
+(The pattern functions stay `blocked(pattern-engine)` — a Lua pattern
+engine is its own slice — and the remaining metamethod pieces from slice
+26 stay recorded open.)
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.25, 195,923 B, sha256 `22f05ffabacf1d5f6e7903d78afc7fbc854e50d112714a53aac9b9f837714f16`, 185 entries, at the pin
+**Current — 0.2.26, 205,173 B, sha256 `543c4f53aa0659e68c2002b20baf3005c3d596a960a0e82f6274fb3829a81477`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-27 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `strings-probe-0.2.26.md` (the per-function
+probe and the indexing decision), `red-0.2.26-strings.log` (the runtime red run,
+`281 passed; 13 failed`, `TEST_EXIT:101`), `strings-0.2.26-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **294 passed**), `strings-0.2.26-build.log`
+(two lock-free builds `cmp`-identical), `strings-0.2.26-check-fits.log` (`check` 0, `fits` 0
+with `--build` naming the full pin sha), `strings-0.2.26-verify-package.log` (exit 0, 1/1),
+`strings-0.2.26-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.26`), and `e2e-default.log` (phases A–AJ, G;
+phase AJ printing exactly `HI<TAB>el`, `n=00042<TAB>5<TAB>abab` and the wrapped
+`error: line 1: string.find is blocked(pattern-engine)`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI green earlier in the same run) /
+`e2e-selftest-strings.log` (`FAIL` + `EXIT:1` at phase AJ) — the same two logs are copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.26; `check-e2e-logs.py computercraft --strict` counts both copies.
+
+**Previous — 0.2.25, 195,923 B, sha256 `22f05ffabacf1d5f6e7903d78afc7fbc854e50d112714a53aac9b9f837714f16`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-26 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.25-metamethods.log` (the runtime red run,
 `267 passed; 13 failed`, `TEST_EXIT:101`), `metamethods-0.2.25-ladder.log` (fmt 0, clippy

@@ -71,8 +71,14 @@ name = "CC: Tweaked"
 # a table whose metatable holds __call can be called; a suspension inside
 # a metamethod replays identically and a data-only metatable encodes into
 # the saved event queue.
+# 0.2.26 is the string library: string.upper, string.lower, string.len
+# (bytes, like #), string.sub, string.rep, string.reverse, string.byte
+# and string.char (character positions over the subset's UTF-8 strings),
+# and a string.format subset (percent conversions s, d, i, f, x, X, o, c
+# with flags, width and precision). The pattern functions find, match,
+# gmatch and gsub are blocked(pattern-engine).
 # The registry entry, the file name and the release must agree.
-version = "0.2.25"
+version = "0.2.26"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -216,7 +222,16 @@ as its first argument. A protected metatable (one holding __metatable) answers t
 getmetatable and refuses to change. A suspension inside a metamethod abandons the pass whole
 for deterministic replay, and a data-only metatable encodes into the saved event queue; a
 metatable holding a function cannot be sent over rednet, exactly like a function value.
-The ROM, coroutines and the wider event kinds, the monitors' colour terminals, the drive's
+At 0.2.26 the Lua subset has the string library: string.upper and string.lower map case over
+the string's characters, string.len counts bytes exactly like the length operator,
+string.sub, string.rep, string.reverse, string.byte and string.char work in character
+positions over the subset's UTF-8 strings (identical to Lua's byte positions for ASCII), and
+string.format renders the adopted percent conversions s, d, i, f, x, X, o and c with flags,
+width and precision. Strings are built under the same byte budget as concatenation, the
+library functions are also callable builtin values with no snapshot form (a suspension
+replays identically, a send over rednet refuses them), and the pattern functions find,
+match, gmatch and gsub are blocked(pattern-engine) because the subset has no pattern
+engine. The ROM, coroutines and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types
 are recorded gaps."""

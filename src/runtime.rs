@@ -1699,19 +1699,25 @@ pub enum LuaValue {
     /// A Lua function value (see [`LuaFunction`]): an owned closure over the
     /// scope frames that were live where it was defined.
     Function(Box<LuaFunction>),
-    /// A builtin iterator function value (see [`BuiltinFunction`]): minted
-    /// only as the first value of a `pairs`/`ipairs` triple, callable exactly
-    /// like a function value, and — like one — without a snapshot form.
+    /// A builtin function value (see [`BuiltinFunction`]): minted as the
+    /// first value of a `pairs`/`ipairs` triple or by a `string.*` field
+    /// read, callable exactly like a function value, and — like one —
+    /// without a snapshot form.
     Builtin(BuiltinFunction),
 }
 
-/// The builtin iterator functions this subset can mint as values. Lua's
+/// The builtin functions this subset can mint as values. Lua's
 /// `pairs(t)` answers `(next, t, nil)` and `ipairs(t)` answers its own
 /// iterator function with `(t, 0)`; both iterator functions are therefore
-/// values a generic `for` (or any call) can drive, while every other named
-/// builtin (`print`, `os.pullEvent`, …) stays a name, not a value, as
-/// before. Equality is by kind, as a function's identity is; a builtin
-/// never equals a program-defined function.
+/// values a generic `for` (or any call) can drive. The `String*` variants
+/// are the string library (slice 27): a field read (`string.upper`,
+/// `("hi").upper`) mints the value, callable like a function, while a
+/// named call (`string.upper("hi")`) reaches the same implementation
+/// through `invoke_multi`. Every other named builtin (`print`,
+/// `os.pullEvent`, …) stays a name, not a value, as before. Equality is
+/// by kind, as a function's identity is; a builtin never equals a
+/// program-defined function. Like a function, a builtin has no snapshot
+/// form: saved events encode it as nil and rednet refuses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinFunction {
     /// `next(table[, key])`: the entry after `key` in the table's key
@@ -1720,6 +1726,33 @@ pub enum BuiltinFunction {
     /// The `ipairs` iterator: `(table, control)` answers
     /// `control + 1, table[control + 1]`, or `nil` at the first hole.
     IpairsNext,
+    /// `string.len(s)`: the byte length, like `#s`.
+    StringLen,
+    /// `string.upper(s)`: Unicode uppercase mapping over the chars.
+    StringUpper,
+    /// `string.lower(s)`: Unicode lowercase mapping over the chars.
+    StringLower,
+    /// `string.sub(s, i[, j])`: the char slice (see the indexing decision
+    /// in `notes.md`, slice 27).
+    StringSub,
+    /// `string.rep(s, n[, sep])`: `s` repeated, joined by `sep`.
+    StringRep,
+    /// `string.reverse(s)`: the chars reversed.
+    StringReverse,
+    /// `string.byte(s[, i[, j]])`: codepoint(s) at char position(s).
+    StringByte,
+    /// `string.char(...)`: the string of the given codepoints.
+    StringChar,
+    /// `string.format(fmt, ...)`: the adopted format subset.
+    StringFormat,
+    /// `string.find`: `blocked(pattern-engine)`.
+    StringFind,
+    /// `string.match`: `blocked(pattern-engine)`.
+    StringMatch,
+    /// `string.gmatch`: `blocked(pattern-engine)`.
+    StringGmatch,
+    /// `string.gsub`: `blocked(pattern-engine)`.
+    StringGsub,
 }
 
 /// A Lua function value: parameters, a body (owned AST), and the captured
@@ -2134,6 +2167,59 @@ fn metamethod_of(value: &Value, name: &str) -> Value {
     }
 }
 
+/// The string-library builtin a field name denotes (`upper`, `find`, …),
+/// or `None` when the `string` library has no such field (the read then
+/// answers `nil`, as Lua's string table does for an unknown field).
+fn string_builtin_of(field: &str) -> Option<BuiltinFunction> {
+    Some(match field {
+        "len" => BuiltinFunction::StringLen,
+        "upper" => BuiltinFunction::StringUpper,
+        "lower" => BuiltinFunction::StringLower,
+        "sub" => BuiltinFunction::StringSub,
+        "rep" => BuiltinFunction::StringRep,
+        "reverse" => BuiltinFunction::StringReverse,
+        "byte" => BuiltinFunction::StringByte,
+        "char" => BuiltinFunction::StringChar,
+        "format" => BuiltinFunction::StringFormat,
+        "find" => BuiltinFunction::StringFind,
+        "match" => BuiltinFunction::StringMatch,
+        "gmatch" => BuiltinFunction::StringGmatch,
+        "gsub" => BuiltinFunction::StringGsub,
+        _ => return None,
+    })
+}
+
+/// The callee name a string builtin's bad-argument errors carry.
+fn string_callee(builtin: BuiltinFunction) -> &'static str {
+    match builtin {
+        BuiltinFunction::StringLen => "string.len",
+        BuiltinFunction::StringUpper => "string.upper",
+        BuiltinFunction::StringLower => "string.lower",
+        BuiltinFunction::StringSub => "string.sub",
+        BuiltinFunction::StringRep => "string.rep",
+        BuiltinFunction::StringReverse => "string.reverse",
+        BuiltinFunction::StringByte => "string.byte",
+        BuiltinFunction::StringChar => "string.char",
+        BuiltinFunction::StringFormat => "string.format",
+        BuiltinFunction::StringFind => "string.find",
+        BuiltinFunction::StringMatch => "string.match",
+        BuiltinFunction::StringGmatch => "string.gmatch",
+        BuiltinFunction::StringGsub => "string.gsub",
+        BuiltinFunction::Next | BuiltinFunction::IpairsNext => {
+            unreachable!("iterator builtins have no string callee name")
+        }
+    }
+}
+
+/// One `string.format` conversion's flags (`%05d`, `%-8s`, …).
+struct Flags {
+    left: bool,
+    zero: bool,
+    plus: bool,
+    space: bool,
+    hash: bool,
+}
+
 /// Lua prints a number with `%.14g`: a whole number has no decimal point.
 fn format_number(value: f64) -> String {
     if value.is_nan() {
@@ -2366,6 +2452,19 @@ impl Machine<'_> {
         match builtin {
             BuiltinFunction::Next => self.builtin_next(arguments, "next"),
             BuiltinFunction::IpairsNext => self.builtin_ipairs_next(arguments),
+            BuiltinFunction::StringLen
+            | BuiltinFunction::StringUpper
+            | BuiltinFunction::StringLower
+            | BuiltinFunction::StringSub
+            | BuiltinFunction::StringRep
+            | BuiltinFunction::StringReverse
+            | BuiltinFunction::StringByte
+            | BuiltinFunction::StringChar
+            | BuiltinFunction::StringFormat
+            | BuiltinFunction::StringFind
+            | BuiltinFunction::StringMatch
+            | BuiltinFunction::StringGmatch
+            | BuiltinFunction::StringGsub => self.string_builtin_multi(builtin, arguments),
         }
     }
 
@@ -2439,6 +2538,576 @@ impl Machine<'_> {
             )
             .into()),
         }
+    }
+
+    /// The string library (slice 27), called by name (`string.upper(…)`)
+    /// or as a minted builtin value: one door, both ways. String results
+    /// are plain `Str` values, so they snapshot like every string; the
+    /// builtin values themselves have no snapshot form (see
+    /// [`BuiltinFunction`]) and a suspended pass replays identically.
+    ///
+    /// Indexing decision (stated in `notes.md`): `len` counts **bytes**,
+    /// like `#`; `sub`/`byte` positions count **Unicode chars**, so a
+    /// slice never splits a scalar this subset could not hold; `char`
+    /// takes codepoints. ASCII is identical to Lua's byte semantics in
+    /// every position; non-ASCII positions are the recorded deviation.
+    /// Every built result passes [`MAX_STRING_BYTES`], checked before the
+    /// allocation that would cross it where the size is known up front
+    /// (`rep`, padded `format`).
+    fn string_builtin_multi(
+        &self,
+        builtin: BuiltinFunction,
+        arguments: &[Value],
+    ) -> FlowResult<Vec<Value>> {
+        let callee = string_callee(builtin);
+        match builtin {
+            BuiltinFunction::StringLen => {
+                let text = self.string_argument(callee, arguments, 0)?;
+                Ok(vec![Value::Number(text.len() as f64)])
+            }
+            BuiltinFunction::StringUpper | BuiltinFunction::StringLower => {
+                let text = self.string_argument(callee, arguments, 0)?;
+                let mapped: String = if builtin == BuiltinFunction::StringUpper {
+                    text.chars().flat_map(char::to_uppercase).collect()
+                } else {
+                    text.chars().flat_map(char::to_lowercase).collect()
+                };
+                Ok(vec![self.bounded_string(mapped)?])
+            }
+            BuiltinFunction::StringReverse => {
+                let text = self.string_argument(callee, arguments, 0)?;
+                let reversed: String = text.chars().rev().collect();
+                Ok(vec![self.bounded_string(reversed)?])
+            }
+            BuiltinFunction::StringSub => {
+                let text = self.string_argument(callee, arguments, 0)?;
+                let chars: Vec<char> = text.chars().collect();
+                let length = chars.len() as i64;
+                let start = self.optional_integer_argument(callee, arguments, 1, 1)?;
+                let finish = self.optional_integer_argument(callee, arguments, 2, -1)?;
+                // Lua's clamping, over char positions: a negative index
+                // counts back from the last char, both ends clamp, and an
+                // empty range answers the empty string.
+                let from = |index: i64| {
+                    if index < 0 {
+                        length.saturating_add(index).saturating_add(1)
+                    } else {
+                        index
+                    }
+                };
+                let start = from(start).max(1);
+                let finish = from(finish).min(length);
+                let slice = if start > finish {
+                    String::new()
+                } else {
+                    chars[(start - 1) as usize..finish as usize]
+                        .iter()
+                        .collect()
+                };
+                Ok(vec![Value::Str(slice)])
+            }
+            BuiltinFunction::StringByte => {
+                let text = self.string_argument(callee, arguments, 0)?;
+                let chars: Vec<char> = text.chars().collect();
+                let length = chars.len() as i64;
+                let start = self.optional_integer_argument(callee, arguments, 1, 1)?;
+                let finish = self.optional_integer_argument(callee, arguments, 2, start)?;
+                let from = |index: i64| {
+                    if index < 0 {
+                        length.saturating_add(index).saturating_add(1)
+                    } else {
+                        index
+                    }
+                };
+                let start = from(start).max(1);
+                let finish = from(finish).min(length);
+                if start > finish {
+                    return Ok(Vec::new());
+                }
+                Ok((start..=finish)
+                    .map(|position| Value::Number(chars[(position - 1) as usize] as u32 as f64))
+                    .collect())
+            }
+            BuiltinFunction::StringChar => {
+                let mut built = String::new();
+                for index in 0..arguments.len() {
+                    // A nil past the given arguments is never reached: the
+                    // loop bound is the argument list itself, as Lua stops
+                    // at its argument count. A nil inside it is a bad
+                    // argument like any other non-number.
+                    let number = self.integer_argument(callee, arguments, index)?;
+                    #[allow(clippy::cast_sign_loss)]
+                    let character = if (0..=0x10FFFF).contains(&number) {
+                        char::from_u32(number as u32)
+                    } else {
+                        None
+                    };
+                    match character {
+                        Some(character) => built.push(character),
+                        None => {
+                            return Err(LuaError::runtime(
+                                self.line,
+                                format!(
+                                    "bad argument #{} to '{callee}' (value out of range)",
+                                    index + 1
+                                ),
+                            )
+                            .into());
+                        }
+                    }
+                }
+                Ok(vec![self.bounded_string(built)?])
+            }
+            BuiltinFunction::StringRep => {
+                let text = self.string_argument(callee, arguments, 0)?;
+                let count = self.integer_argument(callee, arguments, 1)?;
+                let separator = self.optional_text_argument(callee, arguments, 2)?;
+                if count <= 0 {
+                    return Ok(vec![Value::Str(String::new())]);
+                }
+                #[allow(clippy::cast_sign_loss)]
+                let copies = count as usize;
+                // The size is known before anything is allocated: a
+                // result past the byte budget refuses here, not halfway
+                // through building it.
+                let total = text.len().checked_mul(copies).and_then(|body| {
+                    separator
+                        .as_deref()
+                        .unwrap_or("")
+                        .len()
+                        .checked_mul(copies - 1)
+                        .and_then(|separators| body.checked_add(separators))
+                });
+                if total.is_none_or(|total| total > MAX_STRING_BYTES) {
+                    return Err(self.string_too_long().into());
+                }
+                let mut built = String::with_capacity(total.expect("checked above"));
+                for copy in 0..copies {
+                    if copy > 0
+                        && let Some(separator) = &separator
+                    {
+                        built.push_str(separator);
+                    }
+                    built.push_str(&text);
+                }
+                Ok(vec![Value::Str(built)])
+            }
+            BuiltinFunction::StringFormat => Ok(vec![Value::Str(self.string_format(arguments)?)]),
+            BuiltinFunction::StringFind
+            | BuiltinFunction::StringMatch
+            | BuiltinFunction::StringGmatch
+            | BuiltinFunction::StringGsub => Err(LuaError::runtime(
+                self.line,
+                format!("{callee} is blocked(pattern-engine)"),
+            )
+            .into()),
+            BuiltinFunction::Next | BuiltinFunction::IpairsNext => {
+                unreachable!("iterator builtins are not string functions")
+            }
+        }
+    }
+
+    /// The `#index` argument as the string the string library demands,
+    /// through the one bad-argument wording every builtin shares.
+    fn string_argument(
+        &self,
+        callee: &str,
+        arguments: &[Value],
+        index: usize,
+    ) -> FlowResult<String> {
+        self.text_argument(callee, arguments, index)
+            .map_err(Abort::Error)
+    }
+
+    /// The `#index` argument as an integer index: a finite number,
+    /// truncated toward zero as Lua's integer conversion does.
+    fn integer_argument(&self, callee: &str, arguments: &[Value], index: usize) -> FlowResult<i64> {
+        Ok(self
+            .number_argument(callee, arguments, index)
+            .map_err(Abort::Error)? as i64)
+    }
+
+    /// An optional integer argument: `default` when absent or `nil`.
+    fn optional_integer_argument(
+        &self,
+        callee: &str,
+        arguments: &[Value],
+        index: usize,
+        default: i64,
+    ) -> FlowResult<i64> {
+        Ok(self
+            .optional_number_argument(callee, arguments, index)
+            .map_err(Abort::Error)?
+            .map_or(default, |number| number as i64))
+    }
+
+    /// The subset's one too-long error, as `..` and `print` word it.
+    fn string_too_long(&self) -> LuaError {
+        LuaError::runtime(
+            self.line,
+            format!("string is too long (the subset stops at {MAX_STRING_BYTES} bytes)"),
+        )
+    }
+
+    /// `text` as a value, or the too-long error when it crosses the
+    /// subset's byte budget.
+    fn bounded_string(&self, text: String) -> FlowResult<Value> {
+        if text.len() > MAX_STRING_BYTES {
+            Err(self.string_too_long().into())
+        } else {
+            Ok(Value::Str(text))
+        }
+    }
+
+    /// `string.format(fmt, …)` over the adopted subset: literal text,
+    /// `%%`, and `%s %d %i %f %x %X %o %c` with the flags `- 0 + space #`,
+    /// a literal width and a `.precision`. Width counts chars (digits are
+    /// ASCII, so this only shows on a non-ASCII `%s`/`%c`); `%s` precision
+    /// truncates by chars. `%d`/`%i` truncate toward zero, `%x`/`%X`/`%o`
+    /// convert through `u64` bits, `%c` takes a codepoint — the stated
+    /// readings, pinned in the tests. Anything else is Lua's invalid
+    /// option error, and a result past the byte budget refuses before the
+    /// padding that would cross it is built.
+    fn string_format(&self, arguments: &[Value]) -> FlowResult<String> {
+        let callee = "string.format";
+        let format = self.string_argument(callee, arguments, 0)?;
+        let spec: Vec<char> = format.chars().collect();
+        let mut built = String::new();
+        let mut at = 0usize;
+        let mut supplied = 1usize;
+        while at < spec.len() {
+            if spec[at] != '%' {
+                built.push(spec[at]);
+                at += 1;
+                continue;
+            }
+            at += 1;
+            let mut left = false;
+            let mut zero = false;
+            let mut plus = false;
+            let mut space = false;
+            let mut hash = false;
+            while at < spec.len() && matches!(spec[at], '-' | '0' | '+' | ' ' | '#') {
+                match spec[at] {
+                    '-' => left = true,
+                    '0' => zero = true,
+                    '+' => plus = true,
+                    ' ' => space = true,
+                    _ => hash = true,
+                }
+                at += 1;
+            }
+            let mut width = 0usize;
+            while at < spec.len() && spec[at].is_ascii_digit() {
+                let digit = spec[at] as usize - '0' as usize;
+                width = (width * 10 + digit).min(MAX_STRING_BYTES + 1);
+                at += 1;
+            }
+            let mut precision: Option<usize> = None;
+            if at < spec.len() && spec[at] == '.' {
+                at += 1;
+                let mut digits = 0usize;
+                while at < spec.len() && spec[at].is_ascii_digit() {
+                    let digit = spec[at] as usize - '0' as usize;
+                    digits = (digits * 10 + digit).min(MAX_STRING_BYTES + 1);
+                    at += 1;
+                }
+                precision = Some(digits);
+            }
+            if at >= spec.len() {
+                return Err(self.invalid_format_option('%').into());
+            }
+            let conversion = spec[at];
+            at += 1;
+            if conversion == '%' {
+                let piece = self.pad_format_piece("%", width, left)?;
+                self.push_format_piece(&mut built, &piece)?;
+                continue;
+            }
+            if !matches!(conversion, 's' | 'd' | 'i' | 'f' | 'x' | 'X' | 'o' | 'c') {
+                return Err(self.invalid_format_option(conversion).into());
+            }
+            let Some(value) = arguments.get(supplied) else {
+                return Err(LuaError::runtime(
+                    self.line,
+                    format!("bad argument #{} to '{callee}' (no value)", supplied + 1),
+                )
+                .into());
+            };
+            let piece = self.format_conversion(
+                conversion,
+                value,
+                supplied + 1,
+                Flags {
+                    left,
+                    zero,
+                    plus,
+                    space,
+                    hash,
+                },
+                width,
+                precision,
+            )?;
+            supplied += 1;
+            self.push_format_piece(&mut built, &piece)?;
+        }
+        Ok(built)
+    }
+
+    /// Lua's invalid-option error for a `string.format` conversion this
+    /// subset does not adopt (including a dangling `%`).
+    fn invalid_format_option(&self, conversion: char) -> LuaError {
+        LuaError::runtime(self.line, format!("invalid format option '{conversion}'"))
+    }
+
+    /// Appends a rendered piece, refusing the moment the result would
+    /// cross the byte budget.
+    fn push_format_piece(&self, built: &mut String, piece: &str) -> FlowResult<()> {
+        if built.len() + piece.len() > MAX_STRING_BYTES {
+            Err(self.string_too_long().into())
+        } else {
+            built.push_str(piece);
+            Ok(())
+        }
+    }
+
+    /// One `string.format` conversion, rendered and padded. `sign` and
+    /// `prefix` (a number's sign and `0x`-style prefix) sit before the
+    /// zero padding, as C's printf puts it.
+    fn format_conversion(
+        &self,
+        conversion: char,
+        value: &Value,
+        argument: usize,
+        flags: Flags,
+        width: usize,
+        precision: Option<usize>,
+    ) -> FlowResult<String> {
+        let callee = "string.format";
+        if width > MAX_STRING_BYTES {
+            return Err(self.string_too_long().into());
+        }
+        match conversion {
+            's' => {
+                let mut text = value.to_text();
+                if let Some(precision) = precision {
+                    text = text.chars().take(precision).collect();
+                }
+                self.pad_format_piece(&text, width, flags.left)
+            }
+            'c' => {
+                let code = self.format_integer(value, argument)?;
+                #[allow(clippy::cast_sign_loss)]
+                let character = if (0..=0x10FFFF).contains(&code) {
+                    char::from_u32(code as u32)
+                } else {
+                    None
+                };
+                let Some(character) = character else {
+                    return Err(LuaError::runtime(
+                        self.line,
+                        format!("bad argument #{argument} to '{callee}' (value out of range)"),
+                    )
+                    .into());
+                };
+                self.pad_format_piece(&character.to_string(), width, flags.left)
+            }
+            'd' | 'i' | 'x' | 'X' | 'o' => {
+                let number = self.format_integer(value, argument)?;
+                let (sign, digits) = if conversion == 'd' || conversion == 'i' {
+                    if let Some(precision) = precision
+                        && precision > MAX_STRING_BYTES
+                    {
+                        return Err(self.string_too_long().into());
+                    }
+                    let sign = if number < 0 {
+                        "-"
+                    } else if flags.plus {
+                        "+"
+                    } else if flags.space {
+                        " "
+                    } else {
+                        ""
+                    };
+                    let mut digits = number.unsigned_abs().to_string();
+                    digits = self.precision_digits(digits, number == 0, precision);
+                    (sign, digits)
+                } else {
+                    if let Some(precision) = precision
+                        && precision > MAX_STRING_BYTES
+                    {
+                        return Err(self.string_too_long().into());
+                    }
+                    #[allow(clippy::cast_sign_loss)]
+                    let bits = number as u64;
+                    let mut digits = match conversion {
+                        'x' => format!("{bits:x}"),
+                        'X' => format!("{bits:X}"),
+                        _ => format!("{bits:o}"),
+                    };
+                    let prefix = if flags.hash && bits != 0 && conversion != 'o' {
+                        if conversion == 'X' { "0X" } else { "0x" }
+                    } else if flags.hash && conversion == 'o' && !digits.starts_with('0') {
+                        "0"
+                    } else {
+                        ""
+                    };
+                    digits = self.precision_digits(digits, bits == 0, precision);
+                    (prefix, digits)
+                };
+                // C ignores the 0 flag beside a precision (and beside `-`).
+                // `sign` here is the leading piece (a sign, or the
+                // `0x`/`0X`/leading-`0` prefix): zero padding follows it.
+                let zero_pad = flags.zero && !flags.left && precision.is_none();
+                self.pad_format_number(sign, &digits, width, flags.left, zero_pad)
+            }
+            'f' => {
+                // %f takes any number, infinities included (rendered
+                // `inf`/`nan` below, as C's printf does); the integer
+                // conversions refuse a non-finite value instead.
+                let Value::Number(number) = value else {
+                    return Err(LuaError::runtime(
+                        self.line,
+                        format!(
+                            "bad argument #{argument} to '{callee}' (number expected, got {})",
+                            value.type_name()
+                        ),
+                    )
+                    .into());
+                };
+                let number = *number;
+                if precision.is_some_and(|precision| precision > MAX_STRING_BYTES) {
+                    return Err(self.string_too_long().into());
+                }
+                let precision = precision.unwrap_or(6);
+                let (sign, digits) = if number.is_nan() {
+                    ("", "nan".to_owned())
+                } else if number.is_infinite() {
+                    (
+                        if number < 0.0 {
+                            "-"
+                        } else if flags.plus {
+                            "+"
+                        } else if flags.space {
+                            " "
+                        } else {
+                            ""
+                        },
+                        "inf".to_owned(),
+                    )
+                } else {
+                    let rendered = format!("{number:.precision$}");
+                    match rendered.strip_prefix('-') {
+                        Some(rest) => ("-", rest.to_owned()),
+                        None => (
+                            if flags.plus {
+                                "+"
+                            } else if flags.space {
+                                " "
+                            } else {
+                                ""
+                            },
+                            rendered,
+                        ),
+                    }
+                };
+                let zero_pad = flags.zero && !flags.left && number.is_finite();
+                self.pad_format_number(sign, &digits, width, flags.left, zero_pad)
+            }
+            _ => unreachable!("checked by the caller"),
+        }
+    }
+
+    /// `string.format`'s number argument: a finite number, refused with
+    /// the shared bad-argument wording otherwise.
+    fn format_number_argument(&self, value: &Value, argument: usize) -> FlowResult<f64> {
+        match value {
+            Value::Number(number) if number.is_finite() => Ok(*number),
+            other => Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "bad argument #{argument} to 'string.format' (number expected, got {})",
+                    other.type_name()
+                ),
+            )
+            .into()),
+        }
+    }
+
+    /// A `string.format` integer conversion's value: its number argument
+    /// truncated toward zero.
+    fn format_integer(&self, value: &Value, argument: usize) -> FlowResult<i64> {
+        Ok(self.format_number_argument(value, argument)? as i64)
+    }
+
+    /// Integer digits under a precision: at least `precision` digits,
+    /// zero-padded on the left, with C's rule that precision 0 of the
+    /// value 0 renders nothing.
+    fn precision_digits(&self, digits: String, is_zero: bool, precision: Option<usize>) -> String {
+        match precision {
+            None => digits,
+            Some(0) if is_zero => String::new(),
+            Some(precision) if digits.len() < precision => {
+                let padding = precision - digits.len();
+                let mut padded = "0".repeat(padding);
+                padded.push_str(&digits);
+                padded
+            }
+            Some(_) => digits,
+        }
+    }
+
+    /// Pads a rendered conversion piece to `width` chars with spaces:
+    /// on the left, or on the right under `-`.
+    fn pad_format_piece(&self, core: &str, width: usize, left: bool) -> FlowResult<String> {
+        let core_len = core.chars().count();
+        if width <= core_len {
+            return Ok(core.to_owned());
+        }
+        let padding = width - core_len;
+        if left {
+            let mut padded = core.to_owned();
+            padded.push_str(&" ".repeat(padding));
+            Ok(padded)
+        } else {
+            let mut padded = " ".repeat(padding);
+            padded.push_str(core);
+            Ok(padded)
+        }
+    }
+
+    /// Pads a number (`sign` + `digits`) to `width`: zero padding goes
+    /// after the sign, space padding outside it, as C's printf does.
+    fn pad_format_number(
+        &self,
+        sign: &str,
+        digits: &str,
+        width: usize,
+        left: bool,
+        zero_pad: bool,
+    ) -> FlowResult<String> {
+        let total = sign.chars().count() + digits.chars().count();
+        if width <= total {
+            let mut core = sign.to_owned();
+            core.push_str(digits);
+            return Ok(core);
+        }
+        let padding = width - total;
+        let mut padded = String::new();
+        if !left && zero_pad {
+            padded.push_str(sign);
+            padded.push_str(&"0".repeat(padding));
+            padded.push_str(digits);
+        } else if left {
+            padded.push_str(sign);
+            padded.push_str(digits);
+            padded.push_str(&" ".repeat(padding));
+        } else {
+            padded.push_str(&" ".repeat(padding));
+            padded.push_str(sign);
+            padded.push_str(digits);
+        }
+        Ok(padded)
     }
 
     /// Runs one statement and reports how it ended the block.
@@ -2914,7 +3583,10 @@ impl Machine<'_> {
         let root = parts.next().unwrap_or_default();
         let mut value = self.lookup(root);
         for field in parts {
-            if !matches!(value, Value::Table(_)) {
+            // A string base reads through the string library exactly like
+            // a table reads through `__index` (slice 27); any other
+            // non-table intermediate answers nil, as the raw walk does.
+            if !matches!(value, Value::Table(_) | Value::Str(_)) {
                 return Ok(Value::Nil);
             }
             value = self.index_value(value, &Value::Str(field.to_owned()))?;
@@ -2935,6 +3607,19 @@ impl Machine<'_> {
     fn index_value(&mut self, base: Value, key: &Value) -> FlowResult<Value> {
         let mut current = base;
         for _ in 0..MAX_INDEX_CHAIN {
+            // A string read consults the string library, as Lua's string
+            // metatable (`__index` = the string table) does: a known field
+            // answers its minted builtin value, anything else nil (slice
+            // 27). Assignment through a string still refuses in
+            // `assign_target`, which walks tables only.
+            if let Value::Str(_) = &current {
+                return Ok(match key {
+                    Value::Str(field) => {
+                        string_builtin_of(field).map_or(Value::Nil, Value::Builtin)
+                    }
+                    _ => Value::Nil,
+                });
+            }
             let Value::Table(table) = &current else {
                 return Err(LuaError::runtime(
                     self.line,
@@ -3069,6 +3754,15 @@ impl Machine<'_> {
                 }
             }
             return Ok(vec![table.metatable().unwrap_or(Value::Nil)]);
+        }
+        if let Some(field) = callee.strip_prefix("string.")
+            && let Some(builtin) = string_builtin_of(field)
+        {
+            // The string library by name (slice 27): the same door a
+            // minted builtin value takes, so the named call and the value
+            // call can never disagree. A program-defined `string` shadows
+            // this before it is reached (see `call_named_multi`).
+            return self.call_builtin_multi(builtin, arguments);
         }
         if callee == "os.pullEvent" {
             let filter = match arguments.first() {
@@ -3588,11 +4282,27 @@ impl Machine<'_> {
                 Ok(Value::Table(Box::new(table)))
             }
             Expr::Index { base, key } => {
-                let base = self.evaluate(base)?;
+                let base_value = self.evaluate(base)?;
                 let key = self.evaluate(key)?;
+                // A field read on the undefined global `string` mints the
+                // library builtin value (slice 27), as a string read does
+                // in `index_value`; a program-defined `string` (even as
+                // nil) shadows it and reads raw, and the bare name itself
+                // stays nil, like `peripheral`/`os`/`rednet`.
+                if let Expr::Name(root) = &**base
+                    && root == "string"
+                    && !self.is_defined("string")
+                {
+                    return Ok(match &key {
+                        Value::Str(field) => {
+                            string_builtin_of(field).map_or(Value::Nil, Value::Builtin)
+                        }
+                        _ => Value::Nil,
+                    });
+                }
                 // Present keys answer raw; absent keys consult `__index`
                 // (slice 26, see `index_value`).
-                self.index_value(base, &key)
+                self.index_value(base_value, &key)
             }
             Expr::Function {
                 params,
@@ -6212,5 +6922,283 @@ mod tests {
             matches!(&error, LuaError::Runtime { message, .. } if message.contains("function")),
             "unexpected error: {error}"
         );
+    }
+
+    // ------------------------------------------------------------- string library
+
+    #[test]
+    fn string_upper_lower_and_len() {
+        assert_eq!(
+            out(r#"print(string.upper("hi"), string.lower("HI"), string.len("hello"))"#),
+            ["HI\thi\t5"]
+        );
+        // len counts bytes, exactly like #: "héllo" is 6 bytes in UTF-8.
+        assert_eq!(out(r#"print(string.len("héllo"), #"héllo")"#), ["6\t6"]);
+        // Case mapping is over Unicode chars (the stated deviation from Lua
+        // 5.2's ASCII-only mapping): é cases, and ß expands to SS.
+        assert_eq!(
+            out(r#"print(string.upper("héllo"), string.lower("HÉLLO"), string.upper("ß"))"#),
+            ["HÉLLO\théllo\tSS"]
+        );
+    }
+
+    #[test]
+    fn string_sub_counts_chars_with_lua_clamping() {
+        assert_eq!(
+            out(
+                r#"print(string.sub("hello", 2, 3), string.sub("hello", -3, -1), string.sub("hello", 3))"#
+            ),
+            ["el\tllo\tllo"]
+        );
+        // Overflow and zero/negative starts clamp as Lua does; an empty
+        // range answers the empty string.
+        assert_eq!(
+            out(
+                r#"print(string.sub("hello", 0, 2), string.sub("hello", -100, 100), string.sub("hello", 10, 20) == "")"#
+            ),
+            ["he\thello\ttrue"]
+        );
+        // Char indexing (the stated decision): position 2 of "héllo" is é,
+        // where byte indexing would split the scalar.
+        assert_eq!(out(r#"print(string.sub("héllo", 2, 2))"#), ["é"]);
+    }
+
+    #[test]
+    fn string_rep_and_reverse() {
+        assert_eq!(
+            out(
+                r#"print(string.rep("ab", 3), string.rep("ab", 0) == "", string.rep("ab", -1) == "")"#
+            ),
+            ["ababab\ttrue\ttrue"]
+        );
+        assert_eq!(
+            out(r#"print(string.rep("ab", 3, "-"), string.rep("", 3, "-"))"#),
+            ["ab-ab-ab\t--"]
+        );
+        assert_eq!(
+            out(r#"print(string.reverse("abc"), string.reverse("héllo"))"#),
+            ["cba\tolléh"]
+        );
+    }
+
+    #[test]
+    fn string_byte_and_char() {
+        assert_eq!(
+            out(r#"print(string.byte("ABC"), string.byte("ABC", 2))"#),
+            ["65\t66"]
+        );
+        // The range form answers one value per position (multiple returns).
+        assert_eq!(
+            out(r#"local a, b, c = string.byte("ABC", 1, 3) print(a, b, c)"#),
+            ["65\t66\t67"]
+        );
+        // An out-of-range position answers no value at all: in the last
+        // slot of `print` that expands to zero arguments, an empty line.
+        assert_eq!(out(r#"print(string.byte("ABC", 5))"#), [""]);
+        // Codepoints (the stated decision): byte answers 233 for é, char
+        // builds é from 233, where Lua's bytes would be 195/169.
+        assert_eq!(
+            out(r#"print(string.byte("héllo", 2), string.char(65, 66), string.char(233))"#),
+            ["233\tAB\té"]
+        );
+        assert_eq!(out(r#"print(string.char() == "")"#), ["true"]);
+    }
+
+    #[test]
+    fn string_char_refuses_out_of_range_values() {
+        for program in [
+            "print(string.char(1114112))",
+            "print(string.char(-1))",
+            "print(string.char(55296))",
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #1 to 'string.char' (value out of range)"),
+                "unexpected error for {program}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn string_format_subset() {
+        assert_eq!(out(r#"print(string.format("%s=%d", "n", 42))"#), ["n=42"]);
+        assert_eq!(
+            out(
+                r#"print(string.format("%05d|%-5s|%.2f|%x|%X|%o|%c|%%", 42, "ab", 3.14159, 255, 255, 8, 65))"#
+            ),
+            ["00042|ab   |3.14|ff|FF|10|A|%"]
+        );
+        assert_eq!(
+            out(r#"print(string.format("%+d|% d|%5.3d|%-05d|%#x|%#o", 5, 5, 7, 42, 255, 8))"#),
+            ["+5| 5|  007|42   |0xff|010"]
+        );
+        assert_eq!(
+            out(
+                r#"print(string.format("%.3s|%6.3s|%-6s|%f|%s|%s", "hello", "hello", "ab", 1.5, true, nil))"#
+            ),
+            ["hel|   hel|ab    |1.500000|true|nil"]
+        );
+        // %d truncates toward zero; %x of a negative wraps as u64 (the
+        // stated 64-bit reading of the conversion).
+        assert_eq!(
+            out(r#"print(string.format("%d|%x", 3.9, -1))"#),
+            ["3|ffffffffffffffff"]
+        );
+    }
+
+    #[test]
+    fn string_format_refuses_what_it_does_not_adopt() {
+        let error = err(r#"print(string.format("%q", "x"))"#);
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("invalid format option 'q'")),
+            "unexpected error: {error}"
+        );
+        let error = err(r#"print(string.format("%"))"#);
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("invalid format option")),
+            "unexpected error: {error}"
+        );
+        let error = err(r#"print(string.format("%d"))"#);
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #2 to 'string.format' (no value)"),
+            "unexpected error: {error}"
+        );
+        let error = err(r#"print(string.format("%d", "x"))"#);
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #2 to 'string.format' (number expected, got string)"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn string_results_stop_at_the_byte_budget() {
+        for program in [
+            r#"print(string.rep("ab", 100000))"#,
+            r#"print(string.rep("ab", 40000, "--"))"#,
+            r#"print(string.format("%100000s", "x"))"#,
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Runtime { message, .. } if message.contains("string is too long")),
+                "unexpected error for {program}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn string_bad_arguments_are_typed_errors() {
+        for (program, message) in [
+            (
+                "print(string.upper(1))",
+                "bad argument #1 to 'string.upper' (string expected, got number)",
+            ),
+            (
+                "print(string.upper())",
+                "bad argument #1 to 'string.upper' (string expected, got no value)",
+            ),
+            (
+                "print(string.len(nil))",
+                "bad argument #1 to 'string.len' (string expected, got nil)",
+            ),
+            (
+                r#"print(string.sub("hello", "x"))"#,
+                "bad argument #2 to 'string.sub' (number expected, got string)",
+            ),
+            (
+                r#"print(string.rep("a", "x"))"#,
+                "bad argument #2 to 'string.rep' (number expected, got string)",
+            ),
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Runtime { message: got, .. } if got == message),
+                "unexpected error for {program}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn string_builtins_are_callable_values() {
+        // A field read mints the builtin value (slice 25's precedent):
+        // storable, callable through locals, table fields and pcall.
+        assert_eq!(
+            out(
+                r#"local f = string.upper print(f("hi")) local t = {reader = string.lower} print(t.reader("AB")) local ok, v = pcall(string.upper, "hi") print(ok, v)"#
+            ),
+            ["HI", "ab", "true\tHI"]
+        );
+        // String indexing answers the same value, as Lua's string metatable
+        // does; an unknown field answers nil.
+        assert_eq!(
+            out(r#"print(("hi").upper) local s = "hi" print(s.upper("bye"), ("hi").nope)"#),
+            ["function", "BYE\tnil"]
+        );
+        // A program-defined string table shadows the library, as every
+        // global in the subset can be shadowed.
+        assert_eq!(
+            out(
+                r#"local string = {upper = function(_) return "shadow" end} print(string.upper("hi"))"#
+            ),
+            ["shadow"]
+        );
+    }
+
+    #[test]
+    fn a_string_builtin_cannot_be_sent_over_rednet() {
+        let mut terminal = Terminal::new(51, 19);
+        let error = run_with(
+            "rednet.send(9, string.upper)",
+            &mut terminal,
+            &mut RednetStub::default(),
+        )
+        .expect_err("a builtin value cannot cross the snapshot boundary");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("function")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn string_pattern_functions_are_blocked() {
+        for name in ["find", "match", "gmatch", "gsub"] {
+            let wanted = format!("string.{name} is blocked(pattern-engine)");
+            let error = err(&format!(r#"print(string.{name}("hello", "ll"))"#));
+            assert!(
+                matches!(&error, LuaError::Runtime { message, .. } if *message == wanted),
+                "unexpected error for string.{name}: {error}"
+            );
+            // The value form refuses identically when called.
+            let error = err(&format!(
+                "local f = string.{name} print(f(\"hello\", \"ll\"))"
+            ));
+            assert!(
+                matches!(&error, LuaError::Runtime { message, .. } if *message == wanted),
+                "unexpected error for string.{name} value: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_string_builtin_call_replays_after_a_suspension() {
+        let program = "local s = string.upper(\"hi\") local e, c = os.pullEvent('modem_message') print(s, string.sub(\"hello\", 2, 3), c)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["HI\tel\t65536"]);
     }
 }
