@@ -55,8 +55,11 @@ name = "CC: Tweaked"
 # the call boundary and answers `false` plus the error's message (or `true`
 # plus `f`'s values), `error(msg)` raises through that boundary, and a
 # suspension still propagates uncatchably for deterministic replay.
+# 0.2.23 is the literal forms in the lexer: long-bracket strings (levelled,
+# first newline skipped, no escapes inside), hex integer and float literals
+# (0xff, 0x1.8p1) and \ddd decimal escapes in quoted strings (one byte each).
 # The registry entry, the file name and the release must agree.
-version = "0.2.22"
+version = "0.2.23"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -173,6 +176,16 @@ still stops the program printing `line 1: boom`). A non-function first
 argument answers `false` plus `attempt to call a … value`. A suspension
 inside the protected call is never caught: it propagates for deterministic
 replay and re-derives the identical answer.
+At 0.2.23 the subset's lexer takes the remaining literal forms: long-bracket
+strings (`[[...]]`, and levelled `[==[...]==]` closing only at its own level,
+the first newline after the opening bracket skipped and no escapes inside,
+so `print([[hi]])` prints hi), hex literals (`0xff` is 255, `0XFF` likewise,
+and hex floats such as `0x1.8p1` are 3), and `\\ddd` decimal escapes in quoted
+strings (one to three digits naming one byte, so `"\\065\\066"` is AB; a value
+over 255 is refused and a lone byte at or above 0x80 keeps the subset's
+UTF-8 rule). Malformed hex and an unterminated long string are syntax errors
+in the lexer's existing wording, and every literal that already parsed reads
+exactly as it did.
 The ROM, coroutines and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types

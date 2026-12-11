@@ -467,6 +467,12 @@ impl Lexer<'_> {
                 self.number()?
             } else if byte == b'"' || byte == b'\'' {
                 self.string()?
+            } else if byte == b'[' {
+                match self.long_bracket_level() {
+                    // A long-bracket string; a plain `[` is table indexing.
+                    Some(level) => self.long_string(level)?,
+                    None => self.symbol()?,
+                }
             } else {
                 self.symbol()?
             };
@@ -570,6 +576,9 @@ impl Lexer<'_> {
     }
 
     fn number(&mut self) -> Result<Token, LuaError> {
+        if self.peek() == Some(b'0') && matches!(self.peek_at(1), Some(b'x' | b'X')) {
+            return self.hex_number();
+        }
         let start = self.position;
         while self.peek().is_some_and(|b| b.is_ascii_digit()) {
             self.bump();
@@ -602,6 +611,93 @@ impl Lexer<'_> {
             .map_err(|_| LuaError::syntax(self.line, format!("malformed number near '{text}'")))
     }
 
+    /// A `0x`/`0X` literal: hex digits, an optional fraction and an optional
+    /// binary exponent (`0xff`, `0x1.8p1`). The fraction dot is taken only
+    /// when a hex digit follows it, so `0xff..x` still concatenates; a `p`
+    /// with no exponent digits, or a name character hard against the digits,
+    /// is the decimal lexer's own `malformed number near …` error. A
+    /// fraction with no `p` exponent is accepted (Lua asks for one): the
+    /// wider reading is recorded in notes.
+    fn hex_number(&mut self) -> Result<Token, LuaError> {
+        let start = self.position;
+        self.bump();
+        self.bump();
+        let malformed = |lexer: &Lexer<'_>| {
+            let text = core::str::from_utf8(&lexer.source[start..lexer.position])
+                .unwrap_or_default()
+                .to_owned();
+            LuaError::syntax(lexer.line, format!("malformed number near '{text}'"))
+        };
+        let digit = |byte: u8| (byte as char).to_digit(16);
+        let mut value = 0.0_f64;
+        let mut digits = 0_usize;
+        while let Some(byte) = self.peek() {
+            let Some(point) = digit(byte) else { break };
+            value = value * 16.0 + f64::from(point);
+            self.bump();
+            digits += 1;
+        }
+        if self.peek() == Some(b'.') && self.peek_at(1).is_some_and(|byte| digit(byte).is_some()) {
+            self.bump();
+            let mut place = 16.0_f64;
+            while let Some(byte) = self.peek() {
+                let Some(point) = digit(byte) else { break };
+                value += f64::from(point) / place;
+                place *= 16.0;
+                self.bump();
+                digits += 1;
+            }
+        }
+        if digits == 0 {
+            while self
+                .peek()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                self.bump();
+            }
+            return Err(malformed(self));
+        }
+        if matches!(self.peek(), Some(b'p' | b'P')) {
+            self.bump();
+            let sign = match self.peek() {
+                Some(b'-') => {
+                    self.bump();
+                    -1_i32
+                }
+                Some(b'+') => {
+                    self.bump();
+                    1_i32
+                }
+                _ => 1_i32,
+            };
+            if !self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                return Err(malformed(self));
+            }
+            let mut exponent = 0_i32;
+            while let Some(byte) = self.peek() {
+                if !byte.is_ascii_digit() {
+                    break;
+                }
+                exponent = (exponent * 10 + i32::from(byte - b'0')).min(99_999);
+                self.bump();
+            }
+            value *= 2.0_f64.powi(sign * exponent);
+        }
+        if self
+            .peek()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            while self
+                .peek()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                self.bump();
+            }
+            return Err(malformed(self));
+        }
+        Ok(Token::Number(value))
+    }
+
     fn string(&mut self) -> Result<Token, LuaError> {
         let quote = self.bump();
         let mut bytes = Vec::new();
@@ -632,6 +728,33 @@ impl Lexer<'_> {
                 b'\\' => bytes.push(b'\\'),
                 b'"' => bytes.push(b'"'),
                 b'\'' => bytes.push(b'\''),
+                b'0'..=b'9' => {
+                    // `\ddd`: one to three decimal digits naming one byte. The
+                    // byte joins the same buffer the closing quote validates
+                    // as UTF-8, so `\195\169` is one character and a lone
+                    // byte at or above 0x80 is the subset's existing
+                    // "string is not UTF-8" error, not a silent replacement.
+                    let mut value = u32::from(escape - b'0');
+                    let mut digits = vec![escape];
+                    for _ in 0..2 {
+                        match self.peek() {
+                            Some(digit @ b'0'..=b'9') => {
+                                self.bump();
+                                value = value * 10 + u32::from(digit - b'0');
+                                digits.push(digit);
+                            }
+                            _ => break,
+                        }
+                    }
+                    if value > 255 {
+                        let digits = String::from_utf8_lossy(&digits).into_owned();
+                        return Err(LuaError::syntax(
+                            self.line,
+                            format!("decimal escape '\\{digits}' is too large"),
+                        ));
+                    }
+                    bytes.push(value as u8);
+                }
                 other => {
                     return Err(LuaError::syntax(
                         self.line,
@@ -640,6 +763,63 @@ impl Lexer<'_> {
                 }
             }
         }
+    }
+
+    /// The level of the long bracket at the cursor (`[[` is 0, `[==[` is 2),
+    /// or `None` when this `[` opens no long bracket.
+    fn long_bracket_level(&self) -> Option<usize> {
+        if self.peek() != Some(b'[') {
+            return None;
+        }
+        let mut level = 0_usize;
+        while self.peek_at(level + 1) == Some(b'=') {
+            level += 1;
+        }
+        (self.peek_at(level + 1) == Some(b'[')).then_some(level)
+    }
+
+    /// A long-bracket string at the given level: literal text (no escapes at
+    /// all) up to the bracket of the same level. One newline straight after
+    /// the opening bracket is skipped — with its `\r` when the pair is at
+    /// the cursor — and every later byte is the string's text, newlines
+    /// included, so `bump` keeps the line count true for what follows.
+    fn long_string(&mut self, level: usize) -> Result<Token, LuaError> {
+        self.bump();
+        for _ in 0..level {
+            self.bump();
+        }
+        self.bump();
+        if self.peek() == Some(b'\r') && self.peek_at(1) == Some(b'\n') {
+            self.bump();
+            self.bump();
+        } else if self.peek() == Some(b'\n') {
+            self.bump();
+        }
+        let mut bytes = Vec::new();
+        loop {
+            let Some(byte) = self.peek() else {
+                return Err(LuaError::syntax(self.line, "unfinished long string"));
+            };
+            if byte == b']' && self.closes_long_string(level) {
+                self.bump();
+                for _ in 0..level {
+                    self.bump();
+                }
+                self.bump();
+                return String::from_utf8(bytes)
+                    .map(Token::Str)
+                    .map_err(|_| LuaError::syntax(self.line, "string is not UTF-8"));
+            }
+            bytes.push(byte);
+            self.bump();
+        }
+    }
+
+    /// Whether the cursor stands on this level's closing bracket, `]` then
+    /// the level's `=`s then `]`.
+    fn closes_long_string(&self, level: usize) -> bool {
+        (0..level).all(|index| self.peek_at(index + 1) == Some(b'='))
+            && self.peek_at(level + 1) == Some(b']')
     }
 
     fn symbol(&mut self) -> Result<Token, LuaError> {
@@ -3130,6 +3310,107 @@ mod tests {
     #[test]
     fn string_escapes() {
         assert_eq!(out(r#"print("a\tb\nc\\d\"e")"#), ["a\tb", "c\\d\"e"]);
+    }
+
+    #[test]
+    fn long_bracket_strings_are_literal_text() {
+        assert_eq!(out("print([[hi]])"), ["hi"]);
+        // No escapes inside: a backslash, a quote and a lone bracket are text.
+        assert_eq!(out(r#"print([[a\nb "q" ]x]])"#), [r#"a\nb "q" ]x"#]);
+        assert_eq!(out("print([[]])"), [""]);
+    }
+
+    #[test]
+    fn a_long_string_skips_only_its_first_newline() {
+        assert_eq!(out("print([[\nhi]])"), ["hi"]);
+        assert_eq!(out("print([[a\nb]])"), ["a", "b"]);
+        assert_eq!(out("print([[\r\nhi]])"), ["hi"]);
+    }
+
+    #[test]
+    fn levelled_long_strings_close_at_their_level_only() {
+        assert_eq!(out("print([==[a]]b]==])"), ["a]]b"]);
+        assert_eq!(out("print([=[x]]y]=])"), ["x]]y"]);
+    }
+
+    #[test]
+    fn bracket_indexing_is_unchanged_beside_long_strings() {
+        assert_eq!(
+            out("local t = {10, 20} print(t[1], [[x]], t[2])"),
+            ["10\tx\t20"]
+        );
+    }
+
+    #[test]
+    fn hex_integer_literals() {
+        assert_eq!(out("print(0xff, 0xFF, 0X10)"), ["255\t255\t16"]);
+        assert_eq!(out("print(0xff + 1)"), ["256"]);
+    }
+
+    #[test]
+    fn hex_float_literals() {
+        assert_eq!(out("print(0x1.8p1, 0x1p4, 0x.8p1)"), ["3\t16\t1"]);
+        assert_eq!(out("print(0x1.8)"), ["1.5"]);
+    }
+
+    #[test]
+    fn decimal_escapes_are_one_byte_each() {
+        assert_eq!(out(r#"print("\065\066")"#), ["AB"]);
+        assert_eq!(out(r#"print("\65\066")"#), ["AB"]);
+        assert_eq!(out(r#"print("\7")"#), ["\u{7}"]);
+        assert_eq!(out(r#"print("\1234")"#), ["{4"]);
+        assert_eq!(out(r#"print("\195\169")"#), ["\u{e9}"]);
+    }
+
+    #[test]
+    fn decimal_escapes_mix_with_the_named_escapes() {
+        assert_eq!(out(r#"print("a\n\065")"#), ["a", "A"]);
+    }
+
+    #[test]
+    fn an_unterminated_long_string_is_an_error() {
+        for program in ["print([[hi]", "print([==[hi]]"] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Syntax { message, .. } if message == "unfinished long string"),
+                "unexpected error for {program}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn bad_hex_literals_are_malformed_numbers() {
+        for (program, near) in [
+            ("print(0x)", "0x"),
+            ("print(0xg)", "0xg"),
+            ("print(0x1p)", "0x1p"),
+            ("print(0x1p+)", "0x1p+"),
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Syntax { message, .. } if message == &format!("malformed number near '{near}'")),
+                "unexpected error for {program}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_decimal_escape_over_255_and_a_lone_high_byte_are_errors() {
+        let error = err(r#"print("\256")"#);
+        assert!(
+            matches!(&error, LuaError::Syntax { message, .. } if message == r"decimal escape '\256' is too large"),
+            "unexpected error: {error}"
+        );
+        let error = err(r#"print("\255")"#);
+        assert!(
+            matches!(&error, LuaError::Syntax { message, .. } if message == "string is not UTF-8"),
+            "unexpected error: {error}"
+        );
+        let error = err(r#"print("\65"#);
+        assert!(
+            matches!(&error, LuaError::Syntax { message, .. } if message == "unfinished string"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

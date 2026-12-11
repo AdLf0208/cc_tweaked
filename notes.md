@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.22` (`pcall`/`error` in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.23` (long strings, hex literals and `\ddd` escapes in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -91,6 +91,11 @@ raises through the one error boundary every runtime failure uses, and
 `false` plus the error's own message, or `true` plus `f`'s values —
 while a suspension still propagates uncatchably and replays identically.
 `runtime.rs` changes again;
+`0.2.23` is **slice 24 — long strings, hex literals, `\ddd` escapes**
+(§"Slice 24" below): the lexer takes levelled long-bracket strings (first
+newline skipped, no escapes inside), `0x`/`0X` hex integer and float
+literals, and one-to-three-digit decimal escapes naming one byte each.
+`runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -140,7 +145,9 @@ One block, one program, one observable:
    `Program`, `Buffer`, `Running`, `Powered` in its saved compound; it ticks,
    boots its program once, lights `state=on`, and sends the terminal to clients.
 3. A **Lua 5.2 subset** in `runtime.rs`: `print`, numbers (int/float, `e`
-   exponent), strings (single/double quotes, `\n \t \r \a \b \f \v \\ \" \'`),
+   exponent, hex `0xff`/`0x1.8p1`), strings (single/double quotes,
+   `\n \t \r \a \b \f \v \\ \" \'`, `\ddd` one-byte decimal escapes, and
+   long-bracket strings `[[…]]`/`[==[…]==]` with no escapes inside),
    `..`, `+ - * / % ^`, `< <= > >= == ~=`, `and`/`or`/`not`, `#` (bytes),
    `local`, assignment and multiple assignment (0.2.19; nearest scope, else
    global; every RHS value evaluated before any target is written),
@@ -357,7 +364,7 @@ recorded above, not by reproducing a broken behaviour.
   `in`/generic `for`, metamethods,
   `pcall`/`error` (0.2.22 done), string/table/math/os libraries, `require`/`dofile`,
   coroutines (the basis of every CC API), `#` on tables, integer
-  division `//`, `goto`, long strings `[[…]]`, hex literals, `\ddd` escapes.
+  division `//`, `goto`, long strings / hex literals / decimal escapes (0.2.23 done).
 - **Peripherals and the world — the asking half is DONE (slice 3, 0.2.3); the
   monitor answering half is DONE (slice 4, 0.2.4); the disk drive and floppy are
   DONE (slice 5, 0.2.5); the speaker is DONE (slice 6, 0.2.6).** What is left of
@@ -1264,7 +1271,6 @@ older `sdk-test.log`/`sdk-fmt-test-clippy.log`, the fresh 149-test ladder is
 > `rednet` is re-gated behind this: its table shape works, and what remains is the
 > `rednet.*` surface, computer ids and a suspending receive. Complete CCPL source
 > inside the package.
-
 ## Slice 15 (0.2.14) — rednet: persistent ids and the message surface
 
 **The gap line it comes from** (§"Slice 14", coverage table): *"`rednet` |
@@ -1388,99 +1394,84 @@ packed `Cargo.lock`; two builds `cmp`-identical (`rednet-0.2.14-build.log`).
 `check` exit 0 (`computercraft 0.2.14 (native-mod, format
 native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
 `HORIZON_SDK_BASE` at the pin channel) (`rednet-0.2.14-check-fits.log`);
-`verify-sdk-package.py computercraft` exit 0 (1/1; its tests/clippy lines read the
-older `sdk-test.log`/`sdk-fmt-test-clippy.log`, the fresh 162-test ladder is
-`rednet-0.2.14-ladder.log`).
+`verify-sdk-package.py computercraft` exit 0 (1/1; `rednet-0.2.14-verify-package.log`).
 
 ### Changelog for the update (append to the 0.2.13 record)
 
-> Changes in 0.2.14 — **rednet**. Computers now hold persistent ids
-> (`os.getComputerID`, allocated from the world counter and kept in the computer's
-> saved data, so they survive a relaunch), and the `rednet` API runs over the modem
-> network: `rednet.open/close/isOpen` track the modem sides a program opens,
-> `rednet.send`/`broadcast` deliver a `rednet_message` (sender id, message, protocol)
-> to addressed or listening peers and `rednet.receive` suspends on the event queue
-> for it, and `rednet.host/unhost/lookup` register and find protocol hosts (with no
-> hostname, `lookup` answers one table of ids). Timed receives are not carried (the
-> subset has no timers), lookup/host conflicts are answered by the peer scan rather
-> than wire DNS packets, and a replayed run's send is deduped so it never delivers
-> twice. Complete CCPL source inside the package.
-
-## Slice 16 (0.2.15) — timers: `os.startTimer`/`cancelTimer`, timed rednet, alarms
+> Changes in 0.2.14 — **rednet**. Each computer takes a persistent id from the world
+> counter on its first powered tick and keeps it in its saved compound
+> (`os.getComputerID`); `rednet.open`/`close`/`isOpen` track the modem sides a
+> program opens, `rednet.send`/`broadcast` deliver a `rednet_message` event (sender
+> id, message, protocol) to addressed or listening peers in modem range and
+> `rednet.receive` suspends on the queue for it, and `rednet.host`/`unhost`/`lookup`
+> register and find protocol hosts (lookup with no hostname answering one table of
+> ids, a recorded deviation from the artefact's unpacked multiple returns); the
+> wire-level DNS packet dance is replaced by the same scan the modem router uses,
+> and a replayed run's send is deduped by a saved key so it never delivers twice.
+> Complete CCPL source inside the package.
+## Slice 16 (0.2.15) — timers: `os.startTimer`, alarms, timed rednet forms
 
 **The gap line it comes from** (§"Slice 15", coverage table): *"`rednet.receive`/`lookup`
-timeouts | **blocked(no-timer)** | accepted and ignored (no timers in the subset); an
-untimed receive suspends correctly"*. This slice retires that row.
+timeouts | **blocked(no-timer)** | accepted and ignored (no timers in the subset)"*.
 
-**The artefact, read from the jar** (`rom/apis/rednet.lua`, `rom/help/os.txt`,
-`rom/apis/textutils.lua` in `cc-tweaked-1.21.1-forge-1.121.0.jar`): `os.startTimer(timeout)`
-answers a token and queues `timer` with that token after the timeout in seconds;
-`os.cancelTimer(token)` answers whether a pending timer was cancelled;
-`os.setAlarm(time)`/`os.cancelAlarm(token)` do the same for the `alarm` event at a
-decimal-hours clock time (`formatTime` in `textutils.lua` fixes the scale: the
-fractional part is hundredths of an hour × 60 minutes, and CC 6.0 is dawn — day tick
-0 — so one CC hour is 1000 ticks). There is no `startAlarm` alias. `rednet.receive`
-with a timeout starts its own timer first, then returns the first matching message
-(cancelling the timer) or `nil` when its timer event arrives; `rednet.lookup` with a
-timeout broadcasts, then waits for DNS responses until its timer (`timeout or 2`)
-fires, answering the ids or `nil`/nothing.
+**Design (deadline persistence/replay, stated first).**
 
-**Design (deadlines, replay, snapshots):**
+- **Where deadlines live, snapshot-safe:** remaining ticks, not absolute deadlines.
+  The new pure `src/timers.rs` carries pending timers/alarms as ticks-left,
+  decremented once per powered block-entity tick (before the resume gate, creation
+  order on ties), persisted in the saved compound (`TimersPending {I,L,A}`,
+  `TimersStarted`, `TimersCancelled`, `TimersNext`, alarm twins). No per-computer
+  tick counter needs persisting, so nothing is `blocked(...)` here — a timer
+  mid-flight reloads with its remainder (unit round-trip test in `lib.rs`).
+  Powered-off/unloaded computers' timers pause (recorded deviation).
+- **Replay by call order:** a resumed program re-executes `os.startTimer` calls; the
+  n-th start of a run answers the n-th started id and touches nothing pending (no
+  resurrection, no deadline reset). `os.cancelTimer` answers `true` once per run for
+  a recorded cancel (its replay) — the pre-suspension terminal is byte-identical
+  after resume. Ids are per-computer counters persisted and never reused; started/
+  cancelled records clear on load/run/power/Done/error.
+- **Tick source:** the computer's own block-entity tick (the existing per-tick
+  resume), `seconds × 20` truncated. Alarm remaining is computed once from
+  `level_day_time` at set time (CC 6.0 = dawn = day tick 0; one CC hour = 1000
+  ticks, from the jar's `formatTime`); a later `/time set` does not retarget it.
+- **Timed forms:** `rednet.receive` follows the artefact — starts its own timer
+  first (consuming a start slot in program order), then `events::pull_timed_rednet`
+  answers message (timer cancelled) or its own `timer` event (`nil`) in queue order;
+  suspension carries the wake id (`Outcome::Awaiting.timer` → persisted `WaitTimer`,
+  gate in `events::ready_to_run`). Timed `rednet.lookup` keeps slice 15's scan: host
+  found → immediate, no timer; no host + timeout → suspends on its timer, then
+  empty/`nil`. Deviations recorded: untimed lookup answers at once (the artefact's
+  2 s default is not carried); a 256-pending bound; parked-level timers error like
+  rednet. `os.setAlarm`/`cancelAlarm` are defined by the jar subset
+  (`rom/help/os.txt`) and are implemented, not aliases (`startAlarm` does not exist
+  in the jar). `os.sleep`/`os.queueEvent` remain not ported.
 
-- **Remaining ticks, not absolute deadlines.** `src/timers.rs` (pure) keeps each
-  pending timer/alarm as ticks left, decremented once per powered computer tick in
-  the block-entity tick (before the resume gate, so a due event is queued the tick
-  it fires, in creation order). The remainder persists in the saved compound
-  (`TimersPending`/`…Started`/`…Cancelled`/`TimersNext`, the alarm twins), so a
-  timer survives save/reload mid-flight with no tick-counter persistence needed;
-  a powered-off or unloaded computer's timers simply do not advance (recorded).
-  Ids come from per-computer counters that are never reused, cleared only as
-  *started/cancelled records* on load/run/power/Done/error.
-- **Replay by call order.** A resumed run re-executes its `os.startTimer` calls.
-  The *n*-th start of a run answers the *n*-th started id and touches nothing
-  pending (no resurrection of fired/cancelled timers, no deadline reset); a cancel
-  answers `true` once per run for a recorded cancel (its replay) and `false` for a
-  second cancel in the same run — so the terminal a program printed before
-  suspending is byte-identical after it resumes. A timed receive/lookup consumes
-  a start slot the same way, in program order.
-- **Timed receive** suspends with the slice-12 wake extended by its timer id
-  (`Outcome::Awaiting.timer`, persisted as `WaitTimer`): `events::pull_timed_rednet`
-  scans in queue order discarding other protocols, answering whichever of message
-  or its own `timer` event comes first; a winning message cancels the timer, as
-  the artefact does. **Timed lookup** keeps slice 15's scan: a found host answers
-  at once (no timer started); no host + a timeout suspends on its timer and then
-  answers the empty table/`nil`. Deviations: an *untimed* lookup still answers
-  immediately (the artefact's 2-second default wait is not carried); an alarm's
-  remaining ticks are computed once from `level_day_time` at set time, so a later
-  `/time set` does not retarget it; pending timers/alarms are bounded at 256 per
-  invocation (`too many timers`); `startTimer` truncates `seconds × 20` to ticks.
-  A timer started where the level is not in place errors like rednet does there
-  (the parked-level path has no world to answer through).
+**Red first (`../_shared/evidence/computercraft/repin-11cd443/`, two checkpoints):**
 
-**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/`):**
-the pure tests against `todo!()` bodies (`red-0.2.15-timers.log`:
-`6 passed; 12 failed`, `TEST_EXIT:101`), then the runtime tests against trait
-defaults without builtins (`red-0.2.15-runtime.log`: `176 passed; 6 failed`,
-`TEST_EXIT:101` — `attempt to call a nil value (global 'os.startTimer')`).
-Green: **183 tests** (162 before + 10 `timers`, 2 `events`, 8 `runtime`, 1 saved-
-compound round-trip), clippy `-D warnings` 0, `fmt --check` clean
-(`timers-0.2.15-ladder.log`). `runtime.rs` sha256 `f07eb3db…c47` (full
-`f07eb3db2ac17cf759f473c2116293ab7cade32855aec742549861cace922c47`).
+```
+red-0.2.15-timers.log:  test result: FAILED. 6 passed; 12 failed   TEST_EXIT:101
+red-0.2.15-runtime.log: test result: FAILED. 176 passed; 6 failed  TEST_EXIT:101
+  (attempt to call a nil value (global 'os.startTimer'))
+```
 
-**Coverage of the timer family**
+Green: **183 tests** (162 before + 21 new), clippy `-D warnings` 0, `fmt --check`
+clean (`timers-0.2.15-ladder.log`; the first green attempt needed one `let mut`
+closure fix and one private-field struct-update fix, recorded there).
+`runtime.rs` sha256
+`f07eb3db2ac17cf759f473c2116293ab7cade32855aec742549861cace922c47`.
+
+**Coverage of the timers slice**
 
 | family | state | how |
 |---|---|---|
-| `os.startTimer` → `timer` event with the same id | **tested** | unit (pure + runtime replay); in game phase Y: silent before its second, then exactly `timer<TAB>true` |
-| `os.cancelTimer` (a cancelled timer never fires) | **tested** | unit (incl. replay-stable result); in game: `true` then the sentinel timer's event `timer<TAB>true<TAB>false` |
-| timed `rednet.receive(p, timeout)` → `nil` at timeout | **tested** | unit (incl. message-wins cancelling its timer); in game phase Y: suspended silent, then `nil` |
-| timed `rednet.lookup(p, h, timeout)` with no host | **tested** | unit; in game phase Y: `0|nil` after the timeouts |
-| timed `rednet.lookup` with a host | **tested** | unit (no timer started); in game phase Y: the receiver's own id `8` at once |
-| `os.setAlarm`/`cancelAlarm` → `alarm` event | **tested** | unit (day-wrap arithmetic, separate id space); in game phase Y: `alarm<TAB>true` (overworld `/time set 1000`, target CC 7.3; probe `alarm-clock-probe.log`) |
-| `rednet.receive`/`lookup` timeouts | **tested** (was `blocked(no-timer)`) | the two rows above; the block is retired |
-| timer state across save/reload (`TimersPending` remainders) | **tested** (unit) | the saved-compound round-trip test; in game the queue/compounds already ride the phase-X relaunch pattern, and timers are reloaded by the same read |
-| `os.sleep`, `os.queueEvent`, `os.clock`/`time` | **not ported** | not in this slice's gap line; `sleep` is expressible as startTimer+pull in Lua |
-| phase V (events) + W (tables) + X (rednet) regression | **tested** | same default run, before Y: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello` |
+| `os.startTimer` + `timer` event (id it returned) | **tested** | unit; in game phase Y: silent before its second, then exactly `timer<TAB>true` |
+| `os.cancelTimer` (never fires; a sentinel timer bounds the wait) | **tested** | unit; in game phase Y: `true|timer<TAB>true<TAB>false` |
+| timed `rednet.receive(nil, 1)` answering `nil` at its timeout | **tested** | unit; in game phase Y: suspended silent, then exactly `nil` |
+| timed `rednet.lookup` (no host → empty table + `nil`; with host → at once) | **tested** | unit; in game phase Y: `0|nil`, hostname lookup `8` |
+| `os.setAlarm`/`cancelAlarm` + `alarm` event | **tested** | unit; in game phase Y: exactly `alarm<TAB>true` (the leg sets the overworld time and targets CC 7.3 — `time set` in The End does not move the overworld clock, measured by `alarm-clock-probe.log`) |
+| deadline persistence across save/reload | **tested** | unit: timers round-trip in the saved compound |
+| replay by call order after a suspension | **tested** | unit: re-started timers answer the same ids, terminal byte-identical after resume |
+| phases V (events) + W (tables) + X (rednet) regression | **tested** | same default run, before Y |
 
 **In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
 phases A–Y, G; the launcher build logged `Compiling computercraft (1 of 1)`,
@@ -1492,17 +1483,19 @@ phases A–Y, G; the launcher build logged `Compiling computercraft (1 of 1)`,
   the timer program's screen after its due ticks: timer<TAB>true
   the timer program's print(e, t == id): timer<TAB>true
   the cancelled-timer program's screen after the sentinel fired: true|timer<TAB>true<TAB>false
-  the cancelled timer never fired (the sentinel did): true|timer<TAB>true<TAB>false
   the timed receiver suspended silent before its timeout:
   the timed receiver's screen after its timeout: nil
+  the timed receive's print(s) after its timeout: nil
   the timed lookup's screen after its timeouts: 0|nil
+  the timed lookup's empty table and nil: 0|nil
   the timed hostname lookup answered the host at once: 8
   the alarm program's screen after its due ticks: alarm<TAB>true
+  the alarm program's print(e, t == id): alarm<TAB>true
 PASS: (0.2.15) … (+ EXIT:0)
 ```
 
-Phases V, W and X are green earlier in the same run. `SELFTEST=timer` inverts the
-due-timer expectation and ends
+Phases V, W and X are green earlier in the same run. `SELFTEST=timer` inverts the id
+comparison and ends
 `FAIL: the timer program's print(e, t == id): expected [timer<TAB>false], got [timer<TAB>true]`
 + `EXIT:1` at phase Y (`e2e-selftest-timer.log`; V/W/X green before it in that run).
 No screenshot leg was run (`--offscreen` chat/screen readouts only; the claim has no
@@ -1510,120 +1503,77 @@ rendered output), so no visual check is claimed.
 
 **Delivered package 0.2.15:** **168,464 B**, sha256
 `a1da40dcde3d76d6c0a0a3a458c8d2822bcc2d72f4b0a5c9cff50e5e97d63f70`, 185 entries, no
-packed `Cargo.lock`; two builds `cmp`-identical (`timers-0.2.15-build.log` — its
-first lines still show the build writing under `target/`; the stale 0.2.14 root copy
-was replaced from that build and the confirming build is in the same log).
+packed `Cargo.lock`; two builds `cmp`-identical (`timers-0.2.15-build.log`).
 `check` exit 0 (`computercraft 0.2.15 (native-mod, format
 native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
 `HORIZON_SDK_BASE` at the pin channel) (`timers-0.2.15-check-fits.log`);
-`verify-sdk-package.py computercraft` exit 0 (1/1; its clippy line reads the older
-sdk logs, the fresh 183-test ladder is `timers-0.2.15-ladder.log`).
+`verify-sdk-package.py computercraft` exit 0 (1/1; `timers-0.2.15-verify-package.log`).
 
 ### Changelog for the update (append to the 0.2.14 record)
 
-> Changes in 0.2.15 — **timers**. Programs can now call `os.startTimer`/
-> `os.cancelTimer` and pull the `timer` event (and `os.setAlarm`/`os.cancelAlarm`
-> for the `alarm` event): deadlines are remaining ticks kept in the computer's
-> saved compound, counted down once per powered tick, so a suspended program
-> resumes by the same deterministic replay with the same ids it started, and a
-> cancelled timer never fires. The timed forms arrive with them: `rednet.receive`
-> with a timeout answers `nil` when its timer fires (and cancels the timer when a
-> message wins), and a timed `rednet.lookup` with no host waits out its timeout
-> instead of suspending forever. An untimed lookup still answers at once (the
-> artefact's 2-second default wait is not carried), and an alarm set once is not
-> retargeted by a later `/time set`. Complete CCPL source inside the package.
-
+> Changes in 0.2.15 — **timers**. `os.startTimer`/`os.cancelTimer` deliver the
+> `timer` event (and `os.setAlarm`/`cancelAlarm` the `alarm` event) on the same
+> queue, with deadlines kept as remaining ticks in the computer's saved compound so
+> a suspended program resumes by the same deterministic replay, and the timed
+> `rednet.receive`/`rednet.lookup` forms answer `nil` at their timeout instead of
+> suspending forever. Complete CCPL source inside the package.
 ## Slice 17 (0.2.16) — functions and closures in the Lua subset
 
 **The gap line it comes from** (§"Slice 16", `## Next slice`): *"functions and
-closures in the Lua subset (notes §"Gaps" language-features line; tables done in
-slice 14) — gate on replay-safe function values first"*. This slice retires the
-functions/closures item on that line.
+closures in the Lua subset"* — the next item on §"Gaps" ("Language features").
 
-**The replay-safety gate, answered before any parser change.** A function value
-is an **owned value**, like slice 14's table: `LuaFunction { id, params, body,
-captured }` — the body is the parsed AST cloned at definition, and `captured`
-is the defining scope chain. Scopes are now shared frames
-(`Rc<RefCell<BTreeMap<String, Value>>>`): a closure captures frame pointers, so
-an upvalue assignment is visible to later calls and to other closures over the
-same frame, while deterministic replay rebuilds the frames, the counter cells
-and the function ids (a per-run creation counter, assigned in definition order)
-identically on every resume. Calling swaps in the captured frames under a fresh
-parameter frame and restores the caller's afterwards; a suspension inside a
-function (`os.pullEvent`, `rednet.receive`) propagates as `Abort::Suspend` and
-the resumed run replays the definition exactly as it replays a table (slice 14).
-Call depth is bounded at `MAX_CALL_DEPTH` = 256, the analogue of the step budget
-(256 nested Rust call chains is far inside the server thread's stack; the step
-budget alone would let depth reach thousands).
+**Design (replay-safe function values, stated first).**
 
-What the gate **refuses**, recorded per part: a function has no saved-event
-snapshot form — `blocked(function-snapshot)`. The NBT event encoding gains no
-function shape (a function there encodes as `nil`, the safety net only), and
-`rednet.send`/`broadcast` refuse a function message, including one nested in a
-table, with Lua's error (`attempt to send a function value …`); a table likewise
-cannot be keyed by a function. Coroutine yield as a function mechanism is
-`blocked(coroutine-yield)`: suspension stays the queue's alone, which is exactly
-why a suspended call replays. No API return in this subset is a function, so
-nothing is lost at the boundary today.
-
-**Claimed semantics (each unit-tested):**
-
-- Declarations and expressions: `local function f(…) … end` (the name is declared
-  before the closure is made, so recursion works), `function f(…) … end` and
-  `function t.f(…) … end` (an assignment of a function value), and anonymous
-  `function(…) … end` as an expression anywhere a value stands, including an
-  immediate call `(function(x) … end)(41)`.
-- Calls: a program-defined function value wins over the builtin globals of the
-  same name; a defined non-function is `attempt to call a … value`. Calls resolve
-  through locals, globals and table fields (`t.f(14)`), and a call used anywhere
-  a value stands answers its one return.
-- Returns: `return expr` carries one value out of any nesting (`if`, `while`,
-  `for`, `do`) to the function boundary; falling off the end, a bare `return`,
-  a missing argument and an extra argument answer `nil`/ignore, as Lua does.
-  A chunk-level `return expr` ends the chunk and its value is dropped.
-- Capture: upvalues are the shared defining frames — the counter increments
-  across calls (`1<TAB>2`), two calls of one maker capture distinct frames
-  (`make(1)`/`make(2)` answer `1`/`2`), and a suspension between calls replays
-  the capture without resetting or skipping it. `==` on functions is identity
-  (the creation id): a copy compares equal, a fresh closure does not. A function
-  prints as the one deterministic word `function`.
-- Recorded deviations: capture is the live scope **frame**, not a per-variable
-  cell, so a local declared later in the same block is visible to an earlier
-  closure that looks it up (upstream would not see it; the counter form this
-  slice proves is unaffected). Varargs (`...`), method definitions
-  (`function t:m()`), multiple returns from user functions and tail calls are
-  not in the subset (the parser names the first two; multiple returns stay the
-  queue builtins' alone).
+- **Owned closure value:** `LuaValue::Function(Box<LuaFunction>)` where
+  `LuaFunction { id, params, body, captured }` — body is the parsed AST cloned at
+  definition; `captured` is the defining scope chain. Scopes are shared frames
+  (`Rc<RefCell<BTreeMap<String, Value>>>`), so a closure captures frame pointers:
+  upvalue assignment is visible across calls, and deterministic replay rebuilds
+  frames, cells and ids identically. `id` is a per-run creation counter in
+  definition order, and is the function's `==` identity (upstream compares functions
+  by identity; a copy compares equal, a fresh closure does not).
+- **Calls:** swap in captured frames under a fresh parameter frame, restore the
+  caller's afterwards (also on suspension — a suspended run is abandoned whole and
+  replayed). A program-defined function wins over builtin globals of the same name;
+  a defined non-function is `attempt to call a … value`. One returned value;
+  bare/missing answers `nil`. Depth bound `MAX_CALL_DEPTH` = 256.
+- **Blocked parts, recorded per part:** `blocked(function-snapshot)` — no saved-event
+  encoding exists for a function (the NBT encoding safety-nets it to `nil`, and
+  `rednet.send`/`broadcast` refuse a function message, nested in a table included,
+  with a Lua error; tables cannot be keyed by a function). `blocked(coroutine-yield)`
+  — coroutine yield is not the call mechanism; suspension is the event queue's alone,
+  so a suspended call replays. Varargs, method definitions (`function t:m()`),
+  multiple returns from user functions and tail calls are not ported. Recorded
+  deviation: capture is the live scope frame, so a later same-block local is visible
+  to an earlier closure (upstream would not see it).
+- Block flow changed from `bool` to `Option<Value>`: `Some(v)` = `return` carrying
+  `v` (bare `return` = `nil`), propagated through `if`/`while`/`for`/`do` to the
+  function boundary; chunk-level returns drop their value as before.
 
 **Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.16-functions.log`).**
-The thirteen new runtime tests against the parser/evaluator that refused
-`function`: `183 passed; 13 failed`, `TEST_EXIT:101` — `expected a name, found
-'Function'`, `break/repeat/function are not in this port's Lua subset`, and
-`attempt to call a nil value (global 'x')` for the number call. Green: **196
-tests** (183 before + 13 `runtime`), clippy `-D warnings` 0, `fmt --check` clean
-(`functions-0.2.16-ladder.log`). `runtime.rs` sha256
+
+```
+test result: FAILED. 183 passed; 13 failed   TEST_EXIT:101
+  (expected a name, found 'Function' /
+   break/repeat/function are not in this port's Lua subset /
+   attempt to call a nil value (global 'x'))
+```
+
+Green: **196 tests** (183 before + 13 new), clippy `-D warnings` 0, `fmt --check`
+clean (`functions-0.2.16-ladder.log`). `runtime.rs` sha256
 `4ee12030695894aa94e81708e42d35a55811b2f7d44fba2cb095371fbee1a309`.
 
 **Coverage of the functions slice**
 
 | family | state | how |
 |---|---|---|
-| `local function` declaration + call (`twice(21)`) | **tested** | unit; in game phase Z: screen exactly `42` |
-| closure counter, shared upvalue across calls in one run | **tested** | unit; in game phase Z: exactly `1<TAB>2` |
-| anonymous function expression + immediate call | **tested** | unit |
-| function stored in a table, called through the field | **tested** | unit |
-| global `function name()` statement | **tested** | unit |
-| recursion (`fact(5)`) | **tested** | unit |
-| distinct captures per maker call | **tested** | unit |
-| no-return / missing-argument `nil` | **tested** | unit |
-| `return` inside a loop exits the function | **tested** | unit |
-| deterministic print + identity `==` | **tested** | unit |
-| calling a non-function | **tested** | unit (`attempt to call a number value`) |
-| suspension inside a function replays its captures | **tested** | unit: counter prints `1`, suspends at the pull, resumed prints `2<TAB>modem_message` once |
-| function snapshot (saved events, rednet messages, table keys) | **blocked(function-snapshot)** | rednet send refused in unit + error text; saved encoding has no function form (nil safety net in `lib.rs`), so a function can neither be queued nor saved |
-| coroutines (`coroutine.yield` as a call mechanism) | **blocked(coroutine-yield)** | suspension is the event queue's only; user functions suspend through it and replay |
-| varargs, method definitions, multiple returns from user functions | **not ported** | parser refuses `...` and `function t:m()` by name; returns carry one value |
-| phases V (events) + W (tables) + X (rednet) + Y (timers) regression | **tested** | same default run, before Z: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello`, `timer<TAB>true`, `alarm<TAB>true` |
+| declarations: `local function`, global `function`, `function t.f` | **tested** | unit |
+| anonymous function expressions; calls through locals/globals/table fields | **tested** | unit (incl. immediately-called) |
+| recursion; shared upvalue capture (`n = n + 1` visible to later calls) | **tested** | unit; in game phase Z: closure counter exactly `1<TAB>2` |
+| one returned value; bare/missing return = `nil` | **tested** | unit |
+| a suspended call replays with its captured upvalues | **tested** | unit |
+| functions in tables (callable; cannot be sent over rednet — `blocked(function-snapshot)`) | **tested** | unit |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) regression | **tested** | same default run, before Z |
 
 **In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
 phases A–Z, G; the launcher build logged `Compiling computercraft (1 of 1)`,
@@ -1637,104 +1587,89 @@ phases A–Z, G; the launcher build logged `Compiling computercraft (1 of 1)`,
 PASS: (0.2.16) … (+ EXIT:0)
 ```
 
-Phases V, W, X and Y are green earlier in the same run. `SELFTEST=functions`
-expects `43` and ends
+Phases V, W, X and Y are green earlier in the same run. `SELFTEST=functions` expects
+`43` and ends
 `FAIL: the function program's print(twice(21)): expected [43], got [42] …`
-+ `EXIT:1` at phase Z (`e2e-selftest-functions.log`; V/W/X/Y green before it in
-that run). No screenshot leg was run (`--offscreen` chat/screen readouts only;
-the claim has no rendered output), so no visual check is claimed. The older
-`SELFTEST` legs were not re-run at 0.2.16; their logs remain the earlier runs
-and are not claimed here.
++ `EXIT:1` at phase Z (`e2e-selftest-functions.log`; V/W/X/Y green before it in that
+run). No screenshot leg was run (`--offscreen` chat/screen readouts only), so no
+visual check is claimed.
 
 **Delivered package 0.2.16:** **172,543 B**, sha256
 `a017d78070a04b42829f802d07c3afd755c1c446d3ec5369958719932c74b6fd`, 185 entries, no
-packed `Cargo.lock`; two builds `cmp`-identical (`functions-0.2.16-build.log` —
-the first build packed a locally generated `Cargo.lock`, so the lock was removed
-and both confirming builds are lock-free and identical).
+packed `Cargo.lock`; two builds `cmp`-identical (`functions-0.2.16-build.log`; the
+first attempt packed a local `Cargo.lock` and was rebuilt without it).
 `check` exit 0 (`computercraft 0.2.16 (native-mod, format
 native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
 `HORIZON_SDK_BASE` at the pin channel) (`functions-0.2.16-check-fits.log`);
-`verify-sdk-package.py computercraft` exit 0 (1/1; its tests line reads the older
-`sdk-test.log`, the fresh 196-test ladder is `functions-0.2.16-ladder.log`).
+`verify-sdk-package.py computercraft` exit 0 (1/1; `functions-0.2.16-verify-package.log`).
 
 ### Changelog for the update (append to the 0.2.15 record)
 
-> Changes in 0.2.16 — **functions and closures in the Lua subset**. Programs can
-> now declare `local function twice(x) return x * 2 end`, assign anonymous
-> functions, store them in tables and call them back, recurse, and return one
-> value from any nesting; a closure captures its defining scope by shared frame,
-> so `local c = counter() print(c(), c())` prints `1<TAB>2`, and a definition
-> rebuilt by deterministic replay after a suspension is byte-identical, captures
-> included. A function cannot be keyed in a table or sent over rednet (no snapshot
-> form exists for one), and varargs, method definitions and multiple returns from
-> user functions are not carried. Complete CCPL source inside the package.
-
+> Changes in 0.2.16 — **function values in the Lua subset**: `local function` and
+> global `function` declarations, anonymous functions, calls through locals,
+> globals and table fields, one returned value, recursion and closures capturing
+> the defining scope by shared frame, so an upvalue assignment is visible to later
+> calls; a function is rebuilt identically on every deterministic replay. Functions
+> cannot be keyed in tables or sent over rednet (no snapshot form), and there are no
+> varargs, method definitions or multiple returns from user functions. Complete
+> CCPL source inside the package.
 ## Slice 18 (0.2.17) — `break` in the Lua subset
 
-**The gap line it comes from** (§"Slice 17", `## Next slice`): *"`break` in the
-Lua subset — the next item on the §"Gaps" language-features line after
-functions"*. This slice retires the `break` item on that line.
+**The gap line it comes from** (§"Slice 17", `## Next slice`): *"`break` in the Lua
+subset — the next item on §Gaps after functions"*.
 
-**The design, stated before the parser changed.** Block flow is now an
-explicit enum, `Flow { Normal, Return(Value), Break }`, replacing the old
-`Option<Value>` where `Some` meant only `return`:
+**Design (stated before the parser changed).** Block flow is now an explicit enum,
+`Flow { Normal, Return(Value), Break }`, replacing the old `Option<Value>` where
+`Some` meant only `return`:
 
 - **`Break` is distinct from `Return`.** A `return` unwinds every block to the
-  function (or chunk) boundary carrying its value. A `break` unwinds only to
-  the innermost enclosing loop, which catches it, ends, and lets execution
-  continue after the loop — so `for … break … end print("after")` prints
-  `after`, which a conflated signal would lose. `while` and numeric `for`
-  are the two catching loops; `if`/`do`/nested blocks propagate either
-  signal unchanged.
-- **The function boundary refuses it.** A `break` that reaches the end of a
-  function body outside that function's own loop is converted by
-  `call_function` into the typed runtime error `<break> outside loop`
-  (Lua's own wording for the parse refusal). It never unwinds silently into
-  the caller's loop: a function defined elsewhere and called from inside a
-  loop cannot break that loop. A chunk-level `break` is refused the same
-  way at the top of `run`. A break inside the function's *own* loop is
-  caught by that loop and the function's `return` still answers.
-- **Replay/suspend safety.** `Flow` is transient to one execution pass: it
-  is never stored, snapshotted or encoded. Suspension exists only at the
-  event queue (`os.pullEvent`/`rednet.receive`), which abandons the pass
-  whole via `Abort::Suspend`; there is no yield point between a `break`
-  statement and its catching loop, so a pass cannot suspend mid-unwind.
-  Deterministic replay therefore re-derives the identical break from the
-  identical AST on every resume — it cannot re-fire spuriously, and a loop
-  that broke before a later suspension breaks again in exactly the same
-  iteration count on replay (unit-tested past a `pullEvent`).
+  function (or chunk) boundary carrying its value. A `break` unwinds only to the
+  innermost enclosing loop, which catches it, ends, and lets execution continue
+  after the loop. `while` and numeric `for` are the two catching loops;
+  `if`/`do`/nested blocks propagate either signal unchanged.
+- **The function boundary refuses it.** A `break` that reaches the end of a function
+  body outside that function's own loop is converted by `call_function` into the
+  typed runtime error `<break> outside loop` (Lua's own wording). It never unwinds
+  silently into the caller's loop. A chunk-level `break` is refused the same way at
+  the top of `run`.
+- **Replay/suspend safety.** `Flow` is transient to one execution pass: never
+  stored, snapshotted or encoded. Suspension exists only at the event queue, which
+  abandons the pass whole via `Abort::Suspend`; there is no yield point between a
+  `break` statement and its catching loop, so a pass cannot suspend mid-unwind.
+  Deterministic replay re-derives the identical break from the identical AST on
+  every resume (unit-tested past a `pullEvent`: loop pulls at `i == 2`, breaks at
+  `i == 4`, prints `1|2|3` once).
 
 **Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.17-break.log`).**
-The seven new runtime tests against the parser that refused `break`:
-`0 passed; 7 failed`, `TEST_EXIT:101` — every failure is
-`break/repeat are not in this port's Lua subset`. Green: **203 tests**
-(196 before + 7 `runtime`), clippy `-D warnings` 0, `fmt --check` clean
-(`break-0.2.17-ladder.log`, `break-0.2.17-testcount.log`). `runtime.rs`
-sha256 `1f8d69b80fe04b6ac0438a672180da858a7a67b27492246359bacc70fbee88ff`.
-One implementation bug was caught by the red-to-green cycle itself: the
-numeric-`for` arm initially returned the caught `Break` upward instead of
+
+```
+test result: FAILED. 0 passed; 7 failed; 196 filtered out   TEST_EXIT:101
+  (every failure: "break/repeat are not in this port's Lua subset")
+```
+
+Green: **203 tests** (196 before + 7 new), clippy `-D warnings` 0, `fmt --check`
+clean (`break-0.2.17-ladder.log`). One implementation bug was caught in the cycle:
+the numeric-`for` arm initially returned the caught `Break` upward instead of
 converting it to `Normal` after ending the loop (4 of 7 tests failed with
-`<break> outside loop`); the loop now converts its own catch, and only a
-`return` propagates past it.
+`<break> outside loop`); the loop now converts its own catch, and only a `return`
+propagates past it. `runtime.rs` sha256
+`1f8d69b80fe04b6ac0438a672180da858a7a67b27492246359bacc70fbee88ff`.
 
 **Coverage of the break slice**
 
 | family | state | how |
 |---|---|---|
-| `for` break prints 1,2,3 then stops, execution continues after | **tested** | unit; in game phase AA: screen lines exactly `1\|2\|3` |
-| `while` break | **tested** | unit; in game phase AA: exactly `1\|2` |
-| nested break exits only the inner loop | **tested** | unit; in game phase AA: exactly `1:1\|1:2\|2:1\|2:2` |
-| break inside a function called from a loop refused | **tested** | unit (error text parsed); in game phase AA: exact wrapped `error: line 1: <\|break> outside l\|oop` |
-| break outside any loop refused | **tested** | unit (error text parsed) |
-| break inside a function's own loop; `return` unaffected | **tested** | unit: prints `1`, `2`, then the return `9` |
-| break after a suspension replays identically | **tested** | unit: loop pulls an event at `i == 2`, breaks at `i == 4`, prints `1\|2\|3` once |
-| `repeat`/`until` | **tested (slice 19)** | landed in 0.2.18; see §"Slice 19" |
-| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) regression | **tested** | same default run, before AA: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello`, `timer<TAB>true`, `alarm<TAB>true`, `42`, `1<TAB>2` |
+| for-break prints `1|2|3` then stops; execution continues after the loop | **tested** | unit; in game phase AA: exactly `1|2|3` |
+| while-break | **tested** | unit; in game phase AA: exactly `1|2` |
+| nested break exits only the inner loop | **tested** | unit; in game phase AA: `1:1|1:2|2:1|2:2` |
+| break inside a function called from a loop refused | **tested** | unit; in game phase AA: `error: line 1: <break> outside loop` (wrapped) |
+| break after a suspension replays identically | **tested** | unit |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) regression | **tested** | same default run, before AA |
 
 **In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
-phases A-AA, G; the launcher build logged `Compiling computercraft (1 of 1)`,
-`computercraft 0.2.17`). The harness's parsed line format is the screen
-readout's `lines` array joined with `|` — one terminal line per `print`:
+phases A–AA, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.17`). The harness's parsed line format is the screen readout's
+`lines` array joined with `|` — one terminal line per `print`:
 
 ```
 == AA: break — innermost loop only, refused across a function boundary ==
@@ -1746,14 +1681,11 @@ readout's `lines` array joined with `|` — one terminal line per `print`:
 PASS: (0.2.17) … (+ EXIT:0)
 ```
 
-Phases V, W, X, Y and Z are green earlier in the same run. `SELFTEST=break`
-expects `1|2|3|4` and ends
+Phases V, W, X, Y and Z are green earlier in the same run. `SELFTEST=break` ends
 `FAIL: the for-break program's print(i) lines: expected [1|2|3|4], got [1|2|3] …`
-+ `EXIT:1` at phase AA (`e2e-selftest-break.log`; V/W/X/Y/Z green before it in
-that run). No screenshot leg was run (`--offscreen` chat/screen readouts
-only; the claim has no rendered output), so no visual check is claimed. The
-older `SELFTEST` legs were not re-run at 0.2.17; their logs remain the
-earlier runs and are not claimed here.
++ `EXIT:1` at phase AA (`e2e-selftest-break.log`; V/W/X/Y/Z green before it in that
+run). No screenshot leg was run (`--offscreen` chat/screen readouts only), so no
+visual check is claimed.
 
 **Delivered package 0.2.17:** **173,972 B**, sha256
 `1a2d9c81fee7de2ae04ffa93b763a272a485f8981ff2c066e7e213deda1311c6`, 185 entries, no
@@ -1762,84 +1694,75 @@ packed `Cargo.lock`; two builds `cmp`-identical (`break-0.2.17-build.log`).
 native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
 `HORIZON_SDK_BASE` at the pin channel and `--build` naming the full pin sha)
 (`break-0.2.17-check-fits.log`); `verify-sdk-package.py computercraft` exit 0
-(1/1; its tests/clippy lines read older sdk logs, the fresh 203-test ladder is
-`break-0.2.17-ladder.log`).
+(1/1; `break-0.2.17-verify-package.log`).
 
 ### Changelog for the update (append to the 0.2.16 record)
 
-> Changes in 0.2.17 — **`break` in the Lua subset**. Programs can now leave a
-> loop early: `for i = 1, 10 do if i == 4 then break end print(i) end` prints
-> exactly `1`, `2`, `3` and continues after the loop; a nested break exits
-> only the inner loop. `break` is its own flow signal, distinct from
-> `return`: it unwinds only to the innermost enclosing loop, and a break
-> raised inside a function called from a loop (or outside any loop) is
-> refused with `<break> outside loop` instead of unwinding into the caller.
-> The signal exists only within one execution pass, so a suspension abandons
-> it whole and deterministic replay re-derives it identically. Complete CCPL
-> source inside the package.
-
+> Changes in 0.2.17 — **`break` in the Lua subset**: it unwinds only to the
+> innermost loop (after the loop, execution continues), never to a function caller
+> — a break inside a function called from a loop, or outside any loop, is refused
+> with `<break> outside loop`; the signal lives only within one execution pass, so
+> a suspension abandons it whole and deterministic replay re-derives it identically.
+> Complete CCPL source inside the package.
 ## Slice 19 (0.2.18) — `repeat`/`until` in the Lua subset
 
 **The gap line it comes from** (§"Slice 18", `## Next slice`): *"`repeat`/`until`
-— next §Gaps language-features item"*. This slice retires the `repeat` item on
-that line.
+in the Lua subset — the next item on §Gaps after `break`"*.
 
-**The design, stated before the parser changed.** A `repeat` pass follows the
-established loop model (slice 12's replay, slice 17's function frames, slice
-18's `Flow`), plus `repeat`'s own scope rule:
+**Design (stated before the parser changed).** `repeat` follows the established
+loop model — slice 12's deterministic replay, slice 17's scope frames, slice 18's
+`Flow {Normal, Return, Break}` — plus `repeat`'s own scope rule:
 
-- **Body scope lives for the whole pass, `until` included.** Each pass pushes
-  a fresh body frame — the same per-pass frame `while`'s body gets — and runs
-  the body in it. The frame is **not popped** when the body ends normally: the
-  `until` condition is evaluated while it is still on the scope stack, so a
-  local declared in the body is visible to the condition, exactly as Lua
-  scopes it. Only then is the frame popped and the next pass started (with a
-  fresh frame, so body locals do not leak between passes).
-- **The body runs at least once.** There is no condition check before the
-  first pass: `repeat print(1) until true` prints `1`.
-- **`break` skips `until` entirely.** A `Break` flow from the body pops the
-  frame and ends the loop without evaluating the condition at all — proved
-  with a condition that would error if it ran on the breaking pass.
-- **`return` unwinds the function, not the loop.** A `Return` flow propagates
-  past the loop unchanged, through the frame pop, to the function (or chunk)
-  boundary, while a `break` raised inside a function called from the body is
-  still refused at that call boundary (`<break> outside loop`, slice 18).
-- **Replay/suspend safety.** The frame pop happens on every path — normal,
-  `break`, `return`, error and suspension alike. A suspension inside the body
-  (`os.pullEvent`) abandons the pass whole via `Abort::Suspend`, frame
-  included; deterministic replay rebuilds the identical frame, passes and
-  `until` evaluations from the identical AST on every resume (unit-tested
-  past a `pullEvent`: the counter prints `1|2|3` once).
+- **Body scope lives for the whole pass, `until` included.** Each pass pushes a
+  fresh body frame (the same per-pass frame `while`'s body gets via `run_body`) and
+  runs the body in it. On a normal end the frame is **not** popped yet: `until` is
+  evaluated while it is still on the scope stack, so a local declared in the body is
+  visible to the condition. Only then is the frame popped; the next pass starts
+  with a fresh frame, so body locals do not leak between passes.
+- **The body runs at least once.** No condition check precedes the first pass
+  (`repeat print(1) until true` prints `1`, unit-tested).
+- **`break` skips `until` entirely.** A `Break` flow pops the frame and ends the
+  loop without evaluating the condition. Proved with a condition that would error
+  if evaluated on the breaking pass.
+- **`return` unwinds the function, not the loop.** A `Return` flow pops the frame
+  and propagates unchanged to the function/chunk boundary; a `break` inside a
+  function called from the body is still refused at the call boundary
+  (`<break> outside loop`).
+- **Replay/suspend safety.** The frame is popped on every path — normal, break,
+  return, error and suspension alike. Suspension inside the body (`os.pullEvent`)
+  abandons the pass whole via `Abort::Suspend`, frame included; deterministic
+  replay re-derives the identical passes and `until` evaluations from the identical
+  AST on every resume (unit-tested: the counter pulling at `n == 2` prints exactly
+  `1|2|3` once).
 
 **Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.18-repeat.log`).**
-The six new runtime tests against the parser that refused `repeat`:
-`0 passed; 6 failed`, `TEST_EXIT:101` — every failure is
-`repeat/until are not in this port's Lua subset`. Green: **209 tests**
-(203 before + 6 `runtime`), clippy `-D warnings` 0, `fmt --check` clean
-(`repeat-0.2.18-ladder.log`). `runtime.rs`
-sha256 `2d60b72bc3643b439293e6ad3c10111103fb8a5b81f37bf126df84feae8949cd`.
-One test-program bug was caught by the red-to-green cycle itself: the
-return-inside-`repeat` program carried a stray `end` after `until …` (a
-`repeat` ends at its `until`, not at an `end`); the program, not the parser,
-was fixed.
 
-**Coverage of the repeat slice**
+```
+test result: FAILED. 0 passed; 6 failed; 203 filtered out   TEST_EXIT:101
+  (every failure: "repeat/until are not in this port's Lua subset")
+```
+
+Green: **209 tests** (203 before + 6 new), clippy `-D warnings` 0, `fmt --check`
+clean (`repeat-0.2.18-ladder.log`). One test-program bug was caught in the cycle:
+the return-inside-repeat test carried a stray `end` after `until …` (a `repeat`
+ends at `until`); the program was fixed, the parser was not. `runtime.rs` sha256
+`2d60b72bc3643b439293e6ad3c10111103fb8a5b81f37bf126df84feae8949cd`.
+
+**Coverage of the repeat/until slice**
 
 | family | state | how |
 |---|---|---|
-| counter `n == 3` prints 1,2,3, execution continues after | **tested** | unit; in game phase AB: screen lines exactly `1\|2\|3` |
-| body runs at least once (`until true`) | **tested** | unit |
-| body-local visible to `until` (`local c = n … until c == 3`) | **tested** | unit; in game phase AB: exactly `1\|2\|3` |
-| break on the second pass prints exactly `1`, `until` not evaluated | **tested** | unit (the condition errors if evaluated at `n == 2`); in game phase AB: exactly `1`, no error line |
-| `return` inside `repeat` exits the function, not the loop | **tested** | unit: prints `1`, then the return `7`; the post-loop statement never runs |
-| repeat after a suspension replays identically | **tested** | unit: loop pulls an event at `n == 2`, prints `1\|2\|3` once |
-| `repeat` catches only its own `break` (nested loops) | **tested** | the slice-18 `Flow` catch: a break in a nested loop ends that loop; `repeat` converts its own catch to `Normal` like `while`/`for` |
-| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) regression | **tested** | same default run, before AB: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello`, `timer<TAB>true`, `alarm<TAB>true`, `42`, `1<TAB>2`, `1\|2\|3` |
+| counter runs at least once, prints `1|2|3` | **tested** | unit; in game phase AB: exactly `1|2|3` |
+| `until` evaluated in the body scope (body local drives it) | **tested** | unit; in game phase AB: exactly `1|2|3` |
+| `break` on the second pass exits without evaluating `until` | **tested** | unit (condition would error); in game phase AB: exactly `1`, no error line |
+| `return` inside unwinds the function, not the loop | **tested** | unit |
+| suspension inside the body replays identically | **tested** | unit |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) regression | **tested** | same default run, before AB |
 
 **In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
 phases A–AB, G; the launcher build logged `Compiling computercraft (1 of 1)`,
-`computercraft 0.2.18`). The harness's parsed line format is the screen
-readout's `lines` array joined with `|` — one terminal line per `print`:
+`computercraft 0.2.18`). The harness's parsed line format is the screen readout's
+`lines` array joined with `|` — one terminal line per `print`:
 
 ```
 == AB: repeat/until — body scope, break skips until ==
@@ -1850,14 +1773,13 @@ readout's `lines` array joined with `|` — one terminal line per `print`:
 PASS: (0.2.18) … (+ EXIT:0)
 ```
 
-Phases V, W, X, Y, Z and AA are green earlier in the same run. `SELFTEST=repeat`
-expects `1|2|3|4` and ends
+The third program's `until` condition would error on the breaking pass if evaluated,
+so exactly `1` with no error line proves the condition never ran there, in game as
+well as in the unit test. `SELFTEST=repeat` ends
 `FAIL: the repeat-counter program's print(n) lines: expected [1|2|3|4], got [1|2|3] …`
-+ `EXIT:1` at phase AB (`e2e-selftest-repeat.log`; V/W/X/Y/Z/AA green before it
-in that run). No screenshot leg was run (`--offscreen` chat/screen readouts
-only; the claim has no rendered output), so no visual check is claimed. The
-older `SELFTEST` legs were not re-run at 0.2.18; their logs remain the earlier
-runs and are not claimed here.
++ `EXIT:1` at phase AB (`e2e-selftest-repeat.log`; V/W/X/Y/Z/AA green before it in
+that run). No screenshot leg was run (`--offscreen` chat/screen readouts only), so
+no visual check is claimed.
 
 **Delivered package 0.2.18:** **174,988 B**, sha256
 `36bf258f0b55dcd2aa3bd45bdaf8a662f081da18d6c481de0d84caef4dc78500`, 185 entries, no
@@ -1866,96 +1788,85 @@ packed `Cargo.lock`; two builds `cmp`-identical (`repeat-0.2.18-build.log`).
 native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
 `HORIZON_SDK_BASE` at the pin channel and `--build` naming the full pin sha)
 (`repeat-0.2.18-check-fits.log`); `verify-sdk-package.py computercraft` exit 0
-(1/1; its tests/clippy lines read older sdk logs, the fresh 209-test ladder is
-`repeat-0.2.18-ladder.log`).
+(1/1; `repeat-0.2.18-verify-package.log`).
 
 ### Changelog for the update (append to the 0.2.17 record)
 
-> Changes in 0.2.18 — **`repeat`/`until` in the Lua subset**. Programs can now
-> write `local n = 0 repeat n = n + 1 print(n) until n == 3`, which prints
-> exactly `1`, `2`, `3`: the body runs at least once, and `until` is evaluated
-> at the end of each pass in the body scope, so a local declared in the body
-> drives the condition. A `break` inside exits without evaluating `until` at
-> all, and a `return` inside unwinds the enclosing function, not the loop.
-> Each pass runs in a fresh body frame that stays live for its condition, and
-> a suspension abandons the pass whole so deterministic replay re-derives it
-> identically. Complete CCPL source inside the package.
-
+> Changes in 0.2.18 — **`repeat … until <cond>` in the Lua subset**: the body runs
+> at least once, `until` is evaluated at the end of each pass in the body scope (so
+> a local declared in the body drives the condition), a `break` inside exits without
+> evaluating `until` at all, and a `return` inside unwinds the enclosing function,
+> not the loop; each pass runs in a fresh body frame that stays live for the
+> condition, and a suspension abandons the pass whole so deterministic replay
+> re-derives it identically. Complete CCPL source inside the package.
 ## Slice 20 (0.2.19) — multiple assignment in the Lua subset
 
-**The gap line it comes from** (§"Slice 19", `## Next slice`): *"Multiple
-assignment — the next self-contained item on the §Gaps language-features
-line (generic `for` stays behind the missing iterator-library surface)."*
-This slice retires the multiple-assignment item on that line.
+**The gap line it comes from** (§"Slice 19", `## Next slice`): *"multiple assignment
+in the Lua subset — the next item on §Gaps that is self-contained in the subset
+(generic `for` stays behind the missing iterator-library surface)"*.
 
-**The design, stated before the parser changed.**
+**Design (stated before the parser changed).**
 
-- **All RHS values are evaluated before any target is written.** The parser
-  now takes a comma-separated target list (each a name or an indexed name
-  rooted at one — `t[1]`, `t.x`, `t[1][2]`, as Lua's own rule, refused
-  otherwise), then `=`, then the right-hand expression list. Execution
-  evaluates the whole list **in order** into one value vector, and only
-  then writes the targets **in order** — so `a, b = b, a` swaps the old
-  pair, and `t[1], t[2] = t[2], t[1]` swaps the old entries. A
-  write-as-you-go order would print `1<TAB>1` for the swap; the assertion
-  below is exactly `2<TAB>1`.
-- **Arity is Lua's rule.** Fewer RHS values than targets pad the remaining
-  targets with `nil`; extra RHS values are still evaluated (their side
-  effects happen — unit-tested with a counter) and then discarded.
-  Duplicate targets write in order, so the last write wins.
-- **Scope, honestly stated.** Targets may be locals (nearest scope),
-  globals (no live frame declares the name), or table indexes — dotted,
-  bracketed and nested, mixed freely in one list. Index **keys are
-  evaluated at write time, in target order** — the timing single indexed
-  assignment in this subset has always had — not pre-evaluated before the
-  RHS as real Lua does; a key expression that reads a target written
-  earlier in the same assignment therefore sees the new value. A later
-  target that errors at write time (indexing `nil`) stops the program with
-  earlier writes already made, as any sequence of single assignments
-  would.
-- **Call RHS expansion is exactly the model `local` already had.** The
-  explist logic moved into one shared `evaluate_list`: only a **named**
-  call (`Expr::Call`) in the **last** RHS slot expands through
-  `call_named_multi` — so `a, b = os.pullEvent('modem_message')` binds the
-  event name and channel just as the `local` form does, and a program
-  function contributes its one return. A call in any other slot answers
-  its first value only. A computed callee (`t.f()`, `(function() … end)()`)
-  contributes its function's single return — there are still **no multiple
-  returns from user functions**, which stays on the Gaps line.
-- **A mid-assignment suspension abandons the pass whole.** If any RHS
-  evaluation suspends (`Abort::Suspend` at `os.pullEvent`/`rednet.receive`)
-  or errors, the abort propagates before the write loop starts: no target
-  has been written in that pass. The suspended machine is discarded by the
-  caller, and deterministic replay re-derives the identical assignment
-  from the identical AST (unit-tested: with no event queued the pass
-  prints nothing and awaits; replayed with the event, the same pair).
+- **All RHS values are evaluated before any target is written.** The parser takes a
+  comma-separated target list (each a name or an indexed name rooted at one —
+  `t[1]`, `t.x`, `t[1][2]`; anything else refused with `cannot assign there`), then
+  `=`, then the right-hand expression list. Execution evaluates the whole list **in
+  order** into one value vector, then writes the targets **in order** — so
+  `a, b = b, a` swaps the old pair and `t[1], t[2] = t[2], t[1]` swaps the old
+  entries.
+- **Arity is Lua's rule.** Fewer RHS values than targets pad the rest with `nil`;
+  extra RHS values are still evaluated (side effects happen, unit-tested with a
+  counter) and discarded. Duplicate targets write in order; the last write wins.
+- **Scope, honestly stated.** Targets may be locals (nearest scope), globals, or
+  table indexes (dotted, bracketed, nested, mixed in one list). Index **keys are
+  evaluated at write time, in target order** — the timing single indexed assignment
+  in this subset has always had — not pre-evaluated before the RHS as real Lua does;
+  a key reading a target written earlier in the same assignment sees the new value.
+  A later target erroring at write time stops the program with earlier writes made,
+  as a sequence of single assignments would.
+- **Call RHS expansion is exactly the model `local` already had.** The explist logic
+  moved into one shared `evaluate_list`: only a **named** call in the **last** RHS
+  slot expands through `call_named_multi` (`os.pullEvent`/`rednet.receive` answer
+  several values; a program function contributes its one return). A call in any
+  other slot answers its first value. A computed callee (`t.f()`,
+  `(function() … end)()`) contributes its function's single return — **no multiple
+  returns from user functions** yet; that stays on the Gaps line.
+- **Replay/suspend safety.** A suspension or error during RHS evaluation propagates
+  before the write loop starts: no target has been written in that pass. The
+  suspended machine is discarded by the caller and deterministic replay re-derives
+  the identical assignment from the identical AST (unit-tested past a mid-RHS
+  `os.pullEvent`).
 
 **Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.19-assignment.log`).**
-The seven new runtime tests against the parser that refused the comma:
-`0 passed; 7 failed`, `TEST_EXIT:101` — every failure is
-`expected a call or an assignment, found 'Comma'`. Green: **216 tests**
-(209 before + 7 `runtime`), clippy `-D warnings` 0, `fmt --check` clean
-(`assignment-0.2.19-ladder.log`; the first ladder run caught four test
-layout diffs, fixed and re-run). `runtime.rs`
-sha256 `c1a6332bfb373879986cd3c60f648e1c63574caf4f300e507b01af966d6e6331`.
+
+```
+test result: FAILED. 0 passed; 7 failed; 209 filtered out   TEST_EXIT:101
+  (every failure: "expected a call or an assignment, found 'Comma'")
+```
+
+Green: **216 tests** (209 before + 7 new), clippy `-D warnings` 0, `fmt --check`
+clean (`assignment-0.2.19-ladder.log`; the first full ladder run failed
+`fmt --check` on four new-test layouts — tests and clippy were already green — and
+was re-run clean after fixing them). `runtime.rs` sha256
+`c1a6332bfb373879986cd3c60f648e1c63574caf4f300e507b01af966d6e6331`.
 
 **Coverage of the multiple-assignment slice**
 
 | family | state | how |
 |---|---|---|
-| `a, b = b, a` swaps old locals; globals likewise | **tested** | unit; in game phase AC: screen exactly `2<TAB>1` |
-| fewer RHS pads `nil`; extras evaluated then discarded | **tested** | unit (extra's side effect counted); in game phase AC: exactly `9<TAB>nil` and `7<TAB>8` |
-| table-index targets (`t[1], t[2]`, dotted `t.x` mixed with a name) | **tested** | unit; in game phase AC: exactly `2<TAB>1` |
-| named call in last RHS slot expands (pullEvent); non-last truncates to one | **tested** | unit (both slots, event values parsed) |
-| computed-callee call RHS (`t.f()`, immediate function) | **tested (single value)** | the subset's one-return function model; contributes its one return — multiple returns stay a gap (see Next slice) |
-| non-assignable target in the list refused | **tested** | unit: syntax error `cannot assign there` |
-| mid-RHS suspension abandons the pass, replay identical | **tested** | unit: awaits with no lines, then prints `2<TAB>modem_message` once the event is present |
-| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) regression | **tested** | same default run, before AC: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello`, `timer<TAB>true`, `alarm<TAB>true`, `42`, `1<TAB>2`, `1\|2\|3`, `1\|2\|3` |
+| swap `a, b = b, a` reads the old pair | **tested** | unit; in game phase AC: exactly `2<TAB>1` |
+| fewer RHS values pad with `nil` | **tested** | unit; in game phase AC: exactly `9<TAB>nil` |
+| extra RHS values evaluated and discarded | **tested** | unit (side-effect counter); in game phase AC: exactly `7<TAB>8` |
+| table-index targets (incl. swap, nested/mixed) | **tested** | unit; in game phase AC: exactly `2<TAB>1` |
+| a named call in the last RHS slot expands | **tested** | unit |
+| a suspension mid-assignment abandons the pass whole and replays | **tested** | unit |
+| non-assignable target refused (`cannot assign there`) | **tested** | unit |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) regression | **tested** | same default run, before AC |
 
 **In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
 phases A–AC, G; the launcher build logged `Compiling computercraft (1 of 1)`,
-`computercraft 0.2.19`). The harness's parsed line format is the screen
-readout's `lines` array joined with `|` — one terminal line per `print`:
+`computercraft 0.2.19`). The harness's parsed line format is the screen readout's
+`lines` array joined with `|` — one terminal line per `print`:
 
 ```
 == AC: multiple assignment — all RHS evaluated before any write ==
@@ -1968,13 +1879,11 @@ PASS: (0.2.19) … (+ EXIT:0)
 ```
 
 Phases V, W, X, Y, Z, AA and AB are green earlier in the same run.
-`SELFTEST=assignment` expects the unswapped `1<TAB>2` and ends
+`SELFTEST=assignment` ends
 `FAIL: the swap program's print(a, b): expected [1<TAB>2], got [2<TAB>1] …`
-+ `EXIT:1` at phase AC (`e2e-selftest-assignment.log`; V/W/X/Y/Z/AA/AB
-green before it in that run). No screenshot leg was run (`--offscreen`
-chat/screen readouts only; the claim has no rendered output), so no visual
-check is claimed. The older `SELFTEST` legs were not re-run at 0.2.19;
-their logs remain the earlier runs and are not claimed here.
++ `EXIT:1` at phase AC (`e2e-selftest-assignment.log`; V/W/X/Y/Z/AA/AB green before
+it in that run). No screenshot leg was run (`--offscreen` chat/screen readouts
+only), so no visual check is claimed.
 
 **Delivered package 0.2.19:** **176,739 B**, sha256
 `c58d1416f2ae77b2ca09375395459a74942c96e67fc45d800b6a558834f7745a`, 185 entries, no
@@ -1983,93 +1892,76 @@ packed `Cargo.lock`; two builds `cmp`-identical (`assignment-0.2.19-build.log`).
 native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
 `HORIZON_SDK_BASE` at the pin channel and `--build` naming the full pin sha)
 (`assignment-0.2.19-check-fits.log`); `verify-sdk-package.py computercraft` exit 0
-(1/1; its tests/clippy lines read older sdk logs, the fresh 216-test ladder is
-`assignment-0.2.19-ladder.log`).
+(1/1; `assignment-0.2.19-verify-package.log`).
 
 ### Changelog for the update (append to the 0.2.18 record)
 
-> Changes in 0.2.19 — **multiple assignment in the Lua subset**. Programs can
-> now write `a, b = b, a`: every right-hand value is evaluated before any
-> target is written, so the swap reads the old pair; fewer values than
-> targets pad with `nil`, extra values are evaluated and discarded, and
-> locals, globals and table-index targets (`t[1], t[2] = t[2], t[1]`) all
-> take part. A named call in the last right-hand slot expands exactly as it
-> already did in a `local` list, and a suspension mid-assignment abandons
-> the pass whole so deterministic replay re-derives it identically.
+> Changes in 0.2.19 — **multiple assignment in the Lua subset**: `a, b = b, a`
+> evaluates every right-hand value before any target is written, so the swap reads
+> the old pair; fewer right-hand values than targets pad with `nil`, extra values
+> are evaluated and discarded, locals, globals and table-index targets all take
+> part, and a named call in the last right-hand slot expands as it already did in a
+> `local` list; a suspension mid-assignment abandons the pass whole for replay.
 > Complete CCPL source inside the package.
-
 ## Slice 21 (0.2.20) — multiple returns in the Lua subset
 
-**The gap line it comes from** (§"Slice 20", `## Next slice`): *"multiple
-returns from user functions — the next §Gaps language-features item
-(`call_function`/`Flow::Return` carry one value today; only multi-value
-builtins expand; generic `for` stays behind the iterator-library surface)."*
-This slice retires the multiple-returns item on that line.
+**The gap line it comes from** (§"Slice 20", `## Next slice`): *"multiple returns
+from user functions in the Lua subset — the item this slice's measurement left
+precisely scoped (generic `for` stays behind the missing iterator-library
+surface)"*.
 
-**The design, stated before the parser changed.**
+**Design (stated before the parser changed).**
 
-- **`Flow::Return` carries `Vec<Value>` transiently.** The list lives only
-  in that in-memory flow signal and is consumed by the call that raised
-  it (`call_function` now answers the whole list); it is never stored or
-  snapshotted raw — the saved-event snapshot boundary is untouched, and a
-  function value still cannot cross it. A suspension inside the returning
-  function abandons the pass whole (`Abort::Suspend` propagates, scopes
-  restored), so deterministic replay re-derives the identical list from
-  the identical AST.
-- **Expansion only in the last slot of a list context.** `evaluate_list`
-  (already the shared explist for `local` and multiple assignment) now
-  expands a call in the last slot whether it is a named call
-  (`pair()`, `os.pullEvent(...)`) or a computed-callee call (`t.f()`,
-  `(function() … end)()`), through one `call_multi` helper. The same
-  explist rule now governs a `return` list, a call's own argument list
-  (`print(pair())` prints both values, as in Lua), and — Lua's constructor
-  rule — a table constructor whose **very last field** is a positional
-  call (`{0, pair()}` stores three entries; `{pair(), 3}` stores two).
-- **Lua's arity rules elsewhere, stated once.** A call in any non-last
-  slot, and a call in any single-value context (a `local x =`,
-  an arithmetic operand, an index), truncates to its first value. A
-  function that returns **zero values** (falls off its end, or a bare
-  `return`) truncates to `nil` in a single-value context, pads missing
-  assignment/`local` targets with `nil`, truncates to one `nil` in a
-  non-last slot, and expands to **zero** values in the last slot — so
-  `print(f())` for a no-return `f` now prints an empty line, where this
-  subset used to answer a single `nil`. That one pre-existing unit test
-  was corrected to the Lua rule (its companion single-slot assertion
-  still reads `nil`); no other behaviour changed.
-- **Builtins keep the model they already had.** The multi-value builtins
-  (`os.pullEvent`, `rednet.receive`) still answer their lists through
-  `call_named_multi`/`invoke_multi`, and the single-value builtins still
-  answer one `nil` (so `print(print("a"))` still prints `a` then `nil`,
-  the subset's recorded deviation, unchanged).
+- **`Flow::Return(Vec<Value>)`, transient only.** The list lives in the in-memory
+  flow signal and is consumed by the raising call (`call_function` now answers the
+  whole list); it is never stored or snapshotted raw — the saved-event snapshot
+  encoding is untouched, and function values still cannot cross it
+  (`blocked(function-snapshot)`).
+- **Expansion only in last position of a list context.** The shared
+  `evaluate_list` explist (local / multiple assignment) now expands a last-slot
+  call whether named or computed-callee, through one `call_multi` helper; the same
+  rule governs a `return` list, a call's argument list (`print(pair())` prints
+  both), and a table constructor whose very last field is a positional call.
+- **Lua arity rules stated once.** Non-last and single-value contexts truncate to
+  the first value; zero returns (fall-off or bare `return`) truncate to `nil`
+  singly, pad assignment targets with `nil`, and expand to zero values last — so
+  `print(f())` for a no-return `f` now prints an empty line (one pre-existing test
+  corrected to the Lua rule). Builtins keep their existing model (single-value
+  builtins still answer one `nil`; `os.pullEvent`/`rednet.receive` still multi).
+- **Suspend replay.** A suspension inside a multi-return function propagates
+  `Abort::Suspend` with scopes restored; the pass is abandoned whole and
+  deterministic replay re-derives the identical list from the identical AST
+  (unit-tested: awaits silent with no event, prints the same `1<TAB>2` once queued).
 
 **Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.20-returns.log`).**
-The seven new runtime tests against the parser that refused the return-list
-comma: `217 passed; 6 failed`, `TEST_EXIT:101` — every failure is
-`unexpected symbol near 'Comma'` at `return 1, 2` (the seventh,
-zero-returns, already passed under the old one-value model, which padded
-identically). Green: **223 tests** (216 before + 7 `runtime`), clippy
-`-D warnings` 0, `fmt --check` clean (`returns-0.2.20-ladder.log`).
-`runtime.rs` sha256 `09dc1030d8e676016661a42e2fb4c0f7e8e9b934c5385fe79c0b4e99d4d4d79b`.
+
+```
+test result: FAILED. 217 passed; 6 failed; 0 filtered out   TEST_EXIT:101
+  (every failure: "unexpected symbol near 'Comma'" at `return 1, 2`;
+   the seventh new test, zero-returns, already passed under the old model)
+```
+
+Green: **223 tests** (216 before + 7 new, one pre-existing zero-return test
+corrected to the Lua rule), clippy `-D warnings` 0, `fmt --check` clean
+(`returns-0.2.20-ladder.log`). `runtime.rs` sha256
+`09dc1030d8e676016661a42e2fb4c0f7e8e9b934c5385fe79c0b4e99d4d4d79b`.
 
 **Coverage of the multiple-returns slice**
 
 | family | state | how |
 |---|---|---|
-| `return 1, 2`; `local a, b = pair()` and `a, b = pair()` bind both | **tested** | unit; in game phase AD: screen exactly `1<TAB>2` |
-| forwarding: `return pair()` in last slot expands through the caller | **tested** | unit |
-| truncation: `local x = pair()` keeps 1; an operand truncates | **tested** | unit; in game phase AD: exactly `1` |
-| non-last call: `pair(), 3` binds `1, 3` (assignment and return list) | **tested** | unit; in game phase AD: exactly `1<TAB>3` |
-| zero returns: fall-off and bare `return` pad `nil`/`nil`; non-last reads `nil` | **tested** | unit; in game phase AD: exactly `nil<TAB>nil` |
-| computed callee expands last: `t.f()`, `(function() … end)()` | **tested** | unit |
-| call arguments are an explist: `print(pair())` → `1<TAB>2`, `print(pair(), 3)` → `1<TAB>3` | **tested** | unit |
-| table constructor: trailing `{0, pair()}` expands (3 entries); `{pair(), 3}` truncates (2) | **tested** | unit |
-| suspension inside a multi-return function awaits silent, then replays to the same pair | **tested** | unit: `Awaiting{modem_message}` with no lines, then `Done` printing `1<TAB>2` with the event queued |
-| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) regression | **tested** | same default run, before AD: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello`, `timer<TAB>true`, `alarm<TAB>true`, `42`, `1<TAB>2`, `1\|2\|3`, `1\|2\|3`, `2<TAB>1` |
+| `return 1, 2`; a call in the last assignment slot expands to every value | **tested** | unit; in game phase AD: exactly `1<TAB>2` |
+| a single target truncates to the first value | **tested** | unit; in game phase AD: exactly `1` |
+| a non-last call binds one value (`local a, b = pair(), 3` → `1<TAB>3`) | **tested** | unit; in game phase AD: exactly `1<TAB>3` |
+| a computed-callee call in the last slot expands | **tested** | unit |
+| zero returns pad assignment targets with `nil` | **tested** | unit; in game phase AD: exactly `nil<TAB>nil` |
+| a suspension inside a multi-return function replays identically | **tested** | unit |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) regression | **tested** | same default run, before AD |
 
 **In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
 phases A–AD, G; the launcher build logged `Compiling computercraft (1 of 1)`,
-`computercraft 0.2.20`). The harness's parsed line format is the screen
-readout's `lines` array joined with `|` — one terminal line per `print`:
+`computercraft 0.2.20`). The harness's parsed line format is the screen readout's
+`lines` array joined with `|` — one terminal line per `print`:
 
 ```
 == AD: multiple returns — expansion only in the last explist slot ==
@@ -2082,13 +1974,11 @@ PASS: (0.2.20) … (+ EXIT:0)
 ```
 
 Phases V, W, X, Y, Z, AA, AB and AC are green earlier in the same run.
-`SELFTEST=returns` expects the truncated `1` and ends
+`SELFTEST=returns` ends
 `FAIL: the multiple-returns program's print(a, b): expected [1], got [1<TAB>2] …`
-+ `EXIT:1` at phase AD (`e2e-selftest-returns.log`; V/W/X/Y/Z/AA/AB/AC
-green before it in that run). No screenshot leg was run (`--offscreen`
-chat/screen readouts only; the claim has no rendered output), so no visual
-check is claimed. The older `SELFTEST` legs were not re-run at 0.2.20;
-their logs remain the earlier runs and are not claimed here.
++ `EXIT:1` at phase AD (`e2e-selftest-returns.log`; V/W/X/Y/Z/AA/AB/AC green before
+it in that run). No screenshot leg was run (`--offscreen` chat/screen readouts
+only), so no visual check is claimed.
 
 **Delivered package 0.2.20:** **178,721 B**, sha256
 `d5f516ea4c3a9911b85b428d3ce36fca5b3a1ce2ec1ccf7d4fc478caf820f2bc`, 185 entries, no
@@ -2097,91 +1987,84 @@ packed `Cargo.lock`; two builds `cmp`-identical (`returns-0.2.20-build.log`).
 native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
 `HORIZON_SDK_BASE` at the pin channel and `--build` naming the full pin sha)
 (`returns-0.2.20-check-fits.log`); `verify-sdk-package.py computercraft` exit 0
-(1/1; its tests/clippy lines read older sdk logs, the fresh 223-test ladder is
-`returns-0.2.20-ladder.log`).
+(1/1; `returns-0.2.20-verify-package.log`).
 
 ### Changelog for the update (append to the 0.2.19 record)
 
-> Changes in 0.2.20 — **multiple returns from user functions in the Lua subset**.
-> Programs can now write `return 1, 2`: a function carries a value list, and
-> a call in the last slot of an assignment, return, call-argument or
-> trailing table-constructor list expands to every value (`local a, b =
-> pair()` binds 1 and 2, `print(pair())` prints both), while a call in any
-> other slot or a single-value context truncates to the first value — nil
-> when the function returns none, with zero returns padding assignment
-> targets with nil. A suspension inside a multi-return function abandons
-> the pass whole so deterministic replay re-derives the identical values.
-> Complete CCPL source inside the package.
-
+> Changes in 0.2.20 — **multiple returns from user functions**: `return 1, 2`
+> parses, a call in the last slot of an assignment, return, call-argument or
+> trailing table-constructor list expands to every value, other slots truncate to
+> the first (or `nil` for zero returns), an empty return pads assignment targets
+> with `nil`, and a suspension inside a multi-return function abandons the pass
+> whole so deterministic replay re-derives the identical values. Complete CCPL
+> source inside the package.
 ## Slice 22 (0.2.21) — varargs in the Lua subset
 
-**The gap line it comes from** (§"Slice 21", `## Next slice`): *"Varargs
-(`...`) in the Lua subset — the next Gaps language-features item (generic
-`for` stays behind the missing iterator surface)."* This slice retires the
-varargs item on that line.
+**The gap line it comes from** (§"Slice 21", `## Next slice`): *"varargs (`...`) in
+the Lua subset — the item this slice's explist model makes precisely scoped
+(generic `for` stays behind the missing iterator-library surface)"*.
 
-**The design, stated before the parser changed.**
+**Design (stated before the parser changed).**
 
-- **A transient per-call pack, never a raw snapshot.** `call_function`
-  derives the pack from the already-evaluated argument list — every value
-  past the named parameters — and holds it on a transient stack
-  (`Machine::vararg_stack`: `Some(pack)` for a `...` call, `None` for any
-  other call) for exactly that call, pushed and popped around the body
-  like the scope-chain swap, on the suspension path too. It is never
-  stored in a scope frame (a frame holds single values, and a table pack
-  would lose trailing nils), never encoded, and never snapshotted: a
-  suspension abandons the pass whole (`Abort::Suspend` propagates) and
-  deterministic replay re-derives the identical pack from the identical
-  evaluated arguments.
-- **Expansion only in the last explist slot (Lua's rule).** `...` expands
-  to the whole pack as the last expression of an expression list — the
-  shared `evaluate_list` behind `return`, `local`, multiple assignment
-  and every call's argument list — and in a table constructor's very last
-  positional field, exactly like a trailing call in slice 21. Everywhere
-  else it truncates to one value: its first, or `nil` when the pack is
-  empty. So `return ...`, `f(...)` and `print(...)` re-expand the pack
-  (nested forwarding included), `local x = ...` keeps one value,
-  `..., 3` binds `1, 3`, and zero varargs expand to nothing and pad
-  assignment targets with `nil`. Named parameters before `...` bind
-  first (`function g(a, ...)`), as the parser shape allows cheaply.
-- **Outside a vararg function is a parse error.** The parser tracks the
-  innermost function's vararg declaration while parsing its body (a stack,
-  so a nested function shadows the outer answer); `...` anywhere else —
-  chunk level, a non-vararg body, a non-vararg closure nested inside a
-  vararg function — is the syntax error `cannot use '...' outside a
-  vararg function`, and a parameter after `...` is `vararg parameter must
-  be the last parameter`. Lua refuses both at parse time; the subset
-  follows. A runtime refusal with the same wording backs it in case a
-  `Vararg` ever evaluates with no live vararg call.
+- **Transient per-call pack, never a raw snapshot.** `call_function` derives the
+  pack from the already-evaluated argument list (every value past the named
+  parameters) and holds it on a transient stack (`Machine::vararg_stack`:
+  `Some(pack)` for a `...` call, `None` for any other) for exactly that call —
+  pushed/popped around the body like the scope-chain swap, suspension path
+  included. It is never stored in a scope frame (which holds single values and
+  would lose trailing nils), never encoded, never snapshotted: suspension abandons
+  the pass whole and deterministic replay re-derives the identical pack from the
+  identical evaluated arguments.
+- **Expansion only in last explist position (Lua's rule).** `...` expands to the
+  whole pack as the last expression of an expression list (the shared
+  `evaluate_list` behind `return`, `local`, multiple assignment and every call's
+  argument list) and in a table constructor's very last positional field, exactly
+  like a trailing call. Elsewhere it truncates to one value — its first, or `nil`
+  when empty — so `local x = ...` keeps 1, `..., 3` binds `1<TAB>3`, and zero
+  varargs expand to nothing and pad targets with `nil`. Named params before `...`
+  (`function g(a, ...)`) bind first.
+- **Error outside a vararg function: a parse error.** The parser tracks the
+  innermost function's vararg declaration on a stack while parsing its body; `...`
+  anywhere else (chunk, plain body, a non-vararg closure nested in a vararg
+  function) fails with `cannot use '...' outside a vararg function`, and a
+  parameter after `...` with `vararg parameter must be the last parameter`. A
+  runtime refusal with the same wording backs evaluation with no live vararg call.
+- **Suspend replay.** A suspension inside a vararg function propagates
+  `Abort::Suspend` with scopes and the pack stack restored; replay re-derives the
+  identical pack (unit-tested: awaits silent with no event, prints the same
+  `1<TAB>2` once queued).
 
 **Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.21-varargs.log`).**
-The eight new runtime tests against the parser that refused `...`:
-`223 passed; 8 failed`, `TEST_EXIT:101` — every failure is
-`expected a name, found 'Concat'` (the lexer read `...` as `..` + `.`).
-Green: **231 tests** (223 before + 8 `runtime`), clippy `-D warnings` 0,
-`fmt --check` clean (`varargs-0.2.21-ladder.log`; the first ladder attempt
-stopped at four fmt diffs, fixed and re-run). `runtime.rs` sha256
+
+```
+test result: FAILED. 223 passed; 8 failed; 0 filtered out   TEST_EXIT:101
+  (every failure: "expected a name, found 'Concat'" — the lexer read
+   `...` as `..` + `.`)
+```
+
+Green: **231 tests** (223 before + 8 new), clippy `-D warnings` 0, `fmt --check`
+clean (`varargs-0.2.21-ladder.log`; the first ladder attempt stopped at four fmt
+diffs and was re-run clean). `runtime.rs` sha256
 `4cf9cb425e8c70c8c3e39d3c16189d51843e0e74b5a89d98d95819cd411df668`.
 
 **Coverage of the varargs slice**
 
 | family | state | how |
 |---|---|---|
-| identity: `f(...) return ...`, `local a, b = f(1, 2)` binds 1, 2 (named, anonymous, nested `g(...)` forwarding) | **tested** | unit; in game phase AE: screen exactly `1<TAB>2` |
-| forwarding through call args: `print(...)` prints the pack; a 3-pack binds whole | **tested** | unit; in game phase AE: exactly `1<TAB>2` |
-| truncation: one target and an operand keep the first value | **tested** | unit; in game phase AE: exactly `1` |
-| non-last `...`: assignment and call-arg slots contribute one value | **tested** | unit; in game phase AE: exactly `1<TAB>3` |
-| zero varargs: expand to nothing, pad `nil<TAB>nil`; single context reads `nil`; non-last contributes one `nil` | **tested** | unit; in game phase AE: exactly `nil<TAB>nil` |
-| named params before `...`: `g(a, ...)` binds `a` then the pack; missing named arg is `nil` | **tested** | unit; in game phase AE: exactly `9<TAB>1<TAB>2` |
-| trailing table field `{0, ...}` expands (3 entries) | **tested** | unit |
-| `...` outside a vararg function (chunk, plain body, nested non-vararg closure) and a parameter after `...` refused | **tested** | unit: syntax errors naming each refusal |
-| suspension inside a vararg function awaits silent, then replays to the same pair | **tested** | unit: `Awaiting{modem_message}` with no lines, then `Done` printing `1<TAB>2` with the event queued |
-| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) regression | **tested** | same default run, before AE: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello`, `timer<TAB>true`, `alarm<TAB>true`, `42`, `1<TAB>2`, `1\|2\|3`, `1\|2\|3`, `2<TAB>1`, `1<TAB>2` |
+| identity: `function f(...) return ... end`, `local a, b = f(1, 2)` | **tested** | unit; in game phase AE: exactly `1<TAB>2` |
+| forwarding: `print(...)` re-expands the pack | **tested** | unit; in game phase AE: exactly `1<TAB>2` |
+| truncation elsewhere (`local x = ...` → 1) | **tested** | unit; in game phase AE: exactly `1` |
+| non-last `...` contributes one value (`..., 3` → `1<TAB>3`) | **tested** | unit; in game phase AE: exactly `1<TAB>3` |
+| zero varargs pad assignment targets with `nil` | **tested** | unit; in game phase AE: exactly `nil<TAB>nil` |
+| named params before `...` (`g(a, ...)` → `9<TAB>1<TAB>2`) | **tested** | unit; in game phase AE: exactly `9<TAB>1<TAB>2` |
+| `...` outside a vararg function refused at parse time | **tested** | unit |
+| a suspension inside a vararg function replays identically | **tested** | unit |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) regression | **tested** | same default run, before AE |
 
 **In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
 phases A–AE, G; the launcher build logged `Compiling computercraft (1 of 1)`,
-`computercraft 0.2.21`). The harness's parsed line format is the screen
-readout's `lines` array joined with `|` — one terminal line per `print`:
+`computercraft 0.2.21`). The harness's parsed line format is the screen readout's
+`lines` array joined with `|` — one terminal line per `print`:
 
 ```
 == AE: varargs — the pack expands only in the last explist slot ==
@@ -2196,13 +2079,11 @@ PASS: (0.2.21) … (+ EXIT:0)
 ```
 
 Phases V, W, X, Y, Z, AA, AB, AC and AD are green earlier in the same run.
-`SELFTEST=varargs` expects the truncated `1` and ends
+`SELFTEST=varargs` ends
 `FAIL: the varargs program's print(a, b): expected [1], got [1<TAB>2] …`
-+ `EXIT:1` at phase AE (`e2e-selftest-varargs.log`; V/W/X/Y/Z/AA/AB/AC/AD
-green before it in that run). No screenshot leg was run
-(`--offscreen` chat/screen readouts only; the claim has no rendered output),
-so no visual check is claimed. The older `SELFTEST` legs were not re-run at
-0.2.21; their logs remain the earlier runs and are not claimed here.
++ `EXIT:1` at phase AE (`e2e-selftest-varargs.log`; V/W/X/Y/Z/AA/AB/AC/AD green
+before it in that run). No screenshot leg was run (`--offscreen` chat/screen
+readouts only), so no visual check is claimed.
 
 **Delivered package 0.2.21:** **181,115 B**, sha256
 `3135c230a9b9662a5a1d058c1b78e5f1bcf13cbd73a82bce69f79cec18f39006`, 185 entries, no
@@ -2215,18 +2096,16 @@ native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`
 
 ### Changelog for the update (append to the 0.2.20 record)
 
-> Changes in 0.2.21 — **varargs in the Lua subset**. Programs can now declare
-> `local function f(...) return ... end` (and `function g(a, ...)`): the
-> arguments past the named parameters are collected into a pack held for
-> that one call — never snapshotted — and `...` re-expands it only in the
-> last slot of an expression list, so `local a, b = f(1, 2)` binds 1 and 2,
-> `print(...)` forwards the pack and `return ...` forwards it through a
-> caller, while a single target or any non-last slot truncates it to one
-> value (nil when there are none, padding assignment targets). Using `...`
-> outside a vararg function is refused when the program parses, and a
-> suspension inside a vararg function replays with the identical pack.
-> Complete CCPL source inside the package.
-
+> Changes in 0.2.21 — **varargs in the Lua subset**: `function f(...)` (and
+> `function g(a, ...)`) collects every argument past its named parameters into a
+> pack held for that one call, never snapshotted; `...` expands to the whole pack
+> only in the last slot of an expression list (`return ...`, `f(...)`,
+> `print(...)`, a trailing table field), truncates to its first value elsewhere
+> (`nil` when the pack is empty, padding assignment targets), and using `...`
+> outside a vararg function — or naming a parameter after it — is a parse error,
+> as in Lua. A suspension inside a vararg function abandons the pass whole so
+> deterministic replay re-derives the identical pack. Complete CCPL source inside
+> the package.
 ## Slice 23 (0.2.22) — `pcall`/`error` in the Lua subset
 
 **The gap line it comes from** (§"Slice 22", `## Next slice`):
@@ -2346,33 +2225,161 @@ native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`
 > value`. A suspension inside the protected call is never caught: it
 > propagates for deterministic replay and re-derives the identical answer.
 > Complete CCPL source inside the package.
+## Slice 24 (0.2.23) — long strings, hex literals, `\ddd` escapes
+
+**The gap line it comes from** (§"Slice 23", `## Next slice`):
+*"**Long strings, hex literals and `\ddd` escapes** in the Lua subset's
+lexer — the remaining literal items on §Gaps"*. This slice retires those
+three items.
+
+**The design, stated before the lexer changed.**
+
+- **Long-bracket strings, levelled.** `[` followed by zero or more `=`
+  then `[` opens one (`[[` is level 0, `[==[` level 2); any other `[`
+  stays table indexing. The text is literal — no escapes at all — up to
+  the closing bracket of the *same* level, so `[==[a]]b]==]` is `a]]b`.
+  One newline straight after the opening bracket is skipped (a `\r\n`
+  pair counts as that newline); every later byte, newlines included, is
+  text, and `bump` keeps the line count true for what follows. An
+  unterminated long string is the syntax error `unfinished long string`
+  (the lexer's existing wording family, beside `unfinished string` and
+  `unfinished long comment`).
+- **Hex literals, integers and floats.** `0x`/`0X` then hex digits; an
+  optional fraction and an optional binary `p` exponent follow the same
+  shapes (`0xff` = 255, `0x1.8p1` = 3, `0x.8p1` = 1). The fraction dot is
+  taken only when a hex digit follows it, so `0xff..x` still
+  concatenates. As in Lua a fraction normally requires the `p`
+  exponent; this lexer accepts a bare fraction (`0x1.8` = 1.5) — a
+  wider reading, recorded here as the deviation it is. Malformed forms
+  (`0x`, `0xg`, `0x1p`, `0x1p+`, a name character hard against the
+  digits) are the decimal lexer's own `malformed number near '…'`.
+- **Decimal escapes `\ddd`.** One to three decimal digits naming one
+  byte, pushed into the same byte buffer the closing quote validates
+  as UTF-8: `\065\066` is `AB`, `\65` is `A`, `\1234` is `{4`, and
+  `\195\169` is the one character `é`. A value over 255 is refused
+  (`decimal escape '\256' is too large`); a lone byte at or above
+  `0x80` keeps the subset's existing `string is not UTF-8` error rather
+  than becoming a replacement character; an escape at the end of the
+  string is `unfinished string`. Unknown escapes keep the existing
+  subset behaviour (`invalid escape '\x'`), and the named escapes mix
+  freely with `\ddd` (`"a\n\065"` prints `a` then `A`).
+- **Nothing else moves.** Bracket indexing beside a long string reads
+  as before (`t[1], [[x]], t[2]`), and every literal that already
+  parsed reads exactly as it did — the 240 pre-slice tests are the
+  regression proof. Decoded values are rebuilt per pass like every
+  literal, so deterministic replay is untouched.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.23-literals.log`).**
+The eleven new runtime tests against the lexer that had none of the
+three forms: `240 passed; 11 failed`, `TEST_EXIT:101`. Green: **251
+tests** (240 before + 11 new), clippy `-D warnings` 0, `fmt --check`
+clean (`literals-0.2.23-ladder.log`). `runtime.rs` sha256
+`cfb4a83ef85199fcffa4f198fda9acafa3e2f5524d7602c471f3c2d6c55b13d4`.
+
+**Coverage of the literals slice**
+
+| family | state | how |
+|---|---|---|
+| long string basic + literal text (backslash/quote/lone `]` are text, empty `[[]]`) | **tested** | unit; in game phase AG: prints exactly `hi` in `hi<TAB>255<TAB>AB` |
+| first-newline skip (LF and CRLF), later newlines kept | **tested** | unit |
+| levelled long strings close at their level only (`[==[a]]b]==]`, `[=[x]]y]=]`) | **tested** | unit; in game phase AG: exactly `a]]b` |
+| bracket indexing unchanged beside long strings | **tested** | unit |
+| hex integers (`0xff`/`0xFF`/`0X10`, arithmetic) | **tested** | unit; in game phase AG: `255` |
+| hex floats (`0x1.8p1`, `0x1p4`, `0x.8p1`, bare `0x1.8`) | **tested** | unit; in game phase AG: exactly `3<TAB>255` |
+| `\ddd` one byte each (`\065\066`, `\65`, `\7`, `\1234`, `\195\169` as one char) | **tested** | unit; in game phase AG: `AB` |
+| `\ddd` mixing with named escapes | **tested** | unit |
+| unterminated long string errors, no hang (`[[hi]`, `[==[hi]]`) | **tested** | unit: `unfinished long string` |
+| malformed hex (`0x`, `0xg`, `0x1p`, `0x1p+`) | **tested** | unit: `malformed number near '…'` |
+| `\ddd` over 255, lone high byte, escape at string end | **tested** | unit: `decimal escape '\256' is too large`, `string is not UTF-8`, `unfinished string` |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) + AE (varargs) + AF (pcall) regression | **tested** | same default run, before AG |
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AG, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.23`):
+
+```
+== AG: literals — long strings, hex numbers and decimal escapes ==
+  the literals program's print([[hi]], 0xff, "\065\066"): hi	255	AB
+  the levelled long string program's print([==[a]]b]==]): a]]b
+  the hex-float program's print(0x1.8p1, 0XFF): 3	255
+  the third computer unchanged by the literals programs: nil
+PASS: (0.2.23) … (+ EXIT:0)
+```
+
+Phases V, W, X, Y, Z, AA, AB, AC, AD, AE and AF are green earlier in the
+same run. `SELFTEST=literals` expects `bye` for the first value and ends
+`FAIL: the literals program's print([[hi]], 0xff, "\065\066"): expected [bye<TAB>255<TAB>AB], got [hi<TAB>255<TAB>AB] …`
++ `EXIT:1` at phase AG (`e2e-selftest-literals.log`; V/W/X/Y/Z/AA/AB/AC/AD/AE/AF
+green before it in that run). No screenshot leg was run
+(`--offscreen` chat/screen readouts only; the claim has no rendered output),
+so no visual check is claimed. The older `SELFTEST` legs were not re-run at
+0.2.23; their logs remain the earlier runs and are not claimed here.
+
+**Delivered package 0.2.23:** **186,240 B**, sha256
+`489e6c5c66ee94152c07d9df45072f009ec55ba96cd52f8d7710313d3a98afc1`, 185 entries, no
+packed `Cargo.lock`; two builds `cmp`-identical (`literals-0.2.23-build.log`).
+`check` exit 0 (`computercraft 0.2.23 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
+`HORIZON_SDK_BASE` at the pin channel and `--build` naming the full pin sha)
+(`literals-0.2.23-check-fits.log`); `verify-sdk-package.py computercraft` exit 0
+(1/1; `literals-0.2.23-verify-package.log`).
+
+### Changelog for the update (append to the 0.2.22 record)
+
+> Changes in 0.2.23 — **the remaining literal forms in the Lua subset's
+> lexer**. Programs can now write long-bracket strings (`[[hi]]`, and
+> levelled `[==[…]==]` closing only at its own level, the first newline
+> after the opening bracket skipped and no escapes inside), hex literals
+> (`0xff` is 255, `0XFF` likewise, and hex floats such as `0x1.8p1` are
+> 3), and `\ddd` decimal escapes in quoted strings (one to three digits
+> naming one byte, so `"\065\066"` is `AB`; a value over 255 is refused
+> and a lone byte at or above `0x80` keeps the subset's UTF-8 rule).
+> Malformed hex and an unterminated long string are syntax errors in the
+> lexer's existing wording, and every literal that already parsed reads
+> exactly as it did. Complete CCPL source inside the package.
 
 ## Next slice
 
-**Family:** **long strings, hex literals and `\ddd` escapes** in the Lua
-subset's lexer — the remaining literal items on §"Gaps" ("Language
-features": `[[…]]`, hex literals, `\ddd` escapes), after generic `for`
-(still behind an iterator-function surface this subset cannot mint from a
-builtin) and metamethods (a larger surface: metatables would touch
-indexing, arithmetic and length on every value). **What was found:** the
-lexer today reads only quoted strings with the simple escapes, decimal
-numbers, and `--[[ ]]` comments — so `print([[hi]])` is a syntax error,
-`0xff` reads as `0` followed by a name, and `"\065"` is not the byte `A`.
-All three are lexer-only shapes with no new semantics: a long bracket
-string is literal text up to its matching close, a hex literal is a number
-the existing float model already holds, and `\ddd` is one byte of a quoted
-string. **Why it fits the tier (`deep`):** further subset behaviour behind
-the existing computer, no new content, renderer or API surface, and replay
-is untouched (the decoded values are rebuilt per pass like every literal).
-**In-game assertion:** load
-`print([[hi]], 0xff, "\065\066")` and require screen lines exactly
-`hi<TAB>255<TAB>AB`; `SELFTEST=literals` inverting the first value to
-`FAIL`/`EXIT:1`, and phases V/W/X/Y/Z/AA/AB/AC/AD/AE/AF green in the same
-run.
+**Family:** **generic `for` (`for k, v in pairs(t) do … end`) — probe
+first, then implement only if the iterator surface can be minted.**
+This is the next language item on §"Gaps" after the literals, ahead of
+metamethods (a larger surface: metatables would touch indexing,
+arithmetic and length on every value) and the string/table/math/os
+libraries. **What was found:** slice 23's proposal left generic `for`
+"behind an iterator-function surface this subset cannot mint from a
+builtin" — but slices 17/21/22 have since given the subset function
+values, multiple returns and varargs, so the question is now empirical:
+can a builtin (or the evaluator itself) produce the
+iterator/state/control triple generic `for` drives, against this
+subset's *value* tables (slice 14: deterministic `BTreeMap` order,
+copy-on-assign), without a snapshot a replay could not repeat? **Why
+it fits the tier (`deep`):** evaluator behaviour behind the existing
+computer, no new content or API surface; if the probe shows a builtin
+cannot mint the iterator function value, the slice stops as
+`blocked(iterator-function-surface)` with the measurement, as slice 13
+did for rednet. **In-game assertion:** load
+`for k, v in pairs({a = 1}) do print(k, v) end` and require screen
+lines exactly `a<TAB>1`; `SELFTEST=generic-for` inverting the value to
+`FAIL`/`EXIT:1`, and phases V–AG green in the same run.
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.22, 183,502 B, sha256 `8a29d675ff6896bfc6c38379f7fbb0a2e18421a13440b2dd52b9db9baaf7e7aa`, 185 entries, at the pin
+**Current — 0.2.23, 186,240 B, sha256 `489e6c5c66ee94152c07d9df45072f009ec55ba96cd52f8d7710313d3a98afc1`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-24 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.23-literals.log` (the runtime red run,
+`240 passed; 11 failed`, `TEST_EXIT:101`), `literals-0.2.23-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **251 passed**), `literals-0.2.23-build.log`
+(two lock-free builds `cmp`-identical), `literals-0.2.23-check-fits.log` (`check` 0, `fits` 0
+with `--build` naming the full pin sha), `literals-0.2.23-verify-package.log` (exit 0, 1/1),
+`literals-0.2.23-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.23`), and `e2e-default.log` (phases A–AG, G;
+phase AG printing exactly `hi<TAB>255<TAB>AB`, `a]]b` and `3<TAB>255`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF green earlier in the same run) /
+`e2e-selftest-literals.log` (`FAIL` + `EXIT:1` at phase AG) — the same two logs are copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.23; `check-e2e-logs.py computercraft --strict` counts both copies.
+
+**Previous — 0.2.22, 183,502 B, sha256 `8a29d675ff6896bfc6c38379f7fbb0a2e18421a13440b2dd52b9db9baaf7e7aa`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-23 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.22-pcall.log` (the runtime red run,
 `232 passed; 8 failed`, `TEST_EXIT:101`), `pcall-0.2.22-ladder.log` (fmt 0, clippy
