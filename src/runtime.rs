@@ -1700,9 +1700,9 @@ pub enum LuaValue {
     /// scope frames that were live where it was defined.
     Function(Box<LuaFunction>),
     /// A builtin function value (see [`BuiltinFunction`]): minted as the
-    /// first value of a `pairs`/`ipairs` triple or by a `string.*` field
-    /// read, callable exactly like a function value, and — like one —
-    /// without a snapshot form.
+    /// first value of a `pairs`/`ipairs` triple or by a `string.*` /
+    /// `table.*` field read, callable exactly like a function value, and —
+    /// like one — without a snapshot form.
     Builtin(BuiltinFunction),
 }
 
@@ -1713,8 +1713,14 @@ pub enum LuaValue {
 /// are the string library (slice 27): a field read (`string.upper`,
 /// `("hi").upper`) mints the value, callable like a function, while a
 /// named call (`string.upper("hi")`) reaches the same implementation
-/// through `invoke_multi`. Every other named builtin (`print`,
-/// `os.pullEvent`, …) stays a name, not a value, as before. Equality is
+/// through `invoke_multi`. The `Table*` variants are the table library
+/// (slice 28): a `table.insert` field read mints the value and a named
+/// `table.insert(…)` call reaches the same implementation; the four
+/// mutating functions (`insert`/`remove`/`move`/`sort`) answer a mutated
+/// copy internally, which a direct call writes back to a plain-name
+/// argument (the slice-26 statement-form rule, generalised in
+/// `call_multi`). Every other named builtin (`print`, `os.pullEvent`, …)
+/// stays a name, not a value, as before. Equality is
 /// by kind, as a function's identity is; a builtin never equals a
 /// program-defined function. Like a function, a builtin has no snapshot
 /// form: saved events encode it as nil and rednet refuses it.
@@ -1753,6 +1759,20 @@ pub enum BuiltinFunction {
     StringGmatch,
     /// `string.gsub`: `blocked(pattern-engine)`.
     StringGsub,
+    /// `table.insert(list[, pos], value)`: inserts into the array prefix.
+    TableInsert,
+    /// `table.remove(list[, pos])`: removes from the array prefix.
+    TableRemove,
+    /// `table.concat(list[, sep[, i[, j]]])`: joins a range as text.
+    TableConcat,
+    /// `table.pack(...)`: packs arguments into a table with an `n` field.
+    TablePack,
+    /// `table.unpack(list[, i[, j]])`: answers a range as multiple values.
+    TableUnpack,
+    /// `table.move(src, f, e, destpos[, dest])`: copies a range (5.3 shape).
+    TableMove,
+    /// `table.sort(list[, comp])`: sorts the array prefix in place.
+    TableSort,
 }
 
 /// A Lua function value: parameters, a body (owned AST), and the captured
@@ -1954,6 +1974,19 @@ impl LuaTable {
     /// entry, and a control that is no entry still resumes at the next
     /// key past it (Lua leaves a foreign key undefined; the sorted scan
     /// is this subset's deterministic reading, reproducible on replay).
+    /// The value at array position `index` (1-based), or `nil` at a hole —
+    /// the read every `table.*` range walks.
+    fn array_get(&self, index: usize) -> LuaValue {
+        self.get(&LuaValue::Number(index as f64))
+            .unwrap_or(LuaValue::Nil)
+    }
+
+    /// Stores `value` at array position `index` (1-based); a `nil` value
+    /// removes the entry, as [`LuaTable::set`] does everywhere.
+    fn array_set(&mut self, index: usize, value: LuaValue) -> Result<(), String> {
+        self.set(LuaValue::Number(index as f64), value)
+    }
+
     fn entry_after(&self, control: &LuaValue) -> Result<Option<(LuaValue, LuaValue)>, String> {
         use core::ops::Bound::{Excluded, Unbounded};
         if *control == LuaValue::Nil {
@@ -2208,7 +2241,52 @@ fn string_callee(builtin: BuiltinFunction) -> &'static str {
         BuiltinFunction::Next | BuiltinFunction::IpairsNext => {
             unreachable!("iterator builtins have no string callee name")
         }
+        _ => unreachable!("non-string builtins have no string callee name"),
     }
+}
+
+/// The table-library builtin a field name denotes (`insert`, `sort`, …),
+/// or `None` when the `table` library has no such field (the read then
+/// answers `nil`, as a `string.*` unknown field does).
+fn table_builtin_of(field: &str) -> Option<BuiltinFunction> {
+    Some(match field {
+        "insert" => BuiltinFunction::TableInsert,
+        "remove" => BuiltinFunction::TableRemove,
+        "concat" => BuiltinFunction::TableConcat,
+        "pack" => BuiltinFunction::TablePack,
+        "unpack" => BuiltinFunction::TableUnpack,
+        "move" => BuiltinFunction::TableMove,
+        "sort" => BuiltinFunction::TableSort,
+        _ => return None,
+    })
+}
+
+/// The callee name a table builtin's bad-argument errors carry.
+fn table_callee(builtin: BuiltinFunction) -> &'static str {
+    match builtin {
+        BuiltinFunction::TableInsert => "table.insert",
+        BuiltinFunction::TableRemove => "table.remove",
+        BuiltinFunction::TableConcat => "table.concat",
+        BuiltinFunction::TablePack => "table.pack",
+        BuiltinFunction::TableUnpack => "table.unpack",
+        BuiltinFunction::TableMove => "table.move",
+        BuiltinFunction::TableSort => "table.sort",
+        _ => unreachable!("non-table builtins have no table callee name"),
+    }
+}
+
+/// Whether `builtin` is one of the table library's minted values.
+fn is_table_builtin(builtin: BuiltinFunction) -> bool {
+    matches!(
+        builtin,
+        BuiltinFunction::TableInsert
+            | BuiltinFunction::TableRemove
+            | BuiltinFunction::TableConcat
+            | BuiltinFunction::TablePack
+            | BuiltinFunction::TableUnpack
+            | BuiltinFunction::TableMove
+            | BuiltinFunction::TableSort
+    )
 }
 
 /// One `string.format` conversion's flags (`%05d`, `%-8s`, …).
@@ -2252,6 +2330,11 @@ impl From<LuaError> for Abort {
 }
 
 type FlowResult<T> = Result<T, Abort>;
+
+/// What a `table.*` builtin answers: the program-visible values plus,
+/// for a mutating function, the write-back `(argument index, mutated
+/// table)` that `call_multi` applies to a plain-name argument.
+type TableBuiltinAnswer = (Vec<Value>, Option<(usize, Value)>);
 
 /// How a block ends. `Break` is distinct from `Return`: only the innermost
 /// enclosing loop catches it (and then execution continues after that loop),
@@ -2376,6 +2459,25 @@ impl Machine<'_> {
         Ok(resolved)
     }
 
+    /// The table builtin a named callee denotes *directly*: a minted
+    /// builtin value reached by resolving the name (a local or a raw table
+    /// field holding `table.sort`, say), or a `table.<field>` name whose
+    /// root no program defined. `None` for everything else, including a
+    /// defined root whose field is some other value (a program's own
+    /// `table` table shadows the library) and a dotted path an `__index`
+    /// metamethod would answer — that walk belongs to
+    /// [`Self::call_named_multi`], and re-walking it here would call the
+    /// metamethod twice. Pure lookup: no evaluation, no suspension.
+    fn direct_table_builtin(&self, callee: &str) -> Option<BuiltinFunction> {
+        if let Some(value) = self.resolved_callee(callee) {
+            return match value {
+                Value::Builtin(builtin) if is_table_builtin(builtin) => Some(builtin),
+                _ => None,
+            };
+        }
+        callee.strip_prefix("table.").and_then(table_builtin_of)
+    }
+
     /// Calls the call expression `expression` and keeps every value it
     /// returns: a named call through [`Self::call_named_multi`], a
     /// computed-callee call through [`Self::call_value_multi`]. The
@@ -2385,6 +2487,25 @@ impl Machine<'_> {
         match expression {
             Expr::Call { callee, args } => {
                 let arguments = self.evaluate_list(args)?;
+                // Slice 28 write-back, generalising slice 26's below: when
+                // the callee resolves directly to a minted table builtin
+                // (a `table.*` name with no program-defined root, or a
+                // builtin stored in a local/table field reached by name),
+                // the mutated copy the builtin answers internally is
+                // written back to the target argument when that argument
+                // is a plain name, so the statement form `table.sort(t)`
+                // mutates exactly like assignment form. Any other
+                // argument shape keeps copy semantics (see notes.md).
+                if let Some(builtin) = self.direct_table_builtin(callee) {
+                    self.tick()?;
+                    let (answered, writeback) = self.table_builtin_multi(builtin, &arguments)?;
+                    if let Some((index, value)) = writeback
+                        && let Some(Expr::Name(name)) = args.get(index)
+                    {
+                        self.assign(name, value);
+                    }
+                    return Ok(answered);
+                }
                 let answered = self.call_named_multi(callee, &arguments)?;
                 // Slice 26 write-back: tables are values here, so the
                 // `setmetatable` builtin attaches to a copy and answers it;
@@ -2403,9 +2524,25 @@ impl Machine<'_> {
                 Ok(answered)
             }
             Expr::CallValue { callee, args } => {
-                let callee = self.evaluate(callee)?;
+                let callee_value = self.evaluate(callee)?;
                 let arguments = self.evaluate_list(args)?;
-                self.call_value_multi(callee, &arguments)
+                // The computed-callee twin of the named write-back above:
+                // `local f = table.sort; f(t)` mutates `t` exactly as the
+                // named call does, because the callee evaluated to the
+                // same minted builtin and the target is a plain name.
+                if let Value::Builtin(builtin) = callee_value
+                    && is_table_builtin(builtin)
+                {
+                    self.tick()?;
+                    let (answered, writeback) = self.table_builtin_multi(builtin, &arguments)?;
+                    if let Some((index, value)) = writeback
+                        && let Some(Expr::Name(name)) = args.get(index)
+                    {
+                        self.assign(name, value);
+                    }
+                    return Ok(answered);
+                }
+                self.call_value_multi(callee_value, &arguments)
             }
             Expr::Vararg => self.vararg_values(),
             other => Ok(vec![self.evaluate(other)?]),
@@ -2465,6 +2602,21 @@ impl Machine<'_> {
             | BuiltinFunction::StringMatch
             | BuiltinFunction::StringGmatch
             | BuiltinFunction::StringGsub => self.string_builtin_multi(builtin, arguments),
+            BuiltinFunction::TableInsert
+            | BuiltinFunction::TableRemove
+            | BuiltinFunction::TableConcat
+            | BuiltinFunction::TablePack
+            | BuiltinFunction::TableUnpack
+            | BuiltinFunction::TableMove
+            | BuiltinFunction::TableSort => {
+                // Through this door (a value call, `pcall`, …) there is no
+                // target argument expression to write a mutation back to,
+                // so the internal write-back is dropped, exactly as
+                // slice 26's `setmetatable` through `pcall` keeps copy
+                // semantics. Direct calls are intercepted in `call_multi`
+                // before they reach here and keep their write-back.
+                Ok(self.table_builtin_multi(builtin, arguments)?.0)
+            }
         }
     }
 
@@ -2701,9 +2853,464 @@ impl Machine<'_> {
                 format!("{callee} is blocked(pattern-engine)"),
             )
             .into()),
-            BuiltinFunction::Next | BuiltinFunction::IpairsNext => {
-                unreachable!("iterator builtins are not string functions")
+            BuiltinFunction::Next
+            | BuiltinFunction::IpairsNext
+            | BuiltinFunction::TableInsert
+            | BuiltinFunction::TableRemove
+            | BuiltinFunction::TableConcat
+            | BuiltinFunction::TablePack
+            | BuiltinFunction::TableUnpack
+            | BuiltinFunction::TableMove
+            | BuiltinFunction::TableSort => {
+                unreachable!("non-string builtins are not string functions")
             }
+        }
+    }
+
+    /// The table library (slice 28), called by name (`table.sort(…)`) or
+    /// as a minted builtin value: one door, both ways. It answers the
+    /// program-visible values plus, for the four mutating functions, the
+    /// write-back `call_multi` applies when the target argument was a
+    /// plain name — `(argument index, mutated table)`. Every mutation
+    /// happens on a clone of the argument table and is only handed back
+    /// on success, so a refused call (bounds, entry budget, comparator)
+    /// leaves the program's table unchanged. Array positions read the
+    /// contiguous prefix `#t` (slice 14); negative positions adjust
+    /// against it (`adjust_position`), the one stated reading. Results
+    /// are plain values and snapshot like every value; the builtin
+    /// values themselves have no snapshot form and replay re-mints them.
+    fn table_builtin_multi(
+        &mut self,
+        builtin: BuiltinFunction,
+        arguments: &[Value],
+    ) -> FlowResult<TableBuiltinAnswer> {
+        let callee = table_callee(builtin);
+        match builtin {
+            BuiltinFunction::TableInsert => {
+                let Value::Table(mut table) = self.table_argument(callee, arguments)? else {
+                    unreachable!("table_argument only answers a table");
+                };
+                let border = table.border_len();
+                let (position, value) = match arguments.len() {
+                    // The bare append form needs its value: argument #2.
+                    0 | 1 => {
+                        return Err(self.bad_table_argument(callee, 2, "value", "no value"));
+                    }
+                    2 => (border as i64 + 1, arguments[1].clone()),
+                    _ => (
+                        Self::adjust_position(self.integer_argument(callee, arguments, 1)?, border),
+                        arguments[2].clone(),
+                    ),
+                };
+                if position < 1 || position > border as i64 + 1 {
+                    return Err(self.position_out_of_bounds(callee, 2));
+                }
+                let position = position as usize;
+                for index in (position..=border).rev() {
+                    self.tick()?;
+                    let shifted = table.array_get(index);
+                    table
+                        .array_set(index + 1, shifted)
+                        .map_err(|message| self.table_abort(message))?;
+                }
+                table
+                    .array_set(position, value)
+                    .map_err(|message| self.table_abort(message))?;
+                Ok((Vec::new(), Some((0, Value::Table(table)))))
+            }
+            BuiltinFunction::TableRemove => {
+                let Value::Table(mut table) = self.table_argument(callee, arguments)? else {
+                    unreachable!("table_argument only answers a table");
+                };
+                let border = table.border_len();
+                if border == 0 && arguments.len() < 2 {
+                    // The default call on an empty list: the adopted edge
+                    // answers nil before any bounds check (position 0 is
+                    // only ever the empty list's default).
+                    return Ok((vec![Value::Nil], None));
+                }
+                let position = if arguments.len() >= 2 {
+                    Self::adjust_position(self.integer_argument(callee, arguments, 1)?, border)
+                } else {
+                    border as i64
+                };
+                if position < 1 || position > border as i64 + 1 {
+                    return Err(self.position_out_of_bounds(callee, 2));
+                }
+                if position as usize == border + 1 {
+                    // The empty-table default and an explicit position one
+                    // past the end: the adopted edge answers nil, unchanged.
+                    return Ok((vec![Value::Nil], None));
+                }
+                let position = position as usize;
+                let removed = table.array_get(position);
+                for index in position..border {
+                    self.tick()?;
+                    let shifted = table.array_get(index + 1);
+                    table
+                        .array_set(index, shifted)
+                        .map_err(|message| self.table_abort(message))?;
+                }
+                table
+                    .array_set(border, Value::Nil)
+                    .map_err(|message| self.table_abort(message))?;
+                Ok((vec![removed], Some((0, Value::Table(table)))))
+            }
+            BuiltinFunction::TableConcat => {
+                let Value::Table(table) = self.table_argument(callee, arguments)? else {
+                    unreachable!("table_argument only answers a table");
+                };
+                let border = table.border_len();
+                // The separator accepts a number as its text, exactly as
+                // the `..` operator reads its operands in this subset.
+                let separator = match arguments.get(1) {
+                    None | Some(Value::Nil) => String::new(),
+                    Some(Value::Str(text)) => text.clone(),
+                    Some(Value::Number(number)) => format_number(*number),
+                    Some(other) => {
+                        return Err(self.bad_table_argument(
+                            callee,
+                            2,
+                            "string",
+                            other.type_name(),
+                        ));
+                    }
+                };
+                let first = Self::adjust_position(
+                    self.optional_integer_argument(callee, arguments, 2, 1)?,
+                    border,
+                );
+                if first < 1 {
+                    return Err(self.position_out_of_bounds(callee, 3));
+                }
+                let last = Self::adjust_position(
+                    self.optional_integer_argument(callee, arguments, 3, border as i64)?,
+                    border,
+                );
+                if first > last {
+                    return Ok((vec![Value::Str(String::new())], None));
+                }
+                // Measure before joining, as `string.rep` does: the byte
+                // budget refuses a result it would cross, and a non-text
+                // element (a hole included) refuses at its own index.
+                let mut pieces: Vec<String> = Vec::new();
+                let mut total: Option<usize> = Some(0);
+                for index in first..=last {
+                    self.tick()?;
+                    let text = match table.array_get(index as usize) {
+                        Value::Str(text) => text,
+                        Value::Number(number) => format_number(number),
+                        _ => {
+                            return Err(LuaError::runtime(
+                                self.line,
+                                format!("invalid value (at index {index}) in table for 'concat'"),
+                            )
+                            .into());
+                        }
+                    };
+                    let extra = text.len()
+                        + if pieces.is_empty() {
+                            0
+                        } else {
+                            separator.len()
+                        };
+                    total = total.and_then(|running| running.checked_add(extra));
+                    if total.is_none_or(|running| running > MAX_STRING_BYTES) {
+                        return Err(self.string_too_long().into());
+                    }
+                    pieces.push(text);
+                }
+                Ok((vec![Value::Str(pieces.join(&separator))], None))
+            }
+            BuiltinFunction::TablePack => {
+                let mut table = LuaTable::default();
+                for (offset, value) in arguments.iter().enumerate() {
+                    self.tick()?;
+                    table
+                        .array_set(offset + 1, value.clone())
+                        .map_err(|message| self.table_abort(message))?;
+                }
+                table
+                    .set(
+                        Value::Str("n".to_owned()),
+                        Value::Number(arguments.len() as f64),
+                    )
+                    .map_err(|message| self.table_abort(message))?;
+                Ok((vec![Value::Table(Box::new(table))], None))
+            }
+            BuiltinFunction::TableUnpack => {
+                let Value::Table(table) = self.table_argument(callee, arguments)? else {
+                    unreachable!("table_argument only answers a table");
+                };
+                let border = table.border_len();
+                let first = Self::adjust_position(
+                    self.optional_integer_argument(callee, arguments, 1, 1)?,
+                    border,
+                );
+                if first < 1 {
+                    return Err(self.position_out_of_bounds(callee, 2));
+                }
+                let last = Self::adjust_position(
+                    self.optional_integer_argument(callee, arguments, 2, border as i64)?,
+                    border,
+                );
+                if first > last {
+                    return Ok((Vec::new(), None));
+                }
+                let count = last - first + 1;
+                if count > MAX_TABLE_ENTRIES as i64 {
+                    return Err(LuaError::runtime(
+                        self.line,
+                        format!(
+                            "too many results to unpack (the subset stops at {MAX_TABLE_ENTRIES} results)"
+                        ),
+                    )
+                    .into());
+                }
+                let mut answers = Vec::new();
+                for index in first..=last {
+                    self.tick()?;
+                    answers.push(table.array_get(index as usize));
+                }
+                Ok((answers, None))
+            }
+            BuiltinFunction::TableMove => {
+                let source = self.table_argument(callee, arguments)?;
+                let first = self.integer_argument(callee, arguments, 1)?;
+                let last = self.integer_argument(callee, arguments, 2)?;
+                let destination_at = self.integer_argument(callee, arguments, 3)?;
+                let (destination_index, mut destination) = match arguments.get(4) {
+                    None | Some(Value::Nil) => (0, source.clone()),
+                    Some(value @ Value::Table(_)) => (4, value.clone()),
+                    Some(other) => {
+                        return Err(self.bad_table_argument(callee, 5, "table", other.type_name()));
+                    }
+                };
+                let Value::Table(source_table) = &source else {
+                    unreachable!("table_argument only answers a table");
+                };
+                let source_border = source_table.border_len();
+                let first = Self::adjust_position(first, source_border);
+                let last = Self::adjust_position(last, source_border);
+                if first < 1 {
+                    return Err(self.position_out_of_bounds(callee, 2));
+                }
+                let Value::Table(destination_table) = &destination else {
+                    unreachable!("checked above");
+                };
+                let destination_border = destination_table.border_len();
+                let at = Self::adjust_position(destination_at, destination_border);
+                if at < 1 {
+                    return Err(self.position_out_of_bounds(callee, 4));
+                }
+                if first <= last {
+                    // Snapshot the source range first: an overlapping
+                    // same-table move copies as if through a temporary
+                    // (the stated reading), and a nil slot removes the
+                    // destination entry when it lands.
+                    let mut range = Vec::new();
+                    for index in first..=last {
+                        self.tick()?;
+                        range.push(source_table.array_get(index as usize));
+                    }
+                    let Value::Table(destination_table) = &mut destination else {
+                        unreachable!("checked above");
+                    };
+                    for (offset, value) in range.into_iter().enumerate() {
+                        destination_table
+                            .array_set(at as usize + offset, value)
+                            .map_err(|message| self.table_abort(message))?;
+                    }
+                }
+                let answer = destination.clone();
+                Ok((vec![answer], Some((destination_index, destination))))
+            }
+            BuiltinFunction::TableSort => {
+                let Value::Table(mut table) = self.table_argument(callee, arguments)? else {
+                    unreachable!("table_argument only answers a table");
+                };
+                let comparator = match arguments.get(1) {
+                    None | Some(Value::Nil) => None,
+                    Some(value @ (Value::Function(_) | Value::Builtin(_))) => Some(value.clone()),
+                    Some(value @ Value::Table(_))
+                        if metamethod_of(value, "__call") != Value::Nil =>
+                    {
+                        Some(value.clone())
+                    }
+                    Some(other) => {
+                        return Err(self.bad_table_argument(
+                            callee,
+                            2,
+                            "function",
+                            other.type_name(),
+                        ));
+                    }
+                };
+                let border = table.border_len();
+                let elements: Vec<Value> =
+                    (1..=border).map(|index| table.array_get(index)).collect();
+                let sorted = self.sort_values(elements, comparator.as_ref())?;
+                for (offset, value) in sorted.into_iter().enumerate() {
+                    table
+                        .array_set(offset + 1, value)
+                        .map_err(|message| self.table_abort(message))?;
+                }
+                Ok((Vec::new(), Some((0, Value::Table(table)))))
+            }
+            BuiltinFunction::Next
+            | BuiltinFunction::IpairsNext
+            | BuiltinFunction::StringLen
+            | BuiltinFunction::StringUpper
+            | BuiltinFunction::StringLower
+            | BuiltinFunction::StringSub
+            | BuiltinFunction::StringRep
+            | BuiltinFunction::StringReverse
+            | BuiltinFunction::StringByte
+            | BuiltinFunction::StringChar
+            | BuiltinFunction::StringFormat
+            | BuiltinFunction::StringFind
+            | BuiltinFunction::StringMatch
+            | BuiltinFunction::StringGmatch
+            | BuiltinFunction::StringGsub => {
+                unreachable!("non-table builtins are not table functions")
+            }
+        }
+    }
+
+    /// A position adjusted against a border: a negative position counts
+    /// back from the end (`-1` is the last array element), as the stated
+    /// reading in `notes.md` adopts for every `table.*` function.
+    fn adjust_position(position: i64, border: usize) -> i64 {
+        if position < 0 {
+            border as i64 + position + 1
+        } else {
+            position
+        }
+    }
+
+    /// Lua's bad-argument wording for the table library's own checks.
+    fn bad_table_argument(
+        &self,
+        callee: &str,
+        argument: usize,
+        expected: &str,
+        got: &str,
+    ) -> Abort {
+        LuaError::runtime(
+            self.line,
+            format!("bad argument #{argument} to '{callee}' ({expected} expected, got {got})"),
+        )
+        .into()
+    }
+
+    /// Lua's out-of-bounds wording for a table position argument.
+    fn position_out_of_bounds(&self, callee: &str, argument: usize) -> Abort {
+        LuaError::runtime(
+            self.line,
+            format!("bad argument #{argument} to '{callee}' (position out of bounds)"),
+        )
+        .into()
+    }
+
+    /// A table mutation refusal (`LuaTable::set`'s own wording) at this line.
+    fn table_abort(&self, message: String) -> Abort {
+        LuaError::runtime(self.line, message).into()
+    }
+
+    /// Stable merge sort over owned element copies (slice 28): the
+    /// comparator is called sequentially — never from inside a Rust
+    /// closure that could not propagate an abort — so a comparator error
+    /// or suspension unwinds with the working copy discarded, and
+    /// deterministic replay re-runs the identical comparisons from the
+    /// identical order. The default order is the subset's `compare`;
+    /// an incomparable pair refuses with `<`'s own wording.
+    fn sort_values(
+        &mut self,
+        values: Vec<Value>,
+        comparator: Option<&Value>,
+    ) -> FlowResult<Vec<Value>> {
+        let mut sorted = values;
+        let mut auxiliary = sorted.clone();
+        self.merge_sort(&mut sorted, &mut auxiliary, comparator)?;
+        Ok(sorted)
+    }
+
+    fn merge_sort(
+        &mut self,
+        values: &mut [Value],
+        auxiliary: &mut [Value],
+        comparator: Option<&Value>,
+    ) -> FlowResult<()> {
+        if values.len() <= 1 {
+            return Ok(());
+        }
+        let middle = values.len() / 2;
+        let (left, right) = values.split_at_mut(middle);
+        let (aux_left, aux_right) = auxiliary.split_at_mut(middle);
+        self.merge_sort(left, aux_left, comparator)?;
+        self.merge_sort(right, aux_right, comparator)?;
+        // Merge the two runs through the auxiliary buffer (stable: the
+        // left run wins ties), then copy the run back.
+        let (left, right) = values.split_at(middle);
+        let mut left_at = 0usize;
+        let mut right_at = 0usize;
+        let mut out_at = 0usize;
+        while left_at < left.len() && right_at < right.len() {
+            let take_right = self.sort_less(&right[right_at], &left[left_at], comparator)?;
+            if take_right {
+                auxiliary[out_at] = right[right_at].clone();
+                right_at += 1;
+            } else {
+                auxiliary[out_at] = left[left_at].clone();
+                left_at += 1;
+            }
+            out_at += 1;
+        }
+        while left_at < left.len() {
+            auxiliary[out_at] = left[left_at].clone();
+            left_at += 1;
+            out_at += 1;
+        }
+        while right_at < right.len() {
+            auxiliary[out_at] = right[right_at].clone();
+            right_at += 1;
+            out_at += 1;
+        }
+        values[..out_at].clone_from_slice(&auxiliary[..out_at]);
+        Ok(())
+    }
+
+    /// Whether `left` sorts before `right`: one tick per comparison (the
+    /// comparator call's own tick, or this tick for the default order),
+    /// then the comparator's first answer's truthiness — or `compare`.
+    fn sort_less(
+        &mut self,
+        left: &Value,
+        right: &Value,
+        comparator: Option<&Value>,
+    ) -> FlowResult<bool> {
+        match comparator {
+            None => {
+                self.tick()?;
+                match compare(left, right) {
+                    Some(ordering) => Ok(ordering.is_lt()),
+                    None => Err(LuaError::runtime(
+                        self.line,
+                        format!(
+                            "attempt to compare {} with {}",
+                            left.type_name(),
+                            right.type_name()
+                        ),
+                    )
+                    .into()),
+                }
+            }
+            Some(comparator) => Ok(self
+                .call_value_multi(comparator.clone(), &[left.clone(), right.clone()])?
+                .into_iter()
+                .next()
+                .unwrap_or(Value::Nil)
+                .truthy()),
         }
     }
 
@@ -3764,6 +4371,15 @@ impl Machine<'_> {
             // this before it is reached (see `call_named_multi`).
             return self.call_builtin_multi(builtin, arguments);
         }
+        if let Some(field) = callee.strip_prefix("table.")
+            && let Some(builtin) = table_builtin_of(field)
+        {
+            // The table library by name (slice 28): the same door a minted
+            // builtin value takes. Direct calls are intercepted earlier in
+            // `call_multi` for their write-back; this is the named-call
+            // fallback the same implementation answers through.
+            return self.call_builtin_multi(builtin, arguments);
+        }
         if callee == "os.pullEvent" {
             let filter = match arguments.first() {
                 None => None,
@@ -4296,6 +4912,21 @@ impl Machine<'_> {
                     return Ok(match &key {
                         Value::Str(field) => {
                             string_builtin_of(field).map_or(Value::Nil, Value::Builtin)
+                        }
+                        _ => Value::Nil,
+                    });
+                }
+                // The same minting read for the undefined global `table`
+                // (slice 28): `local f = table.sort` stores the builtin
+                // value, an unknown field answers nil, and a defined
+                // `table` shadows the library exactly as `string` does.
+                if let Expr::Name(root) = &**base
+                    && root == "table"
+                    && !self.is_defined("table")
+                {
+                    return Ok(match &key {
+                        Value::Str(field) => {
+                            table_builtin_of(field).map_or(Value::Nil, Value::Builtin)
                         }
                         _ => Value::Nil,
                     });
@@ -7200,5 +7831,318 @@ mod tests {
         let (outcome, lines) = events_run(program, &events);
         assert_eq!(outcome, Outcome::Done);
         assert_eq!(lines, ["HI\tel\t65536"]);
+    }
+
+    // ------------------------------------------------------------- table library
+
+    #[test]
+    fn table_sort_orders_the_border_and_leaves_other_keys() {
+        assert_eq!(
+            out("local t = {3, 1, 2} table.sort(t) print(t[1], t[2], t[3])"),
+            ["1\t2\t3"]
+        );
+        assert_eq!(
+            out(r#"local t = {"b", "a", "c"} table.sort(t) print(t[1], t[2], t[3])"#),
+            ["a\tb\tc"]
+        );
+        // Entries past the border and non-array keys are untouched.
+        assert_eq!(
+            out(
+                r#"local t = {3, 1, x = 9, [10] = "ten"} table.sort(t) print(t[1], t[2], t.x, t[10], #t)"#
+            ),
+            ["1\t3\t9\tten\t2"]
+        );
+        assert_eq!(
+            out("local t = {3, 1, [4] = 99} table.sort(t) print(t[1], t[2], t[4])"),
+            ["1\t3\t99"]
+        );
+    }
+
+    #[test]
+    fn table_sort_default_refuses_incomparable_pairs() {
+        for program in [
+            r#"local t = {1, "a"} table.sort(t)"#,
+            "local t = {true, false} table.sort(t)",
+            "local t = {{}, {}} table.sort(t)",
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to compare")),
+                "unexpected error for {program}: {error}"
+            );
+        }
+        // Atomic: the refusal leaves the program's table unchanged.
+        assert_eq!(
+            out(
+                r#"local t = {true, false} local ok, m = pcall(function() table.sort(t) end) print(ok, t[1])"#
+            ),
+            ["false\ttrue"]
+        );
+    }
+
+    #[test]
+    fn table_sort_comparator_forms() {
+        assert_eq!(
+            out(
+                "local t = {1, 3, 2} table.sort(t, function(a, b) return a > b end) print(t[1], t[2], t[3])"
+            ),
+            ["3\t2\t1"]
+        );
+        // A callable table (slice 26 __call) is a comparator too.
+        assert_eq!(
+            out(
+                "local c = setmetatable({}, {__call = function(_, a, b) return a > b end}) local t = {1, 3, 2} table.sort(t, c) print(t[1], t[2], t[3])"
+            ),
+            ["3\t2\t1"]
+        );
+        let error = err("table.sort({2, 1}, 42)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #2 to 'table.sort' (function expected, got number)"),
+            "unexpected error: {error}"
+        );
+        let error = err("table.sort({2, 1}, {})");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #2 to 'table.sort' (function expected, got table)"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn table_insert_positions_edges_and_returns() {
+        assert_eq!(
+            out(
+                "local t = {1, 2} table.insert(t, 3) print(#t, t[3]) local u = {1, 3} table.insert(u, 2, 2) print(u[1], u[2], u[3]) local v = {2, 3} table.insert(v, 1, 1) print(v[1], v[2], v[3])"
+            ),
+            ["3\t3", "1\t2\t3", "1\t2\t3"]
+        );
+        // A negative position adjusts against the border (the stated reading).
+        assert_eq!(
+            out("local t = {1, 2, 3} table.insert(t, -1, 99) print(t[3], t[4])"),
+            ["99\t3"]
+        );
+        // Insert answers no values: a plain assignment reads nil, and the
+        // write-back still lands (the call ran in a single-value context).
+        assert_eq!(
+            out("local t = {1} local x = table.insert(t, 2) print(x, #t)"),
+            ["nil\t2"]
+        );
+        // A nil value still shifts, then removes at the position (Lua's
+        // literal algorithm): the prefix ends at the new hole.
+        assert_eq!(
+            out("local t = {1, 2, 3} table.insert(t, 2, nil) print(t[1], t[2], t[3], #t)"),
+            ["1\tnil\t2\t1"]
+        );
+        let error = err("local t = {1, 2} table.insert(t, 5, 9)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #2 to 'table.insert' (position out of bounds)"),
+            "unexpected error: {error}"
+        );
+        let error = err("local t = {1, 2} table.insert(t, 0, 9)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #2 to 'table.insert' (position out of bounds)"),
+            "unexpected error: {error}"
+        );
+        let error = err("local t = {1, 2} table.insert(t)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #2 to 'table.insert' (value expected, got no value)"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn table_remove_positions_edges_and_returns() {
+        assert_eq!(
+            out(
+                "local t = {1, 2, 3} print(table.remove(t)) print(#t, t[1], t[2]) print(table.remove(t, 1)) print(#t, t[1]) local v = table.remove(t, 1) print(v, #t)"
+            ),
+            ["3", "2\t1\t2", "1", "1\t2", "2\t0"]
+        );
+        // Negative positions adjust against the border.
+        assert_eq!(
+            out("local t = {1, 2, 3} print(table.remove(t, -2)) print(t[1], t[2])"),
+            ["2", "1\t3"]
+        );
+        // An empty table and an explicit position past the end both answer
+        // nil and change nothing (the adopted edge).
+        assert_eq!(
+            out(
+                "local t = {} print(table.remove(t)) local u = {1, 2} print(table.remove(u, 3)) print(#u)"
+            ),
+            ["nil", "nil", "2"]
+        );
+        let error = err("local t = {1, 2} table.remove(t, 9)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #2 to 'table.remove' (position out of bounds)"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn table_concat_ranges_separators_and_errors() {
+        assert_eq!(
+            out(
+                r#"print(table.concat({1, 2, 3})) print(table.concat({1, 2, 3}, "-")) print(table.concat({"a", "b", "c"}, ",", 2)) print(table.concat({"a", "b", "c"}, ",", 1, -1)) print(table.concat({"a", "b"}, ",", 2, 1))"#
+            ),
+            ["123", "1-2-3", "b,c", "a,b,c", ""]
+        );
+        let error = err(r#"print(table.concat({"a", true}, "-"))"#);
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "invalid value (at index 2) in table for 'concat'"),
+            "unexpected error: {error}"
+        );
+        let error = err(r#"print(table.concat({"a", [3] = "c"}, "-", 1, 3))"#);
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "invalid value (at index 2) in table for 'concat'"),
+            "unexpected error: {error}"
+        );
+        let error = err(r#"print(table.concat({"a"}, true))"#);
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #2 to 'table.concat' (string expected, got boolean)"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn table_pack_and_unpack_keep_nil_holes() {
+        assert_eq!(
+            out(
+                "local p = table.pack(1, nil, 3) print(p.n, p[1], p[2], p[3]) local a, b, c = table.unpack(p, 1, p.n) print(a, b, c)"
+            ),
+            ["3\t1\tnil\t3", "1\tnil\t3"]
+        );
+        assert_eq!(
+            out(
+                r#"print(table.unpack({10, 20, 30})) print(table.unpack({10, 20, 30}, 2, 3)) print(table.unpack({10, 20, 30}, -2)) print(table.unpack({1, [3] = 3}, 1, 3))"#
+            ),
+            ["10\t20\t30", "20\t30", "20\t30", "1\tnil\t3"]
+        );
+        let error = err("print(table.unpack({1}, 1, 10001))");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("too many results to unpack")),
+            "unexpected error: {error}"
+        );
+        let error = err("print(table.unpack(42))");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "bad argument #1 to 'table.unpack' (table expected, got number)"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn table_move_copies_through_a_temporary() {
+        // A different destination, written back by the statement form.
+        assert_eq!(
+            out(
+                "local a = {1, 2, 3} local b = {} table.move(a, 1, 2, 1, b) print(b[1], b[2], a[1])"
+            ),
+            ["1\t2\t1"]
+        );
+        // Overlapping moves copy as if through a temporary (stated reading).
+        assert_eq!(
+            out(
+                "local t = {1, 2, 3, 4} table.move(t, 1, 3, 2) print(t[1], t[2], t[3], t[4]) local u = {1, 2, 3, 4} table.move(u, 2, 4, 1) print(u[1], u[2], u[3], u[4])"
+            ),
+            ["1\t1\t2\t3", "2\t3\t4\t4"]
+        );
+        // A negative destination position adjusts against the destination.
+        assert_eq!(
+            out("local a = {5} local b = {9, 9} table.move(a, 1, 1, -1, b) print(b[1], b[2])"),
+            ["9\t5"]
+        );
+        // f > e is a no-op that still answers the destination; a nil source
+        // slot removes the destination entry.
+        assert_eq!(
+            out(
+                "local a = {1, 2} local b = {7, 8} print(table.move(a, 2, 1, 1, b)[1]) local c = {[2] = 5} local d = {8, 8} table.move(c, 1, 2, 1, d) print(d[1], d[2])"
+            ),
+            ["7", "nil\t5"]
+        );
+        let error = err("local a = {1} local b = {} table.move(a, 0, 1, 1, b)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("table.move")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn table_builtins_are_callable_values_and_shadowed() {
+        // A field read mints the builtin value: callable through a local and
+        // through a raw table field, with statement-form write-back both ways.
+        assert_eq!(
+            out(
+                "local s = table.sort local t = {3, 1, 2} s(t) print(t[1], t[2], t[3]) local lib = {insert = table.insert} local u = {1} lib.insert(u, 2) print(#u, u[2])"
+            ),
+            ["1\t2\t3", "2\t2"]
+        );
+        assert_eq!(
+            out("print(table.sort) print(table.nope) print(table)"),
+            ["function", "nil", "nil"]
+        );
+        // A program-defined table shadows the library, as string does.
+        assert_eq!(
+            out(r#"local table = {sort = function(_) return "shadow" end} print(table.sort({}))"#),
+            ["shadow"]
+        );
+    }
+
+    #[test]
+    fn table_statement_form_writes_back_only_to_a_plain_name() {
+        // The slice-26 lesson: an indexed argument keeps copy semantics.
+        assert_eq!(
+            out("local u = {t = {3, 1, 2}} table.sort(u.t) print(u.t[1], u.t[2])"),
+            ["3\t1"]
+        );
+        // Through pcall there is no target expression, so a mutating value
+        // call's mutation is lost (blocked(pcall-table-writeback), pinned).
+        assert_eq!(
+            out("local t = {3, 1, 2} local ok = pcall(table.sort, t) print(ok, t[1], t[2], t[3])"),
+            ["true\t3\t1\t2"]
+        );
+        // Wrapped in a closure the write-back lands, as the notes direct.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function() table.sort(t) end) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn a_table_builtin_cannot_be_sent_over_rednet() {
+        let mut terminal = Terminal::new(51, 19);
+        let error = run_with(
+            "rednet.send(9, table.insert)",
+            &mut terminal,
+            &mut RednetStub::default(),
+        )
+        .expect_err("a builtin value cannot cross the snapshot boundary");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("function")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_sort_comparator_suspension_replays_identically() {
+        let program = "local seen = false local t = {3, 1, 2} table.sort(t, function(a, b) if not seen then seen = true local e, c = os.pullEvent('modem_message') end return a < b end) print(t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1\t2\t3"]);
     }
 }

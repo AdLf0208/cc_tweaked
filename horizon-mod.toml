@@ -77,8 +77,17 @@ name = "CC: Tweaked"
 # and a string.format subset (percent conversions s, d, i, f, x, X, o, c
 # with flags, width and precision). The pattern functions find, match,
 # gmatch and gsub are blocked(pattern-engine).
+# 0.2.27 is the table library: table.insert, table.remove, table.concat,
+# table.pack, table.unpack and table.move (the 5.3 shape), and table.sort
+# with its optional comparator, over the subset's owned value tables.
+# Mutating calls write back to a plain-name table argument (the slice-26
+# statement-form rule); a comparator suspension replays identically.
+# Sorting with no comparator whose ordering is inconsistent is never
+# detected (blocked(invalid-order-detection)), a comparator metatable
+# __lt is never consulted (blocked(metamethod-lt)), and a mutation made
+# through pcall does not write back (blocked(pcall-table-writeback)).
 # The registry entry, the file name and the release must agree.
-version = "0.2.26"
+version = "0.2.27"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -234,7 +243,19 @@ match, gmatch and gsub are blocked(pattern-engine) because the subset has no pat
 engine. The ROM, coroutines and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types
-are recorded gaps."""
+are recorded gaps. At 0.2.27 the Lua subset has the table library:
+table.insert and table.remove edit the array prefix (an explicit
+position past the end answers nil and changes nothing), table.concat
+joins a stated range under the same byte budget as concatenation,
+table.pack keeps the argument count in an n field so nil holes survive
+and table.unpack answers a range as multiple values, table.move copies
+a range as if through a temporary, and table.sort orders the array
+prefix with its optional comparator. Tables are values in this subset,
+so a mutating call writes its result back when its table argument is a
+plain name (a statement-form table.sort(t) sorts t), a comparator
+suspension abandons the pass for deterministic replay, and a mutation
+attempted through pcall does not write back. Complete CCPL source
+inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as
 # LICENSE; LICENSE-NOTICE.md records where every notice was read. Copyleft-style, rank 1:

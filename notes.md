@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.26` (metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, and the string library, in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.27` (metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, and the table library, in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -118,6 +118,11 @@ changes again;
 like `#`; positions count chars), callable as named builtins and as minted
 builtin values with no snapshot form; `find`/`match`/`gmatch`/`gsub` are
 `blocked(pattern-engine)`. `runtime.rs` changes again;
+`0.2.27` is **slice 28 — the table library** (§"Slice 28" below):
+`table.insert`/`remove`/`concat`/`pack`/`unpack`/`move`/`sort` over the
+subset's owned value tables, mutating calls writing back to a plain-name
+table argument and a comparator suspension replaying identically;
+`runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -194,6 +199,11 @@ One block, one program, one observable:
    `reverse`/`byte`/`char` and a `format` subset — `len` counts bytes
    like `#`, positions count chars over UTF-8 strings, results pass the
    byte budget; the pattern functions are `blocked(pattern-engine)`),
+   the table library (0.2.27: `insert`/`remove`/`concat`/`pack`/`unpack`/
+   `move`/`sort` over the array prefix of value tables — negative
+   positions adjust against `#t`, mutations are atomic clones written
+   back to a plain-name argument, `sort`'s comparator is called
+   sequentially so a suspension replays identically),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -403,7 +413,9 @@ recorded above, not by reproducing a broken behaviour.
   `pcall`/`error` (0.2.22 done), string library (0.2.26 done:
   `upper`/`lower`/`len`/`sub`/`rep`/`reverse`/`byte`/`char` and a `format`
   subset; `find`/`match`/`gmatch`/`gsub` `blocked(pattern-engine)`, see
-  slice 27), table/math/os libraries, `require`/`dofile`,
+  slice 27), table library (0.2.27 done: `insert`/`remove`/`concat`/
+  `pack`/`unpack`/`move`/`sort` over value tables, see slice 28),
+  math/os libraries, `require`/`dofile`,
   coroutines (the basis of every CC API), `#` on tables, integer
   division `//`, `goto`, long strings / hex literals / decimal escapes (0.2.23 done).
 - **Peripherals and the world — the asking half is DONE (slice 3, 0.2.3); the
@@ -2817,34 +2829,164 @@ entries, no packed `Cargo.lock`; two builds `cmp`-identical
 > gsub stay blocked(pattern-engine). Complete CCPL source inside the
 > package.
 
+## Slice 28 (0.2.27) — the table library
+
+**The gap line it comes from** (slice 27's `## Next slice`): *"the table
+library — probe first, then implement only the `table.*` surface
+(`insert`/`remove`/`concat`/`pack`/`unpack`/`move`/`sort`) the probe
+proves mintable over slice-14 value tables, ahead of math/os. In-game
+assertion: `local t = {3, 1, 2} table.sort(t) print(t[1], t[2], t[3])`
+→ exactly `1<TAB>2<TAB>3`; `SELFTEST=tablelib` inverts to
+`FAIL`/`EXIT:1`, phases V–AJ green."* The full probe is
+`../_shared/evidence/computercraft/repin-11cd443/tablelib-probe-0.2.27.md`;
+the verdicts below are its summary.
+
+**Probe first (recorded measurement).** At 0.2.26 no `table.*` callee
+exists: the red run answers `attempt to call a nil value (global
+'table.sort')` (and siblings), and a `table.<field>` read answers `nil`
+(the index special case covers only the `string` root). Tables are
+owned `BTreeMap` values (slice 14): `#t` is the contiguous prefix
+`1..=#t`, entries past the border are stored but invisible to `#`,
+`MAX_TABLE_ENTRIES` is 10,000, and slices 25/27 already proved callable
+builtin values ride the computed-call door with no snapshot form.
+
+**Coverage of the table slice**
+
+| family | state | how |
+|---|---|---|
+| `table.insert` | **tested** | unit: default append and explicit position shift, negative position adjusts against the border, bounds `1..=#t+1` with the position-out-of-bounds wording, a `nil` value shifts then removes at the position, no values answered, write-back to a plain-name list |
+| `table.remove` | **tested** | unit: default removes the last element, explicit positions shift down and answer the removed element, an empty list and `pos == #t+1` answer `nil` and change nothing |
+| `table.concat` | **tested** | unit: default empty separator, separators, explicit `i`/`j` ranges including negatives, `i > j` answers empty, a hole in an explicit range refuses at its index, a non-string/non-number element refuses, total size checked against the byte budget before allocating |
+| `table.pack` / `table.unpack` | **tested** | unit: `pack` keeps the argument count in the `n` field so nil holes survive (their slots stay absent), `unpack` answers a range as multiple values with holes answering `nil`, a range wider than the entry budget refuses before the answer list is built |
+| `table.move` | **tested** | unit: the adopted 5.3 shape (Lua 5.2 has no `table.move`) copies a range as if through a temporary, so overlapping same-table moves read the pre-move source; destination defaults to the source, `f > e` is a no-op answering the destination, a `nil` source slot removes the destination entry |
+| `table.sort` (default order) | **tested** | unit: numbers numerically and strings byte-lexicographically over the border only, entries past the border untouched, an incomparable pair refuses with the `attempt to compare` wording and leaves the table unchanged |
+| `table.sort` comparator | **tested** | unit: a user function, a minted builtin and a callable table all serve; a non-callable comparator refuses as a bad argument; the comparator receives element copies; a suspension inside the comparator discards the working copy and deterministic replay re-runs the whole sort from the original order |
+| statement-form write-back | **tested** | unit: a direct call whose target-table argument is a plain name writes the mutated table back (`table.sort(t)` sorts `t`); any other argument shape keeps copy semantics — mutate through `pcall` is lost, `blocked(pcall-table-writeback)` |
+| builtin values (`local f = table.sort`, table fields, shadowing) | **tested** | unit: minted builtin values callable through locals and table fields, a program-defined `table` shadows the library, the bare name `table` stays `nil` |
+| a table builtin at a snapshot boundary | **tested** | unit: a rednet send of a table builtin refuses like a function; results are plain values |
+| `sort` via `__lt`; inconsistent-comparator detection | **blocked(metamethod-lt)** / **blocked(invalid-order-detection)** | the default sort consults the subset's `compare` only (slice 26 left comparisons unadopted), and a valid comparator ordering is assumed as Lua's manual requires of the program |
+| global `unpack`; `print(table)` as a table | **not ported** | the brief names `table.unpack`; the bare global and the bare name stay `nil` |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) + AE (varargs) + AF (pcall) + AG (literals) + AH (generic for) + AI (metamethods) + AJ (strings) regression | **tested** | same default run, before AK |
+
+**Semantics adopted (each unit-tested):** the array part is the
+contiguous prefix `1..=#t` — `insert`/`remove`/`sort` operate only
+inside it; negative positions adjust against the border uniformly
+(the probe's one stated reading where Lua 5.2's per-function bounds
+differ); a mutating builtin works on a clone, so any error discards
+the copy and leaves the program's table unchanged; write-back follows
+the slice-26 rule generalised — a direct call with the target table as
+a plain-name argument writes back, other shapes do not. Numbers are
+not coerced where an integer is demanded, except `concat`'s separator
+and elements, which take a number's formatted text like the concat
+operator does. Snapshot rule, stated: results are plain values; the
+functions are minted builtin values with no snapshot form — a saved
+event encodes them as nil, a rednet send refuses them, and replay
+re-mints them per pass.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.27-tablelib.log`).**
+
+```
+test result: FAILED. 294 passed; 12 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+
+Every failure is the absent library. Green: **306 tests** (294 before
++ 12), clippy `-D warnings` 0, `fmt --check` clean
+(`tablelib-0.2.27-ladder.log`). `runtime.rs` sha256
+`f603ce5786c0a69219f32c6df48381e5fc351c2846aaa9a0c09802ebf06f52dc`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AK, G):
+
+```
+== AK: the table library — sort, insert, remove and concat ==
+  the table sort program's print(t[1], t[2], t[3]) after table.sort(t): 1<TAB>2<TAB>3
+  the table insert/remove/concat program's print: 3<TAB>1-9-2
+  the third computer unchanged by the table programs: nil
+PASS: … (+ EXIT:0)
+```
+
+Phases V through AJ are green earlier in the same run.
+`SELFTEST=tablelib` expects `9<TAB>2<TAB>3` and ends
+`FAIL: the table sort program's print(t[1], t[2], t[3]) after
+table.sort(t): expected [9<TAB>2<TAB>3], got [1<TAB>2<TAB>3] …` +
+`EXIT:1` at phase AK (`e2e-selftest-tablelib.log`; V–AJ green before
+it in that run). No screenshot leg was run (`--offscreen` chat/screen
+readouts only; the claim has no rendered output), so no visual check
+is claimed. The older `SELFTEST` legs were not re-run at 0.2.27; their
+logs remain the earlier runs and are not claimed here.
+
+**Delivered package 0.2.27:** **212,848 B**, sha256
+`f9775156948aca50dd5364cbcc217ab254d14a857f886eead6aa9486ee821c98`, 185
+entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`tablelib-0.2.27-build.log`). `check` exit 0 (`computercraft 0.2.27
+(native-mod, format native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit
+0 (`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin channel and
+`--build` naming the full pin sha) (`tablelib-0.2.27-check-fits.log`);
+`verify-sdk-package.py computercraft` exit 0 (1/1;
+`tablelib-0.2.27-verify-package.log`).
+
+### Changelog for the update (append to the 0.2.26 record)
+
+> Changes in 0.2.27 — **the table library**. Programs can now call
+> table.insert, table.remove, table.concat, table.pack, table.unpack,
+> table.move (the Lua 5.3 shape) and table.sort with its optional
+> comparator over the subset's owned value tables. Only the array
+> prefix (the contiguous part from index 1) is edited or sorted, a
+> mutating call writes its result back when its table argument is a
+> plain name, a comparator suspension replays identically, and sorting
+> never consults a __lt metamethod nor detects an inconsistent
+> comparator. Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **the table library — probe first, then implement only the
-`table.*` surface the probe proves mintable.**
-This is the next library item on §"Gaps" after the string library
-(0.2.26 done), ahead of the math/os libraries. **What was found:** slice
-27 proved a second dotted builtin namespace rides the evaluator the same
+**Family:** **the math library — probe first, then implement only the
+`math.*` surface the probe proves mintable.**
+This is the next library item on §"Gaps" after the table library
+(0.2.27 done), ahead of the os library. **What was found:** slices
+27–28 proved dotted builtin namespaces ride the evaluator the same
 way (named calls plus minted builtin values, program-defined roots
-shadowing both), and slice 14's tables are owned values with a
-deterministic key order, so the question is empirical: which `table.*`
-calls (`insert`, `remove`, `concat`, `pack`, `unpack`, `move`, `sort`)
-answer over value tables within the entry/step budgets, in place or as
-answers, and what `sort`'s default order is over this subset's table
-values? **Why it fits the tier (`deep`):** evaluator behaviour behind
-the existing computer, no new content or API surface; a piece that
-cannot ride the value-table rules stops
-`blocked(table-library-surface)` for that piece with the measurement.
+shadowing both, no snapshot form), and this subset's numbers are
+typed int/float values with a truncation convention for integer
+arguments, so the question is empirical: which `math.*` calls answer
+over those number values within the step budget, what a stateful call
+such as `math.random` would mean under deterministic suspension
+replay, and whether constants such as `math.pi` can be minted by a
+field read when the bare library name itself stays `nil`?
+**Why it fits the tier (`deep`):** evaluator behaviour behind the
+existing computer, no new content or API surface; a piece that cannot
+ride the number/replay rules stops `blocked(math-library-surface)`
+for that piece with the measurement.
 **In-game assertion:** load
-`local t = {3, 1, 2} table.sort(t) print(t[1], t[2], t[3])` and require
-screen lines exactly `1<TAB>2<TAB>3`; `SELFTEST=tablelib` inverting the
-first element to `FAIL`/`EXIT:1`, and phases V–AJ green in the same run.
+`print(math.floor(3.7), math.max(1, 9, 4))` and require screen lines
+exactly `3<TAB>9`; `SELFTEST=mathlib` inverting the first element to
+`FAIL`/`EXIT:1`, and phases V–AK green in the same run.
 (The pattern functions stay `blocked(pattern-engine)` — a Lua pattern
-engine is its own slice — and the remaining metamethod pieces from slice
-26 stay recorded open.)
+engine is its own slice — and the remaining metamethod pieces from
+slice 26, plus slice 28's `blocked(pcall-table-writeback)`,
+`blocked(invalid-order-detection)` and `blocked(metamethod-lt)`, stay
+recorded open.)
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.26, 205,173 B, sha256 `543c4f53aa0659e68c2002b20baf3005c3d596a960a0e82f6274fb3829a81477`, 185 entries, at the pin
+**Current — 0.2.27, 212,848 B, sha256 `f9775156948aca50dd5364cbcc217ab254d14a857f886eead6aa9486ee821c98`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-28 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `tablelib-probe-0.2.27.md` (the per-function
+probe and the adopted readings), `red-0.2.27-tablelib.log` (the runtime red run,
+`294 passed; 12 failed`, `TEST_EXIT:101`), `tablelib-0.2.27-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **306 passed**), `tablelib-0.2.27-build.log`
+(two lock-free builds `cmp`-identical), `tablelib-0.2.27-check-fits.log` (`check` 0, `fits` 0
+with `--build` naming the full pin sha), `tablelib-0.2.27-verify-package.log` (exit 0, 1/1),
+`tablelib-0.2.27-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.27`), and `e2e-default.log` (phases A–AK, G;
+phase AK printing exactly `1<TAB>2<TAB>3` and `3<TAB>1-9-2`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ green earlier in the same run) /
+`e2e-selftest-tablelib.log` (`FAIL` + `EXIT:1` at phase AK, expected
+`9<TAB>2<TAB>3`, got `1<TAB>2<TAB>3`) — the same two logs are copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.27; `check-e2e-logs.py computercraft --strict` counts both copies.
+
+**Previous — 0.2.26, 205,173 B, sha256 `543c4f53aa0659e68c2002b20baf3005c3d596a960a0e82f6274fb3829a81477`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-27 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `strings-probe-0.2.26.md` (the per-function
 probe and the indexing decision), `red-0.2.26-strings.log` (the runtime red run,
