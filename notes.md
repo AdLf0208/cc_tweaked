@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.21` (varargs in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.22` (`pcall`/`error` in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -85,6 +85,12 @@ pack, `...` re-expands it only in the last slot of an expression list
 (truncating to one value elsewhere, padding with `nil` when empty), is a
 parse error outside a vararg function, and a suspension inside a vararg
 function replays identically. `runtime.rs` changes again;
+`0.2.22` is **slice 23 — `pcall`/`error`** (§"Slice 23" below): `error(msg)`
+raises through the one error boundary every runtime failure uses, and
+`pcall(f, ...)` catches only `Abort::Error` at the call boundary —
+`false` plus the error's own message, or `true` plus `f`'s values —
+while a suspension still propagates uncatchably and replays identically.
+`runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -143,6 +149,9 @@ One block, one program, one observable:
    (multiple returns, 0.2.20; expansion only in the last explist slot),
    varargs `...` (0.2.21; a per-call pack expanding only in the last
    explist slot, refused at parse time outside a vararg function),
+   `pcall`/`error` (0.2.22; `pcall` catches only `Abort::Error` at the
+   call boundary, answering `false` plus the error's message, while a
+   suspension propagates uncatchably for replay),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -346,7 +355,7 @@ recorded above, not by reproducing a broken behaviour.
   `repeat`/`until` (0.2.18 done), multiple assignment (0.2.19 done),
   multiple returns (0.2.20 done), varargs (0.2.21 done),
   `in`/generic `for`, metamethods,
-  `pcall`/`error`, string/table/math/os libraries, `require`/`dofile`,
+  `pcall`/`error` (0.2.22 done), string/table/math/os libraries, `require`/`dofile`,
   coroutines (the basis of every CC API), `#` on tables, integer
   division `//`, `goto`, long strings `[[…]]`, hex literals, `\ddd` escapes.
 - **Peripherals and the world — the asking half is DONE (slice 3, 0.2.3); the
@@ -2218,29 +2227,166 @@ native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`
 > suspension inside a vararg function replays with the identical pack.
 > Complete CCPL source inside the package.
 
+## Slice 23 (0.2.22) — `pcall`/`error` in the Lua subset
+
+**The gap line it comes from** (§"Slice 22", `## Next slice`):
+*"**`pcall`/`error`** — next §Gaps language-features item … `pcall(f, ...)`
+would catch at that boundary (`true`+values / `false`+message, suspension
+still propagates), `error(msg)` raises through it."* This slice retires the
+`pcall`/`error` item on that line.
+
+**The design, stated before the boundary changed.**
+
+- **The catch boundary is the existing `Abort::Error` signal, at the
+  `pcall` call only.** `Machine::pcall` calls the function value through the
+  ordinary `call_function`; an `Abort::Error` it raises is caught there and
+  answers `false` plus the error's message, a success answers `true` plus
+  every returned value through slice 21's last-slot expansion. Nothing
+  outside the protected call is caught: `pcall`'s own arguments are evaluated
+  by the caller first, `call_function` has already restored scopes, call
+  depth and the vararg stack when the error reaches the boundary, and a
+  nested `pcall` therefore catches at the inner boundary first.
+- **Message format: the error's own message field, byte for byte, with no
+  `line N:` prefix.** `LuaError`'s display adds `line N: ` for the uncaught
+  terminal line (`error: line 1: boom`); the caught value is the message
+  itself, so `error("boom")` catches as exactly `boom` and a builtin's
+  `bad argument #1 to 'peripheral.getType' (string expected, got number)`
+  crosses unchanged. `error(msg)` raises `LuaError::runtime(line, msg)` —
+  the same construction every builtin failure uses — so an uncaught
+  `error()` stops the program and prints exactly like any other runtime
+  error today.
+- **Non-string `error()` arguments raise their `tostring` text** (the
+  subset's `print` formatting: `error(42)` says `42`, `error(true)` says
+  `true`, a missing argument says `nil`); extra arguments are ignored.
+- **Suspension is never catchable.** `Abort::Suspend` (from `os.pullEvent`,
+  `rednet.receive`/`lookup` and the timed waits) propagates out of `pcall`
+  unchanged — never converted to a `false` answer — the pass is abandoned
+  whole, and deterministic replay re-derives the identical call and answer
+  (unit-tested: silent `Awaiting{modem_message}` with no event, then
+  `true<TAB>65536` once queued). A caught error likewise replays
+  identically: it is re-derived from the same AST on every pass, never
+  snapshotted.
+- **`pcall` of a non-function answers `false` plus `attempt to call a …
+  value`** (Lua's own message for the attempt, via the value's type name;
+  a missing first argument reads as `nil`). Named builtins are not values
+  in this subset — `pcall(print)` reads `print` as `nil` and answers
+  `false<TAB>attempt to call a nil value` — so builtins are called inside
+  the protected function, where their multi-returns and suspensions compose
+  as they do anywhere. A program-defined `pcall`/`error` shadows the
+  builtin, as for every global in the subset.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.22-pcall.log`).**
+The nine new runtime tests against the interpreter that had neither
+builtin: `232 passed; 8 failed`, `TEST_EXIT:101` — every failure is
+`attempt to call a nil value (global 'pcall')` (or `'error'`), except the
+shadowing test, which already passed. Green: **240 tests** (231 before +
+9 `runtime`), clippy `-D warnings` 0, `fmt --check` clean
+(`pcall-0.2.22-ladder.log`). `runtime.rs` sha256
+`a7a62dd67a67e0b653425911479237ad6d97850e386164188be4415b27372399`.
+
+**Coverage of the pcall/error slice**
+
+| family | state | how |
+|---|---|---|
+| catch: `pcall(function() error("boom") end)` binds `false`, `boom` | **tested** | unit; in game phase AF: screen exactly `false<TAB>boom` |
+| success: `pcall(two)` binds `true`, `2`; arguments forward (`pcall(inc, 41)`) | **tested** | unit; in game phase AF: exactly `true<TAB>2` |
+| multiple returns through pcall in the last slot (`true<TAB>1<TAB>2`, also via `print(pcall(pair))`) | **tested** | unit; in game phase AF: exactly `true<TAB>1<TAB>2` |
+| uncaught `error("boom")` still stops the program (`line 1: boom`, nothing after it runs) | **tested** | unit; in game phase AF: screen exactly the wrapped `error: line 1: b\|oom` |
+| builtin-error fidelity: a bad `peripheral.getType` argument caught verbatim | **tested** | unit (wide terminal, one exact line) |
+| nested pcall: inner catch, re-raise caught by the outer; inner catch inside a returning function | **tested** | unit |
+| `pcall` of a non-function / `nil` / no argument → `false` + `attempt to call a … value` | **tested** | unit |
+| non-string `error()` args raise their `tostring` (`42`, `true`, missing→`nil`) | **tested** | unit |
+| a program-defined `error` shadows the builtin | **tested** | unit |
+| suspension inside pcall propagates uncatchably and replays identically | **tested** | unit: `Awaiting{modem_message}` silent, then `true<TAB>65536` |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) + AE (varargs) regression | **tested** | same default run, before AF |
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AF, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.22`). The harness's parsed line format is the screen
+readout's `lines` array joined with `|` — one terminal line per `print`:
+
+```
+== AF: pcall/error — catches a runtime error at the call boundary, never a suspension ==
+  the pcall-catch program's print(ok, e): false	boom
+  the pcall-success program's print(ok, v): true	2
+  the pcall-multiple-returns program's print(ok, a, b): true	1	2
+  the uncaught error still stops the program: error: line 1: b|oom
+  the third computer unchanged by the pcall programs: nil
+PASS: (0.2.22) … (+ EXIT:0)
+```
+
+Phases V, W, X, Y, Z, AA, AB, AC, AD and AE are green earlier in the same
+run. `SELFTEST=pcall` expects `true<TAB>boom` and ends
+`FAIL: the pcall-catch program's print(ok, e): expected [true<TAB>boom], got [false<TAB>boom] …`
++ `EXIT:1` at phase AF (`e2e-selftest-pcall.log`; V/W/X/Y/Z/AA/AB/AC/AD/AE
+green before it in that run). No screenshot leg was run
+(`--offscreen` chat/screen readouts only; the claim has no rendered output),
+so no visual check is claimed. The older `SELFTEST` legs were not re-run at
+0.2.22; their logs remain the earlier runs and are not claimed here.
+
+**Delivered package 0.2.22:** **183,502 B**, sha256
+`8a29d675ff6896bfc6c38379f7fbb0a2e18421a13440b2dd52b9db9baaf7e7aa`, 185 entries, no
+packed `Cargo.lock`; two builds `cmp`-identical (`pcall-0.2.22-build.log`).
+`check` exit 0 (`computercraft 0.2.22 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
+`HORIZON_SDK_BASE` at the pin channel and `--build` naming the full pin sha)
+(`pcall-0.2.22-check-fits.log`); `verify-sdk-package.py computercraft` exit 0
+(1/1; `pcall-0.2.22-verify-package.log`).
+
+### Changelog for the update (append to the 0.2.21 record)
+
+> Changes in 0.2.22 — **`pcall`/`error` in the Lua subset**. Programs can now
+> catch a runtime error instead of stopping: `error(msg)` raises through the
+> same boundary every other failure uses (a non-string or missing argument
+> is raised as its `tostring` text), and `pcall(f, ...)` answers `true` plus
+> `f`'s values, or `false` plus the caught error's own message — with no
+> `line N:` prefix, which belongs only to the uncaught display, so an
+> uncaught `error("boom")` still stops the program printing `line 1: boom`.
+> A non-function first argument answers `false` plus `attempt to call a …
+> value`. A suspension inside the protected call is never caught: it
+> propagates for deterministic replay and re-derives the identical answer.
+> Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **`pcall`/`error`** in the Lua subset — the next §"Gaps"
-language-features item after generic `for` (still behind the missing
-iterator-library surface) and metamethods (a larger surface: metatables
-would touch indexing, arithmetic and length on every value). **What was
-found:** the subset raises typed runtime errors (`Abort::Error`) that stop
-the whole program, and has no way for a program to catch one or raise its
-own — `pcall(f, ...)` would call `f` under that existing signal boundary
-(answering `true` plus its values, or `false` plus the error message,
-while a suspension still propagates for replay), and `error(msg)` would
-raise through the same boundary. **Why it fits the tier (`deep`):**
-further runtime behaviour behind the existing computer, no new content,
-renderer or API surface. **In-game assertion:** load
-`local ok, e = pcall(function() error("boom") end) print(ok, e)` and require
-screen lines exactly `false<TAB>boom` (with a success leg
-`local function two() return 2 end local ok, v = pcall(two) print(ok, v)`
-reading exactly `true<TAB>2`), `SELFTEST=pcall` inverting the first to
-`FAIL`/`EXIT:1`, and phases V/W/X/Y/Z/AA/AB/AC/AD/AE green in the same run.
+**Family:** **long strings, hex literals and `\ddd` escapes** in the Lua
+subset's lexer — the remaining literal items on §"Gaps" ("Language
+features": `[[…]]`, hex literals, `\ddd` escapes), after generic `for`
+(still behind an iterator-function surface this subset cannot mint from a
+builtin) and metamethods (a larger surface: metatables would touch
+indexing, arithmetic and length on every value). **What was found:** the
+lexer today reads only quoted strings with the simple escapes, decimal
+numbers, and `--[[ ]]` comments — so `print([[hi]])` is a syntax error,
+`0xff` reads as `0` followed by a name, and `"\065"` is not the byte `A`.
+All three are lexer-only shapes with no new semantics: a long bracket
+string is literal text up to its matching close, a hex literal is a number
+the existing float model already holds, and `\ddd` is one byte of a quoted
+string. **Why it fits the tier (`deep`):** further subset behaviour behind
+the existing computer, no new content, renderer or API surface, and replay
+is untouched (the decoded values are rebuilt per pass like every literal).
+**In-game assertion:** load
+`print([[hi]], 0xff, "\065\066")` and require screen lines exactly
+`hi<TAB>255<TAB>AB`; `SELFTEST=literals` inverting the first value to
+`FAIL`/`EXIT:1`, and phases V/W/X/Y/Z/AA/AB/AC/AD/AE/AF green in the same
+run.
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.21, 181,115 B, sha256 `3135c230a9b9662a5a1d058c1b78e5f1bcf13cbd73a82bce69f79cec18f39006`, 185 entries, at the pin
+**Current — 0.2.22, 183,502 B, sha256 `8a29d675ff6896bfc6c38379f7fbb0a2e18421a13440b2dd52b9db9baaf7e7aa`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-23 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.22-pcall.log` (the runtime red run,
+`232 passed; 8 failed`, `TEST_EXIT:101`), `pcall-0.2.22-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **240 passed**), `pcall-0.2.22-build.log`
+(two lock-free builds `cmp`-identical), `pcall-0.2.22-check-fits.log` (`check` 0, `fits` 0
+with `--build` naming the full pin sha), `pcall-0.2.22-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.22`), and `e2e-default.log` (phases A–AF, G;
+phase AF printing exactly `false<TAB>boom`, `true<TAB>2`, `true<TAB>1<TAB>2` and the wrapped
+`error: line 1: boom`, phases V/W/X/Y/Z/AA/AB/AC/AD/AE green earlier in the same run) /
+`e2e-selftest-pcall.log` (`FAIL` + `EXIT:1` at phase AF) — the same two logs are copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.22; `check-e2e-logs.py computercraft --strict` counts both copies.
+
+**Previous — 0.2.21, 181,115 B, sha256 `3135c230a9b9662a5a1d058c1b78e5f1bcf13cbd73a82bce69f79cec18f39006`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-22 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.21-varargs.log` (the runtime red run,
 `223 passed; 8 failed`, `TEST_EXIT:101`), `varargs-0.2.21-ladder.log` (fmt 0, clippy

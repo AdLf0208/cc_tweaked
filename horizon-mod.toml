@@ -50,9 +50,13 @@ name = "CC: Tweaked"
 # varargs: `function f(...)` collects the arguments past its named parameters
 # into a transient per-call pack, `...` re-expands it only in the last slot
 # of an expression list (truncating to one value elsewhere, nil when empty),
-# and `...` outside a vararg function is refused at parse time.
+# and `...` outside a vararg function is refused at parse time. 0.2.22 is
+# `pcall`/`error`: `pcall(f, ...)` catches a runtime error (`Abort::Error`) at
+# the call boundary and answers `false` plus the error's message (or `true`
+# plus `f`'s values), `error(msg)` raises through that boundary, and a
+# suspension still propagates uncatchably for deterministic replay.
 # The registry entry, the file name and the release must agree.
-version = "0.2.21"
+version = "0.2.22"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -159,6 +163,16 @@ empty, padding assignment targets), and using `...` outside a vararg
 function — or naming a parameter after it — is a parse error, as in Lua. A
 suspension inside a vararg function abandons the pass whole so deterministic
 replay re-derives the identical pack.
+At 0.2.22 the subset has `pcall` and `error`: `error(msg)` raises a runtime
+error through the same boundary every other failure uses (a non-string or
+missing argument is raised as its `tostring` text), and `pcall(f, ...)` calls
+`f` under that boundary — answering `true` plus every value `f` returns, or
+`false` plus the caught error's own message with no `line N:` prefix (the
+prefix belongs only to the uncaught display, so an uncaught `error("boom")`
+still stops the program printing `line 1: boom`). A non-function first
+argument answers `false` plus `attempt to call a … value`. A suspension
+inside the protected call is never caught: it propagates for deterministic
+replay and re-derives the identical answer.
 The ROM, coroutines and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types

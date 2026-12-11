@@ -151,6 +151,14 @@ impl LuaError {
             message: message.into(),
         }
     }
+
+    /// The error's own message, without the `line N:` prefix the uncaught
+    /// display adds: this is the value `pcall` answers for a caught error.
+    fn message(&self) -> &str {
+        match self {
+            Self::Syntax { message, .. } | Self::Runtime { message, .. } => message,
+        }
+    }
 }
 
 /// The two methods `peripheral.call` answers for every peripheral, whatever a peripheral's own
@@ -172,8 +180,8 @@ pub trait World {
     fn peripheral_methods(&mut self, side: &str) -> Option<Vec<String>>;
 
     /// `peripheral.call(side, method, …)`: one method call. `Ok(Nil)` when the side reaches no
-    /// peripheral (the subset has no `pcall`, so a program probes a side with a call that answers
-    /// nil rather than raising); `Err` is the message the program sees.
+    /// peripheral (a program probes a side with a call that answers nil rather than raising);
+    /// `Err` is the message the program sees.
     fn peripheral_call(
         &mut self,
         side: &str,
@@ -2335,6 +2343,22 @@ impl Machine<'_> {
     /// Calls a global and keeps every value it answers: `os.pullEvent` answers its event
     /// name plus the event's arguments, and suspends the run when no queued event matches.
     fn invoke_multi(&mut self, callee: &str, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        if callee == "error" {
+            // `error(msg)` raises through the one error boundary every
+            // runtime failure uses, so an uncaught `error()` stops the
+            // program and prints exactly like any other runtime error
+            // (`line N: msg`), and a `pcall` around it catches it. The
+            // subset's rule for a non-string (or missing) argument is its
+            // `tostring` text — `print`'s formatting, so `error(42)` says
+            // `42` and `error()` says `nil`; extra arguments are ignored.
+            let message = arguments
+                .first()
+                .map_or_else(|| Value::Nil.to_text(), Value::to_text);
+            return Err(LuaError::runtime(self.line, message).into());
+        }
+        if callee == "pcall" {
+            return self.pcall(arguments);
+        }
         if callee == "os.pullEvent" {
             let filter = match arguments.first() {
                 None => None,
@@ -2465,6 +2489,50 @@ impl Machine<'_> {
             };
         }
         Ok(vec![self.invoke(callee, arguments)?])
+    }
+
+    /// `pcall(f, …)`: calls the function value `f` with the remaining
+    /// arguments under the subset's one error boundary. A success answers
+    /// `true` plus every value `f` returns (through the same multi-return
+    /// expansion as any last-slot call). An [`Abort::Error`] raised inside
+    /// — by `error()`, a builtin's bad argument, an attempt to call or
+    /// index, the step budget, any of them — is caught here and answers
+    /// `false` plus the error's own message: the `LuaError` message field,
+    /// byte for byte, with no `line N:` prefix (that prefix belongs only
+    /// to the uncaught display). A suspension ([`Abort::Suspend`], from
+    /// `os.pullEvent` and its kin) is never converted to a catchable
+    /// error: it propagates unchanged, the pass is abandoned whole, and
+    /// deterministic replay re-derives the identical call and answer.
+    /// A non-function first argument (including a missing one, read as
+    /// `nil`) answers `false` plus Lua's `attempt to call a … value`,
+    /// as a call of it would. The arguments themselves were already
+    /// evaluated by the caller, outside this boundary, as in Lua; named
+    /// builtins (`print`, `os.pullEvent`, …) are not values in this
+    /// subset, so they cannot be passed — call them inside `f`. A
+    /// program-defined `pcall` shadows this builtin (see
+    /// [`Self::call_named_multi`]), and a nested `pcall` catches at the
+    /// inner boundary first.
+    fn pcall(&mut self, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        let Some(Value::Function(function)) = arguments.first() else {
+            let other = arguments.first().cloned().unwrap_or(Value::Nil);
+            return Ok(vec![
+                Value::Bool(false),
+                Value::Str(format!("attempt to call a {} value", other.type_name())),
+            ]);
+        };
+        let function = (**function).clone();
+        match self.call_function(&function, arguments.get(1..).unwrap_or(&[])) {
+            Ok(values) => {
+                let mut answered = vec![Value::Bool(true)];
+                answered.extend(values);
+                Ok(answered)
+            }
+            Err(Abort::Error(error)) => Ok(vec![
+                Value::Bool(false),
+                Value::Str(error.message().to_owned()),
+            ]),
+            Err(aborted @ Abort::Suspend { .. }) => Err(aborted),
+        }
     }
 
     /// Calls a global: `print`, or one of the three peripheral builtins, which the world answers.
@@ -4758,6 +4826,157 @@ mod tests {
         assert!(
             matches!(&error, LuaError::Runtime { message, .. } if message.contains("function")),
             "unexpected error: {error}"
+        );
+    }
+
+    // ------------------------------------------------------------- pcall/error
+
+    #[test]
+    fn pcall_catches_error_and_answers_false_plus_message() {
+        assert_eq!(
+            out(r#"local ok, e = pcall(function() error("boom") end) print(ok, e)"#),
+            ["false\tboom"]
+        );
+    }
+
+    #[test]
+    fn pcall_success_answers_true_plus_every_return_value() {
+        assert_eq!(
+            out("local function two() return 2 end local ok, v = pcall(two) print(ok, v)"),
+            ["true\t2"]
+        );
+        // Slice 21 expansion: every returned value follows the `true`.
+        assert_eq!(
+            out(
+                "local function pair() return 1, 2 end local ok, a, b = pcall(pair) print(ok, a, b)"
+            ),
+            ["true\t1\t2"]
+        );
+        // Arguments after the function are forwarded to it.
+        assert_eq!(
+            out("local function inc(x) return x + 1 end local ok, v = pcall(inc, 41) print(ok, v)"),
+            ["true\t42"]
+        );
+        // A protected call in the last slot of a print list expands too.
+        assert_eq!(
+            out("local function pair() return 1, 2 end print(pcall(pair))"),
+            ["true\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn uncaught_error_still_stops_the_program() {
+        let mut terminal = Terminal::new(51, 19);
+        let error = run(r#"error("boom") print("after")"#, &mut terminal)
+            .expect_err("an uncaught error stops the program");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "boom"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(format!("{error}"), "line 1: boom");
+        assert!(terminal.lines().is_empty(), "nothing after the error ran");
+    }
+
+    #[test]
+    fn suspension_inside_pcall_is_never_caught_and_replays_identically() {
+        // `os.pullEvent` suspends inside the protected function: pcall must
+        // propagate the suspension uncatchably, and replay must answer
+        // `true` plus the same value once the event is queued.
+        let program = "local ok, c = pcall(function() local t, ch = os.pullEvent('modem_message') return ch end) print(ok, c)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(lines.is_empty());
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t65536"]);
+    }
+
+    #[test]
+    fn pcall_preserves_a_builtin_errors_message_verbatim() {
+        // The caught value is the error's own message (no `line N:` prefix,
+        // which only the uncaught display adds), byte for byte. A wide
+        // terminal keeps the long message on one line.
+        let mut terminal = Terminal::new(200, 19);
+        run(
+            "local ok, e = pcall(function() return peripheral.getType(1) end) print(ok, e)",
+            &mut terminal,
+        )
+        .expect("the program catches the builtin's error");
+        assert_eq!(
+            terminal.lines(),
+            ["false\tbad argument #1 to 'peripheral.getType' (string expected, got number)"]
+        );
+    }
+
+    #[test]
+    fn a_nested_pcall_catches_at_the_inner_boundary() {
+        // The inner pcall catches `inner`; re-raising its message escapes
+        // the inner boundary and is caught by the outer one.
+        assert_eq!(
+            out(
+                r#"local ok, e = pcall(function() local i, m = pcall(function() error("inner") end) error(m) end) print(ok, e)"#
+            ),
+            ["false\tinner"]
+        );
+        // Inside a function that itself returns normally, the inner catch
+        // leaves the outer pcall answering true plus the function's values.
+        assert_eq!(
+            out(
+                r#"local function f() local i, m = pcall(function() error("inner") end) return i, m end local ok, a, b = pcall(f) print(ok, a, b)"#
+            ),
+            ["true\tfalse\tinner"]
+        );
+    }
+
+    #[test]
+    fn pcall_of_a_non_function_answers_false_plus_attempt_to_call() {
+        assert_eq!(
+            out("local ok, e = pcall(42) print(ok, e)"),
+            ["false\tattempt to call a number value"]
+        );
+        assert_eq!(
+            out("local ok, e = pcall(nil) print(ok, e)"),
+            ["false\tattempt to call a nil value"]
+        );
+        assert_eq!(
+            out("local ok, e = pcall() print(ok, e)"),
+            ["false\tattempt to call a nil value"]
+        );
+    }
+
+    #[test]
+    fn error_of_a_non_string_raises_its_tostring_value() {
+        // The subset's rule: a non-string (or missing) error argument is
+        // raised as its `tostring` text (`print`'s formatting).
+        assert_eq!(
+            out("local ok, e = pcall(function() error(42) end) print(ok, e)"),
+            ["false\t42"]
+        );
+        assert_eq!(
+            out("local ok, e = pcall(function() error(true) end) print(ok, e)"),
+            ["false\ttrue"]
+        );
+        assert_eq!(
+            out("local ok, e = pcall(function() error() end) print(ok, e)"),
+            ["false\tnil"]
+        );
+    }
+
+    #[test]
+    fn a_program_defined_error_shadows_the_builtin() {
+        assert_eq!(
+            out(r#"local function error(x) return x .. "!" end print(error("hi"))"#),
+            ["hi!"]
         );
     }
 }
