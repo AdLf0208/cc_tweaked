@@ -58,8 +58,15 @@ name = "CC: Tweaked"
 # 0.2.23 is the literal forms in the lexer: long-bracket strings (levelled,
 # first newline skipped, no escapes inside), hex integer and float literals
 # (0xff, 0x1.8p1) and \ddd decimal escapes in quoted strings (one byte each).
+# 0.2.24 is generic for: `for k, v in pairs(t) do ... end` walks a table in
+# deterministic key order, `ipairs(t)` walks the array part to its first hole,
+# `next(t, k)` answers the entry after k, and a user function can be the
+# iterator with explicit state and control. The loop stops on a nil first
+# answer, break exits it, return unwinds the function, and a suspension
+# inside it replays identically (the triple is re-minted per pass, never
+# snapshotted).
 # The registry entry, the file name and the release must agree.
-version = "0.2.23"
+version = "0.2.24"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -186,6 +193,15 @@ over 255 is refused and a lone byte at or above 0x80 keeps the subset's
 UTF-8 rule). Malformed hex and an unterminated long string are syntax errors
 in the lexer's existing wording, and every literal that already parsed reads
 exactly as it did.
+At 0.2.24 the subset has generic for: for k, v in pairs(t) do ... end walks a table
+in deterministic key order (numbers ascending, then strings), ipairs(t) walks the
+array part and stops at the first hole, next(t, k) answers the entry after k, and a
+user function can drive the loop with an explicit state and control (for i, v in
+iter, state, control do ... end). The loop stops when the iterator answers nil
+first, break exits it, return unwinds the enclosing function, and a suspension
+inside it abandons the pass whole so deterministic replay re-mints the triple and
+re-derives every step identically; the pairs and ipairs iterator is a builtin
+function value with no snapshot form.
 The ROM, coroutines and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types

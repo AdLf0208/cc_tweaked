@@ -446,7 +446,10 @@ fn encode_value(value: &runtime::LuaValue) -> Compound {
         // (`blocked(function-snapshot)`): it encodes as nil rather than
         // inventing a serialised body. Senders refuse functions outright
         // (rednet), so this is only the safety net for a queued event.
-        runtime::LuaValue::Function(_) => {
+        // A minted builtin iterator value (`pairs`/`ipairs`) is a
+        // function for this purpose and encodes the same way; it is
+        // re-minted by replay, never carried in a snapshot.
+        runtime::LuaValue::Function(_) | runtime::LuaValue::Builtin(_) => {
             arg.insert("t".into(), Tag::String("z".into()));
         }
         runtime::LuaValue::Table(_) => {

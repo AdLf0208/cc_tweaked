@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.23` (long strings, hex literals and `\ddd` escapes in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.24` (generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -96,6 +96,13 @@ while a suspension still propagates uncatchably and replays identically.
 newline skipped, no escapes inside), `0x`/`0X` hex integer and float
 literals, and one-to-three-digit decimal escapes naming one byte each.
 `runtime.rs` changes again;
+`0.2.24` is **slice 25 — generic `for`** (§"Slice 25" below): the parser
+takes `for k, v in pairs(t) do … end`, `pairs`/`ipairs` mint the iterator
+triple as a builtin function value, `next` walks a table in its
+deterministic key order, a user function can be the iterator with an
+explicit state and control, and a suspension inside the loop replays
+identically because the triple is re-minted per pass, never snapshotted.
+`runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -159,6 +166,9 @@ One block, one program, one observable:
    `pcall`/`error` (0.2.22; `pcall` catches only `Abort::Error` at the
    call boundary, answering `false` plus the error's message, while a
    suspension propagates uncatchably for replay),
+   generic `for` (0.2.24: `pairs`/`ipairs` mint a builtin iterator
+   triple, `next` walks the table, a user function can drive the loop
+   with explicit state and control; stops on a nil first answer),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -361,7 +371,7 @@ recorded above, not by reproducing a broken behaviour.
 - **Language features**: tables, functions and closures, `break` (0.2.17 done),
   `repeat`/`until` (0.2.18 done), multiple assignment (0.2.19 done),
   multiple returns (0.2.20 done), varargs (0.2.21 done),
-  `in`/generic `for`, metamethods,
+  `in`/generic `for` (0.2.24 done), metamethods,
   `pcall`/`error` (0.2.22 done), string/table/math/os libraries, `require`/`dofile`,
   coroutines (the basis of every CC API), `#` on tables, integer
   division `//`, `goto`, long strings / hex literals / decimal escapes (0.2.23 done).
@@ -2338,33 +2348,188 @@ native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`
 > lexer's existing wording, and every literal that already parsed reads
 > exactly as it did. Complete CCPL source inside the package.
 
+## Slice 25 (0.2.24) — generic `for`: `pairs`, `ipairs`, `next`, custom iterators
+
+**The gap line it comes from** (§"Slice 24", `## Next slice`):
+*"generic `for` (`for k, v in pairs(t) do … end`) — probe first, then
+implement only if the iterator surface can be minted"*. The probe below
+is that measurement; the verdict was mintable, so this slice implements
+it instead of stopping `blocked(iterator-function-surface)`.
+
+**Probe first (recorded measurement, before any production code).**
+Inventory of the 0.2.23 surface, each piece measured:
+
+| piece | measurement | verdict |
+|---|---|---|
+| `pairs`/`ipairs`/`next` builtins | absent: no `pairs`/`ipairs`/`next` callee in `invoke_multi`/`invoke`; the red run's `next(t)` answered `attempt to call a nil value (global 'next')` | **missing — mintable as new builtins** |
+| function values (slice 17) | `LuaValue::Function` is an owned closure (AST + captured frames, `id` identity), cloned/called through `call_value_multi`; a stored function and a closure counter already ran in game (phase Z) | **callable values exist** |
+| custom iterator calls | a user function already receives evaluated `(state, control)` arguments and returns a value list (slices 17/21); nothing in the evaluator refuses it as a loop driver | **mintable by the evaluator itself** |
+| table iteration order (slice 14) | `LuaTable` is a `BTreeMap<TableKey, _>` (`Bool` < `Number` < `Str`, numbers by ordered bits, strings lexicographic); `sorted_entries` already walks it deterministically for the snapshot encoding | **deterministic, replay-safe order exists** |
+| suspension mid-iteration | deterministic replay re-executes the whole chunk per pass (slices 12/14/16–24): a suspended pass is abandoned whole and every value is rebuilt, so a triple held only in the pass is re-minted identically; no snapshot of a live triple is ever written | **replay-safe if the triple stays transient** |
+| generic-for syntax | the parser's `for` took only the numeric form (`expected Assign, found 'Comma'` / `'In'` in the red run); the `in` keyword was already lexed but unused | **parser work needed, no lexer change** |
+
+The one missing representation was a callable builtin iterator: named
+builtins are not values in this subset (`print`, `os.pullEvent`, …), so
+`pairs(t)` had nothing to put in the iterator slot. The fix is one new
+value, `LuaValue::Builtin(BuiltinFunction::{Next, IpairsNext})`, minted
+only by the `pairs`/`ipairs` triples and called through the same
+`call_value_multi` door as a program function.
+
+**Lua semantics, stated before coding.**
+
+- **Triple evaluation.** The `in` explist is evaluated left to right
+  through the subset's one explist rule (a call in the last slot expands
+  to every value it returns, so `pairs(t)` expands to its whole triple
+  in one call), then adjusted to `(iterator, state, control)`: fewer
+  values pad with `nil`, extras are evaluated and discarded.
+- **Per-iteration call.** Each pass calls `iterator(state, control)`.
+  When its first answer is `nil` — or it answers nothing — the loop
+  ends (zero-trip included). Otherwise the answers bind the loop names
+  (missing answers pad with `nil`, extras discarded) and the first
+  answer becomes the next control.
+- **Scoping.** The loop names live in one loop frame for the whole loop
+  (the numeric `for`'s shape) and the body runs in a fresh frame per
+  pass, so a loop name shadows an outer local for the loop only and the
+  outer binding reads back afterwards.
+- **`break`/`return`.** `break` exits this (innermost) loop and
+  execution continues after it; `return` unwinds the enclosing function
+  past the loop, never caught by it. A `break` inside a function called
+  as the iterator is still refused at that call boundary, as before.
+- **Numeric `for` unchanged.** The `=` form parses and runs exactly as
+  before; the parser chooses the form by what follows the first name
+  (`=` numeric, `,`/`in` generic), as Lua's grammar does.
+- **Order and replay.** `pairs`/`next` walk the table's `BTreeMap` key
+  order (booleans, then numbers ascending, then strings), rebuilt
+  identically on every replay pass — insertion order would need an
+  insertion log a snapshot could not reproduce, so key order is the
+  replay-safe choice (recorded deviation from upstream's unspecified
+  order). The `pairs` state is the table value as minted (tables are
+  values here, slice 14: body mutation of the named table does not
+  retro-edit the snapshot being walked). A suspension inside the body
+  or inside a custom iterator abandons the pass whole; replay re-mints
+  the triple and re-derives every call — the builtin value itself has
+  no snapshot form, encodes as `nil` beside a function, and is refused
+  by `rednet` sends exactly as a function is. `pcall` over a minted
+  builtin iterator works like `pcall` over a function value; a
+  program-defined `pairs`/`ipairs`/`next` still shadows the builtin.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.24-genericfor.log`).**
+The fifteen new runtime tests against the 0.2.23 evaluator:
+`251 passed; 15 failed`, `TEST_EXIT:101` — twelve syntax failures
+(`expected Assign, found 'Comma'` / `'In'`), `next` answering
+`attempt to call a nil value (global 'next')`, and the nil-iterator and
+non-table-`pairs` assertions failing on the same parse error. Green:
+**266 tests** (251 before + 15 new), clippy `-D warnings` 0,
+`fmt --check` clean (`genericfor-0.2.24-ladder.log`). `runtime.rs`
+sha256 `d582396b5efc40e209f4488d8a7ea04203502a45c4e5d6e3dac3b8b96e967339`.
+
+**Coverage of the generic-for slice**
+
+| family | state | how |
+|---|---|---|
+| `for k, v in pairs({a = 1})` single pair | **tested** | unit; in game phase AH: exactly `a<TAB>1` |
+| multi-pair deterministic order (BTreeMap key order, stated above) | **tested** | unit: `2<TAB>two`, `10<TAB>ten`, `a<TAB>1`, `b<TAB>2` |
+| `ipairs` over the array part; stops at the first hole | **tested** | unit; in game phase AH: `1<TAB>10|2<TAB>20` |
+| custom iterator function with explicit state/control | **tested** | unit; in game phase AH: `1<TAB>v1|2<TAB>v2` |
+| `break` inside exits the loop, execution continues after | **tested** | unit |
+| `return` inside unwinds the function, not the loop | **tested** | unit |
+| loop variables scoped to the loop (outer binding intact) | **tested** | unit |
+| zero-trip: empty table, and iterator answering `nil` at once | **tested** | unit |
+| suspension inside the body replays identically | **tested** | unit (both verdicts: awaiting with the first pair printed, then done with the event value) |
+| `next(t[, k])` direct builtin in key order | **tested** | unit (last-slot `print` expansion answers key and value) |
+| `pairs` on a non-table; a `nil` iterator | **tested** | unit: `bad argument #1 to 'pairs' (table expected, got number)`; `attempt to call a nil value` |
+| numeric `for` unchanged alongside generic `for` | **tested** | unit + the existing numeric-for tests |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) + AE (varargs) + AF (pcall) + AG (literals) regression | **tested** | same default run, before AH |
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AH, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.24`):
+
+```
+== AH: generic for — pairs, ipairs and a custom iterator ==
+  the generic-for pairs program's print(k, v): a	1
+  the ipairs program's print(i, v): 1	10|2	20
+  the custom iterator program's print(i, v): 1	v1|2	v2
+  the third computer unchanged by the generic-for programs: nil
+PASS: (0.2.24) … (+ EXIT:0)
+```
+
+Phases V, W, X, Y, Z, AA, AB, AC, AD, AE, AF and AG are green earlier in
+the same run. `SELFTEST=generic-for` expects `a<TAB>2` for the pairs
+value and ends `FAIL: the generic-for pairs program's print(k, v):
+expected [a<TAB>2], got [a<TAB>1] …` + `EXIT:1` at phase AH
+(`e2e-selftest-generic-for.log`; V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG green
+before it in that run). No screenshot leg was run (`--offscreen`
+chat/screen readouts only; the claim has no rendered output), so no
+visual check is claimed. The older `SELFTEST` legs were not re-run at
+0.2.24; their logs remain the earlier runs and are not claimed here.
+
+**Delivered package 0.2.24:** **190,422 B**, sha256
+`9a4509eece34d83abc651169a5f00164f1bd6e41fa5477514316bd23689ab8c6`, 185
+entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`genericfor-0.2.24-build.log`). `check` exit 0 (`computercraft 0.2.24
+(native-mod, format native-1/11cd443…/e59da909…, for 26.3)`), `fits`
+exit 0 (`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin channel
+and `--build` naming the full pin sha) (`genericfor-0.2.24-check-fits.log`);
+`verify-sdk-package.py computercraft` exit 0 (1/1;
+`genericfor-0.2.24-verify-package.log`).
+
+### Changelog for the update (append to the 0.2.23 record)
+
+> Changes in 0.2.24 — **generic for in the Lua subset**. Programs can
+> now write for k, v in pairs(t) do ... end: pairs mints its iterator
+> triple as a builtin function value, ipairs walks the array part and
+> stops at the first hole, next(t, k) answers the entry after k in the
+> table's deterministic key order, and a user function can drive the
+> loop with an explicit state and control. The loop stops when the
+> iterator answers nil first, break exits it, return unwinds the
+> enclosing function, loop variables stay scoped to the loop, and a
+> suspension inside it replays identically because the triple is
+> re-minted on every pass and never snapshotted. Numeric for is
+> unchanged. Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **generic `for` (`for k, v in pairs(t) do … end`) — probe
-first, then implement only if the iterator surface can be minted.**
-This is the next language item on §"Gaps" after the literals, ahead of
-metamethods (a larger surface: metatables would touch indexing,
-arithmetic and length on every value) and the string/table/math/os
-libraries. **What was found:** slice 23's proposal left generic `for`
-"behind an iterator-function surface this subset cannot mint from a
-builtin" — but slices 17/21/22 have since given the subset function
-values, multiple returns and varargs, so the question is now empirical:
-can a builtin (or the evaluator itself) produce the
-iterator/state/control triple generic `for` drives, against this
-subset's *value* tables (slice 14: deterministic `BTreeMap` order,
-copy-on-assign), without a snapshot a replay could not repeat? **Why
-it fits the tier (`deep`):** evaluator behaviour behind the existing
-computer, no new content or API surface; if the probe shows a builtin
-cannot mint the iterator function value, the slice stops as
-`blocked(iterator-function-surface)` with the measurement, as slice 13
-did for rednet. **In-game assertion:** load
-`for k, v in pairs({a = 1}) do print(k, v) end` and require screen
-lines exactly `a<TAB>1`; `SELFTEST=generic-for` inverting the value to
-`FAIL`/`EXIT:1`, and phases V–AG green in the same run.
+**Family:** **metamethods — probe first, then implement only the
+`__index`/`__add` surface the probe proves mintable.**
+This is the next language item on §"Gaps" after generic `for` (0.2.24
+done), ahead of the string/table/math/os libraries. **What was
+found:** slice 24's proposal left metamethods as "a larger surface:
+metatables would touch indexing, arithmetic and length on every
+value" — but slices 17 (function values), 21 (multiple returns) and
+25 (a builtin iterator value minted by a builtin) have since changed
+what the evaluator can carry, so the question is now empirical: can a
+metatable be carried as a value beside these *value* tables
+(deterministic `BTreeMap` order, copy-on-assign) such that indexing an
+absent key calls `__index` and arithmetic on a non-number consults
+`__add`, without a snapshot a replay could not repeat? **Why it fits
+the tier (`deep`):** evaluator behaviour behind the existing computer,
+no new content or API surface; if the probe shows a metatable cannot
+ride the value/snapshot rules, the slice stops as
+`blocked(metamethod-surface)` with the measurement, as slice 13 did
+for rednet. **In-game assertion:** load
+`local t = setmetatable({}, {__index = function(_, k) return k end}) print(t.x)` and require screen
+lines exactly `x`; `SELFTEST=metamethods` inverting the answered key to
+`FAIL`/`EXIT:1`, and phases V–AH green in the same run.
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.23, 186,240 B, sha256 `489e6c5c66ee94152c07d9df45072f009ec55ba96cd52f8d7710313d3a98afc1`, 185 entries, at the pin
+**Current — 0.2.24, 190,422 B, sha256 `9a4509eece34d83abc651169a5f00164f1bd6e41fa5477514316bd23689ab8c6`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-25 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.24-genericfor.log` (the runtime red run,
+`251 passed; 15 failed`, `TEST_EXIT:101`), `genericfor-0.2.24-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **266 passed**), `genericfor-0.2.24-build.log`
+(two lock-free builds `cmp`-identical), `genericfor-0.2.24-check-fits.log` (`check` 0, `fits` 0
+with `--build` naming the full pin sha), `genericfor-0.2.24-verify-package.log` (exit 0, 1/1),
+`genericfor-0.2.24-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.24`), and `e2e-default.log` (phases A–AH, G;
+phase AH printing exactly `a<TAB>1`, `1<TAB>10|2<TAB>20` and `1<TAB>v1|2<TAB>v2`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG green earlier in the same run) /
+`e2e-selftest-generic-for.log` (`FAIL` + `EXIT:1` at phase AH) — the same two logs are copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.24; `check-e2e-logs.py computercraft --strict` counts both copies.
+
+**Previous — 0.2.23, 186,240 B, sha256 `489e6c5c66ee94152c07d9df45072f009ec55ba96cd52f8d7710313d3a98afc1`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-24 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.23-literals.log` (the runtime red run,
 `240 passed; 11 failed`, `TEST_EXIT:101`), `literals-0.2.23-ladder.log` (fmt 0, clippy

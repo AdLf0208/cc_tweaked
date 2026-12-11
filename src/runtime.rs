@@ -947,6 +947,25 @@ enum Stmt {
         step: Option<Expr>,
         body: Vec<Stmt>,
     },
+    /// `for names in explist do body end` (generic for): the explist is
+    /// evaluated left to right and adjusted to the iterator triple
+    /// `(iterator function, state, control)` — fewer values pad with
+    /// `nil`, extras are evaluated and discarded, and a single call in
+    /// the last slot expands exactly as in every other explist (so
+    /// `pairs(t)` mints its triple in one call). Each iteration calls
+    /// `iterator(state, control)`; when its first answer is `nil` (or it
+    /// answers nothing) the loop ends, otherwise the answers bind the
+    /// loop names in the loop scope (missing answers pad with `nil`,
+    /// extras are discarded) and the first answer becomes the next
+    /// control. `break` exits this loop; `return` unwinds the function.
+    /// The triple lives only in this execution pass: a suspension
+    /// abandons the pass whole and deterministic replay re-mints and
+    /// re-derives it identically — no iterator state is snapshotted.
+    GenericFor {
+        names: Vec<String>,
+        values: Vec<Expr>,
+        body: Vec<Stmt>,
+    },
     Do(Vec<Stmt>),
     /// `return`, `return expr`, or `return expr, …`: an expression list
     /// (empty for a bare `return`). Multiple returns from user functions
@@ -1240,24 +1259,47 @@ impl Parser {
             return Ok(Stmt::Repeat { condition, body });
         }
         if self.eat_keyword(Keyword::For) {
-            let name = self.name()?;
-            self.expect(Symbol::Assign)?;
-            let start = self.expression()?;
-            self.expect(Symbol::Comma)?;
-            let limit = self.expression()?;
-            let step = if self.eat(Symbol::Comma) {
-                Some(self.expression()?)
-            } else {
-                None
-            };
+            let first = self.name()?;
+            if self.eat(Symbol::Assign) {
+                // Numeric for (`for i = start, limit[, step] do … end`):
+                // the one spelling this parser has always taken.
+                let start = self.expression()?;
+                self.expect(Symbol::Comma)?;
+                let limit = self.expression()?;
+                let step = if self.eat(Symbol::Comma) {
+                    Some(self.expression()?)
+                } else {
+                    None
+                };
+                self.expect_keyword(Keyword::Do)?;
+                let body = self.block()?;
+                self.expect_keyword(Keyword::End)?;
+                return Ok(Stmt::For {
+                    name: first,
+                    start,
+                    limit,
+                    step,
+                    body,
+                });
+            }
+            // Generic for (`for k, v in explist do … end`): a further
+            // `,` or the `in` keyword decides it, exactly as Lua's
+            // grammar distinguishes the two `for` forms.
+            let mut names = vec![first];
+            while self.eat(Symbol::Comma) {
+                names.push(self.name()?);
+            }
+            self.expect_keyword(Keyword::In)?;
+            let mut values = vec![self.expression()?];
+            while self.eat(Symbol::Comma) {
+                values.push(self.expression()?);
+            }
             self.expect_keyword(Keyword::Do)?;
             let body = self.block()?;
             self.expect_keyword(Keyword::End)?;
-            return Ok(Stmt::For {
-                name,
-                start,
-                limit,
-                step,
+            return Ok(Stmt::GenericFor {
+                names,
+                values,
                 body,
             });
         }
@@ -1657,6 +1699,27 @@ pub enum LuaValue {
     /// A Lua function value (see [`LuaFunction`]): an owned closure over the
     /// scope frames that were live where it was defined.
     Function(Box<LuaFunction>),
+    /// A builtin iterator function value (see [`BuiltinFunction`]): minted
+    /// only as the first value of a `pairs`/`ipairs` triple, callable exactly
+    /// like a function value, and — like one — without a snapshot form.
+    Builtin(BuiltinFunction),
+}
+
+/// The builtin iterator functions this subset can mint as values. Lua's
+/// `pairs(t)` answers `(next, t, nil)` and `ipairs(t)` answers its own
+/// iterator function with `(t, 0)`; both iterator functions are therefore
+/// values a generic `for` (or any call) can drive, while every other named
+/// builtin (`print`, `os.pullEvent`, …) stays a name, not a value, as
+/// before. Equality is by kind, as a function's identity is; a builtin
+/// never equals a program-defined function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinFunction {
+    /// `next(table[, key])`: the entry after `key` in the table's key
+    /// order, or `nil` when there is none (`pairs`' iterator).
+    Next,
+    /// The `ipairs` iterator: `(table, control)` answers
+    /// `control + 1, table[control + 1]`, or `nil` at the first hole.
+    IpairsNext,
 }
 
 /// A Lua function value: parameters, a body (owned AST), and the captured
@@ -1756,7 +1819,7 @@ impl TableKey {
             LuaValue::Table(_) => {
                 Err("table index is a table (this subset cannot key a table by a table)".to_owned())
             }
-            LuaValue::Function(_) => Err(
+            LuaValue::Function(_) | LuaValue::Builtin(_) => Err(
                 "table index is a function (this subset cannot key a table by a function)"
                     .to_owned(),
             ),
@@ -1836,6 +1899,27 @@ impl LuaTable {
             length += 1;
         }
         length
+    }
+
+    /// The first entry strictly after `control` in key order — the whole
+    /// of `next(table, control)`'s search: `nil` control reads the first
+    /// entry, and a control that is no entry still resumes at the next
+    /// key past it (Lua leaves a foreign key undefined; the sorted scan
+    /// is this subset's deterministic reading, reproducible on replay).
+    fn entry_after(&self, control: &LuaValue) -> Result<Option<(LuaValue, LuaValue)>, String> {
+        use core::ops::Bound::{Excluded, Unbounded};
+        if *control == LuaValue::Nil {
+            return Ok(self
+                .entries
+                .first_key_value()
+                .map(|(key, value)| (key.to_value(), value.clone())));
+        }
+        let key = TableKey::of(control)?;
+        Ok(self
+            .entries
+            .range((Excluded(key), Unbounded))
+            .next()
+            .map(|(key, value)| (key.to_value(), value.clone())))
     }
 
     /// Every entry, in key order: the snapshot form the saved-event encoding walks.
@@ -1930,7 +2014,7 @@ impl Value {
             Self::Number(_) => "number",
             Self::Str(_) => "string",
             Self::Table(_) => "table",
-            Self::Function(_) => "function",
+            Self::Function(_) | Self::Builtin(_) => "function",
         }
     }
 
@@ -1943,7 +2027,7 @@ impl Value {
             Self::Number(number) => format_number(*number),
             Self::Str(text) => text.clone(),
             Self::Table(_) => "table".to_owned(),
-            Self::Function(_) => "function".to_owned(),
+            Self::Function(_) | Self::Builtin(_) => "function".to_owned(),
         }
     }
 }
@@ -1953,7 +2037,7 @@ impl Value {
 /// carry in this subset.
 fn contains_function(value: &Value) -> bool {
     match value {
-        Value::Function(_) => true,
+        Value::Function(_) | Value::Builtin(_) => true,
         Value::Table(table) => table
             .sorted_entries()
             .iter()
@@ -2143,9 +2227,98 @@ impl Machine<'_> {
     fn call_value_multi(&mut self, callee: Value, arguments: &[Value]) -> FlowResult<Vec<Value>> {
         match callee {
             Value::Function(function) => self.call_function(&function, arguments),
+            Value::Builtin(builtin) => self.call_builtin_multi(builtin, arguments),
             other => Err(LuaError::runtime(
                 self.line,
                 format!("attempt to call a {} value", other.type_name()),
+            )
+            .into()),
+        }
+    }
+
+    /// Calls a minted builtin iterator value (`pairs`' `next`, the
+    /// `ipairs` iterator) and keeps every value it answers. Both take the
+    /// generic-for pair `(state, control)`; `next` also answers a direct
+    /// `next(t, k)` call, which is the same door.
+    fn call_builtin_multi(
+        &mut self,
+        builtin: BuiltinFunction,
+        arguments: &[Value],
+    ) -> FlowResult<Vec<Value>> {
+        self.tick()?;
+        match builtin {
+            BuiltinFunction::Next => self.builtin_next(arguments, "next"),
+            BuiltinFunction::IpairsNext => self.builtin_ipairs_next(arguments),
+        }
+    }
+
+    /// `next(table[, key])`: the entry after `key` in the table's
+    /// deterministic key order, or one `nil` when there is none — the
+    /// answer that ends a `pairs` loop. `pairs` itself is checked by its
+    /// caller; here `name` words the bad-argument error for the direct
+    /// `next` call and for an iterator driven with a non-table state.
+    fn builtin_next(&self, arguments: &[Value], name: &str) -> FlowResult<Vec<Value>> {
+        let Value::Table(table) = self.table_argument(name, arguments)? else {
+            unreachable!("table_argument only answers a table");
+        };
+        let control = arguments.get(1).cloned().unwrap_or(Value::Nil);
+        match table.entry_after(&control) {
+            Ok(Some((key, value))) => Ok(vec![key, value]),
+            Ok(None) => Ok(vec![Value::Nil]),
+            Err(message) => Err(LuaError::runtime(self.line, message).into()),
+        }
+    }
+
+    /// The `ipairs` iterator step: `(table, control)` answers
+    /// `control + 1, table[control + 1]`, or one `nil` at the first hole
+    /// (which ends the loop, as upstream's does).
+    fn builtin_ipairs_next(&self, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        let Value::Table(table) = self.table_argument("ipairs", arguments)? else {
+            unreachable!("table_argument only answers a table");
+        };
+        let control = match arguments.get(1) {
+            Some(Value::Number(number)) => *number,
+            _ => {
+                let got = arguments.get(1).map_or_else(
+                    || "no value".to_owned(),
+                    |value| value.type_name().to_owned(),
+                );
+                return Err(LuaError::runtime(
+                    self.line,
+                    format!("bad argument #2 to 'ipairs' iterator (number expected, got {got})"),
+                )
+                .into());
+            }
+        };
+        let next = control + 1.0;
+        let value = table
+            .get(&Value::Number(next))
+            .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
+        if value == Value::Nil {
+            Ok(vec![Value::Nil])
+        } else {
+            Ok(vec![Value::Number(next), value])
+        }
+    }
+
+    /// The table argument of `pairs`/`ipairs`/`next`, cloned for the
+    /// iterator state: tables are values in this subset, so the triple
+    /// holds the table as it was when the triple was minted (the
+    /// recorded copy-on-assign deviation, slice 14).
+    fn table_argument(&self, callee: &str, arguments: &[Value]) -> FlowResult<Value> {
+        match arguments.first() {
+            Some(value @ Value::Table(_)) => Ok(value.clone()),
+            Some(other) => Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "bad argument #1 to '{callee}' (table expected, got {})",
+                    other.type_name()
+                ),
+            )
+            .into()),
+            None => Err(LuaError::runtime(
+                self.line,
+                format!("bad argument #1 to '{callee}' (table expected, got no value)"),
             )
             .into()),
         }
@@ -2294,6 +2467,74 @@ impl Machine<'_> {
                         // `break` ends this (the innermost) loop; `return`
                         // propagates past it. Either way the loop scope goes.
                         flow => {
+                            ended = flow;
+                            break;
+                        }
+                    }
+                }
+                self.scopes.pop();
+                // This loop caught the `break`, so it ends normally here;
+                // only a `return` propagates past the loop.
+                return Ok(match ended {
+                    Flow::Break => Flow::Normal,
+                    flow => flow,
+                });
+            }
+            Stmt::GenericFor {
+                names,
+                values,
+                body,
+            } => {
+                // The explist is evaluated left to right through the one
+                // explist rule every list uses (a call in the last slot
+                // expands, so `pairs(t)` expands to its whole triple),
+                // then adjusted to `(iterator, state, control)`: fewer
+                // values pad with `nil`, extras were already evaluated
+                // by `evaluate_list` and are discarded here.
+                let triple = self.evaluate_list(values)?;
+                let iterator = triple.first().cloned().unwrap_or(Value::Nil);
+                let state = triple.get(1).cloned().unwrap_or(Value::Nil);
+                let mut control = triple.get(2).cloned().unwrap_or(Value::Nil);
+                self.scopes.push(new_frame());
+                let mut ended = Flow::Normal;
+                loop {
+                    self.tick()?;
+                    // One iteration is one call: `iterator(state, control)`.
+                    // A program function and a minted builtin iterator are
+                    // called through the same door every computed callee
+                    // uses; anything else is Lua's attempt-to-call error.
+                    // A suspension abandons the pass whole (the loop scope
+                    // goes with it) and replay re-mints the triple and
+                    // re-derives every call identically.
+                    let results =
+                        match self.call_value_multi(iterator.clone(), &[state.clone(), control]) {
+                            Ok(results) => results,
+                            Err(aborted) => {
+                                self.scopes.pop();
+                                return Err(aborted);
+                            }
+                        };
+                    let Some(first) = results.first().cloned() else {
+                        break;
+                    };
+                    if first == Value::Nil {
+                        break;
+                    }
+                    if let Some(scope) = self.scopes.last() {
+                        let mut frame = scope.borrow_mut();
+                        for (index, name) in names.iter().enumerate() {
+                            let value = results.get(index).cloned().unwrap_or(Value::Nil);
+                            frame.insert(name.clone(), value);
+                        }
+                    }
+                    control = first;
+                    match self.run_body(body) {
+                        Err(aborted) => {
+                            self.scopes.pop();
+                            return Err(aborted);
+                        }
+                        Ok(Flow::Normal) => {}
+                        Ok(flow) => {
                             ended = flow;
                             break;
                         }
@@ -2510,6 +2751,10 @@ impl Machine<'_> {
                     let function = (**function).clone();
                     self.call_function(&function, arguments)
                 }
+                Value::Builtin(builtin) => {
+                    let builtin = *builtin;
+                    self.call_builtin_multi(builtin, arguments)
+                }
                 other => Err(LuaError::runtime(
                     self.line,
                     format!("attempt to call a {} value", other.type_name()),
@@ -2538,6 +2783,35 @@ impl Machine<'_> {
         }
         if callee == "pcall" {
             return self.pcall(arguments);
+        }
+        if callee == "pairs" {
+            // `pairs(t)` mints the generic-for triple `(next, t, nil)`:
+            // the iterator is a builtin function value (see
+            // [`BuiltinFunction`]), the state is the table as a value —
+            // rebuilt identically by every replay pass, never snapshotted
+            // as a live triple. A program-defined `pairs` shadows this
+            // builtin before it is reached (see `call_named_multi`).
+            let table = self.table_argument(callee, arguments)?;
+            return Ok(vec![
+                Value::Builtin(BuiltinFunction::Next),
+                table,
+                Value::Nil,
+            ]);
+        }
+        if callee == "ipairs" {
+            // `ipairs(t)` mints `(ipairs-iterator, t, 0)`, as upstream:
+            // the first call answers index 1.
+            let table = self.table_argument(callee, arguments)?;
+            return Ok(vec![
+                Value::Builtin(BuiltinFunction::IpairsNext),
+                table,
+                Value::Number(0.0),
+            ]);
+        }
+        if callee == "next" {
+            // A direct `next(t[, k])` call is the same step the `pairs`
+            // iterator takes, answering the next pair or one `nil`.
+            return self.builtin_next(arguments, "next");
         }
         if callee == "os.pullEvent" {
             let filter = match arguments.first() {
@@ -2688,20 +2962,24 @@ impl Machine<'_> {
     /// as a call of it would. The arguments themselves were already
     /// evaluated by the caller, outside this boundary, as in Lua; named
     /// builtins (`print`, `os.pullEvent`, …) are not values in this
-    /// subset, so they cannot be passed — call them inside `f`. A
+    /// subset, so they cannot be passed — call them inside `f`. The one
+    /// exception is a minted builtin iterator value (`pairs`/`ipairs`
+    /// triples), which `pcall` calls exactly like a function value. A
     /// program-defined `pcall` shadows this builtin (see
     /// [`Self::call_named_multi`]), and a nested `pcall` catches at the
     /// inner boundary first.
     fn pcall(&mut self, arguments: &[Value]) -> FlowResult<Vec<Value>> {
-        let Some(Value::Function(function)) = arguments.first() else {
-            let other = arguments.first().cloned().unwrap_or(Value::Nil);
-            return Ok(vec![
-                Value::Bool(false),
-                Value::Str(format!("attempt to call a {} value", other.type_name())),
-            ]);
+        let callable = match arguments.first() {
+            Some(value @ (Value::Function(_) | Value::Builtin(_))) => value.clone(),
+            _ => {
+                let other = arguments.first().cloned().unwrap_or(Value::Nil);
+                return Ok(vec![
+                    Value::Bool(false),
+                    Value::Str(format!("attempt to call a {} value", other.type_name())),
+                ]);
+            }
         };
-        let function = (**function).clone();
-        match self.call_function(&function, arguments.get(1..).unwrap_or(&[])) {
+        match self.call_value_multi(callable, arguments.get(1..).unwrap_or(&[])) {
             Ok(values) => {
                 let mut answered = vec![Value::Bool(true)];
                 answered.extend(values);
@@ -3224,6 +3502,7 @@ fn equal(left: &Value, right: &Value) -> bool {
         (Value::Table(left), Value::Table(right)) => left == right,
         // Identity, as upstream: a copy of one closure compares equal.
         (Value::Function(left), Value::Function(right)) => left == right,
+        (Value::Builtin(left), Value::Builtin(right)) => left == right,
         _ => false,
     }
 }
@@ -5258,6 +5537,164 @@ mod tests {
         assert_eq!(
             out(r#"local function error(x) return x .. "!" end print(error("hi"))"#),
             ["hi!"]
+        );
+    }
+
+    // ------------------------------------------------------------- generic for
+
+    #[test]
+    fn generic_for_pairs_single_pair() {
+        assert_eq!(
+            out("for k, v in pairs({a = 1}) do print(k, v) end"),
+            ["a\t1"]
+        );
+    }
+
+    #[test]
+    fn generic_for_pairs_multi_pair_uses_btree_key_order() {
+        // Deterministic order: the table's BTreeMap key order (booleans,
+        // then numbers ascending, then strings lexicographically), rebuilt
+        // identically on every replay pass.
+        assert_eq!(
+            out(
+                r#"for k, v in pairs({b = 2, a = 1, [10] = "ten", [2] = "two"}) do print(k, v) end"#
+            ),
+            ["2\ttwo", "10\tten", "a\t1", "b\t2"]
+        );
+    }
+
+    #[test]
+    fn generic_for_ipairs_over_the_array_part() {
+        assert_eq!(
+            out("for i, v in ipairs({10, 20, 30}) do print(i, v) end"),
+            ["1\t10", "2\t20", "3\t30"]
+        );
+    }
+
+    #[test]
+    fn generic_for_ipairs_stops_at_the_first_hole() {
+        assert_eq!(
+            out("for i, v in ipairs({10, [3] = 30}) do print(i, v) end"),
+            ["1\t10"]
+        );
+    }
+
+    #[test]
+    fn generic_for_custom_iterator_function_with_state_and_control() {
+        assert_eq!(
+            out(
+                "local function iter(state, control) local nxt = control + 1 \
+                 if nxt > state then return nil end return nxt, nxt * 10 end \
+                 for i, v in iter, 3, 0 do print(i, v) end"
+            ),
+            ["1\t10", "2\t20", "3\t30"]
+        );
+    }
+
+    #[test]
+    fn generic_for_break_exits_the_innermost_loop_and_continues_after() {
+        assert_eq!(
+            out(
+                r#"for k, v in pairs({a = 1, b = 2, c = 3}) do print(k, v) break end print("after")"#
+            ),
+            ["a\t1", "after"]
+        );
+    }
+
+    #[test]
+    fn generic_for_zero_trip_on_an_empty_table() {
+        assert_eq!(
+            out(r#"for k, v in pairs({}) do print(k, v) end print("done")"#),
+            ["done"]
+        );
+    }
+
+    #[test]
+    fn generic_for_zero_trip_when_the_iterator_returns_nil_immediately() {
+        assert_eq!(
+            out("local function iter(state, control) return nil end \
+                 for k in iter, {}, nil do print(k) end print(\"done\")"),
+            ["done"]
+        );
+    }
+
+    #[test]
+    fn generic_for_return_unwinds_the_function_not_the_loop() {
+        assert_eq!(
+            out(
+                "local function f() for k, v in pairs({a = 7}) do return v end return 99 end print(f())"
+            ),
+            ["7"]
+        );
+    }
+
+    #[test]
+    fn generic_for_loop_variables_are_scoped_to_the_loop() {
+        assert_eq!(
+            out("local k = \"outer\" for k, v in pairs({a = 1}) do print(k, v) end print(k)"),
+            ["a\t1", "outer"]
+        );
+    }
+
+    #[test]
+    fn generic_for_suspension_inside_the_body_replays_identically() {
+        let program = "for k, v in pairs({a = 1, b = 2}) do if k == \"b\" then local e, c = os.pullEvent('modem_message') print(\"got\", c) end print(k, v) end";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert_eq!(lines, ["a\t1"]);
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["a\t1", "got\t65536", "b\t2"]);
+    }
+
+    #[test]
+    fn next_builtin_walks_a_table_in_key_order() {
+        // Each `print` argument list ends in the `next` call, so it
+        // expands to the pair (the explist rule), answering key and
+        // value; after the last key it answers one `nil`.
+        assert_eq!(
+            out(
+                r#"local t = {a = 1, b = 2} print(next(t)) print(next(t, "a")) print(next(t, "b"))"#
+            ),
+            ["a\t1", "b\t2", "nil"]
+        );
+    }
+
+    #[test]
+    fn generic_for_pairs_rejects_a_non_table() {
+        let error = err("for k, v in pairs(42) do print(k, v) end");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. }
+                if message == "bad argument #1 to 'pairs' (table expected, got number)"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn generic_for_a_nil_iterator_is_an_attempt_to_call_error() {
+        let error = err("for k in nil do print(k) end");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. }
+                if message == "attempt to call a nil value"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn numeric_for_is_unchanged_alongside_generic_for() {
+        assert_eq!(
+            out("for i = 1, 3 do print(i) end for k, v in pairs({a = 1}) do print(k, v) end"),
+            ["1", "2", "3", "a\t1"]
         );
     }
 }
