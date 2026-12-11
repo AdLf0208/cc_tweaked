@@ -46,9 +46,13 @@ name = "CC: Tweaked"
 # value list, a call in the last slot of an expression list (assignment,
 # return, call arguments, a trailing table-constructor field) expands to
 # every value, other slots truncate to the first (or nil for none), and a
-# suspension inside a multi-return function replays identically.
+# suspension inside a multi-return function replays identically. 0.2.21 is
+# varargs: `function f(...)` collects the arguments past its named parameters
+# into a transient per-call pack, `...` re-expands it only in the last slot
+# of an expression list (truncating to one value elsewhere, nil when empty),
+# and `...` outside a vararg function is refused at parse time.
 # The registry entry, the file name and the release must agree.
-version = "0.2.20"
+version = "0.2.21"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -146,6 +150,15 @@ slot or a single-value context truncates to the first value (nil when the
 function returns none), an empty return pads assignment targets with nil,
 and a suspension inside a multi-return function abandons the pass whole so
 deterministic replay re-derives the identical values.
+At 0.2.21 the subset has varargs: `function f(...)` (and `function g(a, ...)`)
+collects every argument past the named parameters into a pack held for that
+one call, never snapshotted; `...` expands to the whole pack only in the last
+slot of an expression list (`return ...`, `f(...)`, `print(...)`, a trailing
+table field), truncates to its first value elsewhere (nil when the pack is
+empty, padding assignment targets), and using `...` outside a vararg
+function — or naming a parameter after it — is a parse error, as in Lua. A
+suspension inside a vararg function abandons the pass whole so deterministic
+replay re-derives the identical pack.
 The ROM, coroutines and the wider event kinds, the monitors' colour terminals, the drive's
 media/audio methods, the speaker's playNote/playSound/playAudio/stop and DFPWM media events,
 the printer's ink/paper/page methods, turtles, pocket computers and the jar's other seven block types

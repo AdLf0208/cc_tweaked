@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.20` (multiple returns in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.21` (varargs in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -79,6 +79,12 @@ functions return value lists (`return 1, 2`), a call in the last slot of an
 expression list expands to every value, other single-value contexts
 truncate to the first (or `nil` for zero returns), and a suspension inside
 a multi-return function replays identically. `runtime.rs` changes again;
+`0.2.21` is **slice 22 — varargs** (§"Slice 22" below): `function f(...)`
+collects the arguments past its named parameters into a transient per-call
+pack, `...` re-expands it only in the last slot of an expression list
+(truncating to one value elsewhere, padding with `nil` when empty), is a
+parse error outside a vararg function, and a suspension inside a vararg
+function replays identically. `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -135,6 +141,8 @@ One block, one program, one observable:
    `if`/`elseif`/`else`,
    `while`, numeric `for` with step, `do … end`, `return` with a value list
    (multiple returns, 0.2.20; expansion only in the last explist slot),
+   varargs `...` (0.2.21; a per-call pack expanding only in the last
+   explist slot, refused at parse time outside a vararg function),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -336,10 +344,10 @@ recorded above, not by reproducing a broken behaviour.
   not installed here and adding a VM is a slice of its own.
 - **Language features**: tables, functions and closures, `break` (0.2.17 done),
   `repeat`/`until` (0.2.18 done), multiple assignment (0.2.19 done),
-  multiple returns (0.2.20 done),
+  multiple returns (0.2.20 done), varargs (0.2.21 done),
   `in`/generic `for`, metamethods,
   `pcall`/`error`, string/table/math/os libraries, `require`/`dofile`,
-  coroutines (the basis of every CC API), varargs, `#` on tables, integer
+  coroutines (the basis of every CC API), `#` on tables, integer
   division `//`, `goto`, long strings `[[…]]`, hex literals, `\ddd` escapes.
 - **Peripherals and the world — the asking half is DONE (slice 3, 0.2.3); the
   monitor answering half is DONE (slice 4, 0.2.4); the disk drive and floppy are
@@ -2096,28 +2104,157 @@ native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`
 > the pass whole so deterministic replay re-derives the identical values.
 > Complete CCPL source inside the package.
 
+## Slice 22 (0.2.21) — varargs in the Lua subset
+
+**The gap line it comes from** (§"Slice 21", `## Next slice`): *"Varargs
+(`...`) in the Lua subset — the next Gaps language-features item (generic
+`for` stays behind the missing iterator surface)."* This slice retires the
+varargs item on that line.
+
+**The design, stated before the parser changed.**
+
+- **A transient per-call pack, never a raw snapshot.** `call_function`
+  derives the pack from the already-evaluated argument list — every value
+  past the named parameters — and holds it on a transient stack
+  (`Machine::vararg_stack`: `Some(pack)` for a `...` call, `None` for any
+  other call) for exactly that call, pushed and popped around the body
+  like the scope-chain swap, on the suspension path too. It is never
+  stored in a scope frame (a frame holds single values, and a table pack
+  would lose trailing nils), never encoded, and never snapshotted: a
+  suspension abandons the pass whole (`Abort::Suspend` propagates) and
+  deterministic replay re-derives the identical pack from the identical
+  evaluated arguments.
+- **Expansion only in the last explist slot (Lua's rule).** `...` expands
+  to the whole pack as the last expression of an expression list — the
+  shared `evaluate_list` behind `return`, `local`, multiple assignment
+  and every call's argument list — and in a table constructor's very last
+  positional field, exactly like a trailing call in slice 21. Everywhere
+  else it truncates to one value: its first, or `nil` when the pack is
+  empty. So `return ...`, `f(...)` and `print(...)` re-expand the pack
+  (nested forwarding included), `local x = ...` keeps one value,
+  `..., 3` binds `1, 3`, and zero varargs expand to nothing and pad
+  assignment targets with `nil`. Named parameters before `...` bind
+  first (`function g(a, ...)`), as the parser shape allows cheaply.
+- **Outside a vararg function is a parse error.** The parser tracks the
+  innermost function's vararg declaration while parsing its body (a stack,
+  so a nested function shadows the outer answer); `...` anywhere else —
+  chunk level, a non-vararg body, a non-vararg closure nested inside a
+  vararg function — is the syntax error `cannot use '...' outside a
+  vararg function`, and a parameter after `...` is `vararg parameter must
+  be the last parameter`. Lua refuses both at parse time; the subset
+  follows. A runtime refusal with the same wording backs it in case a
+  `Vararg` ever evaluates with no live vararg call.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.21-varargs.log`).**
+The eight new runtime tests against the parser that refused `...`:
+`223 passed; 8 failed`, `TEST_EXIT:101` — every failure is
+`expected a name, found 'Concat'` (the lexer read `...` as `..` + `.`).
+Green: **231 tests** (223 before + 8 `runtime`), clippy `-D warnings` 0,
+`fmt --check` clean (`varargs-0.2.21-ladder.log`; the first ladder attempt
+stopped at four fmt diffs, fixed and re-run). `runtime.rs` sha256
+`4cf9cb425e8c70c8c3e39d3c16189d51843e0e74b5a89d98d95819cd411df668`.
+
+**Coverage of the varargs slice**
+
+| family | state | how |
+|---|---|---|
+| identity: `f(...) return ...`, `local a, b = f(1, 2)` binds 1, 2 (named, anonymous, nested `g(...)` forwarding) | **tested** | unit; in game phase AE: screen exactly `1<TAB>2` |
+| forwarding through call args: `print(...)` prints the pack; a 3-pack binds whole | **tested** | unit; in game phase AE: exactly `1<TAB>2` |
+| truncation: one target and an operand keep the first value | **tested** | unit; in game phase AE: exactly `1` |
+| non-last `...`: assignment and call-arg slots contribute one value | **tested** | unit; in game phase AE: exactly `1<TAB>3` |
+| zero varargs: expand to nothing, pad `nil<TAB>nil`; single context reads `nil`; non-last contributes one `nil` | **tested** | unit; in game phase AE: exactly `nil<TAB>nil` |
+| named params before `...`: `g(a, ...)` binds `a` then the pack; missing named arg is `nil` | **tested** | unit; in game phase AE: exactly `9<TAB>1<TAB>2` |
+| trailing table field `{0, ...}` expands (3 entries) | **tested** | unit |
+| `...` outside a vararg function (chunk, plain body, nested non-vararg closure) and a parameter after `...` refused | **tested** | unit: syntax errors naming each refusal |
+| suspension inside a vararg function awaits silent, then replays to the same pair | **tested** | unit: `Awaiting{modem_message}` with no lines, then `Done` printing `1<TAB>2` with the event queued |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) regression | **tested** | same default run, before AE: `65536<TAB>hello`, `3<TAB>2`, `7<TAB>hello`, `timer<TAB>true`, `alarm<TAB>true`, `42`, `1<TAB>2`, `1\|2\|3`, `1\|2\|3`, `2<TAB>1`, `1<TAB>2` |
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AE, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.21`). The harness's parsed line format is the screen
+readout's `lines` array joined with `|` — one terminal line per `print`:
+
+```
+== AE: varargs — the pack expands only in the last explist slot ==
+  the varargs program's print(a, b): 1	2
+  the vararg-forwarding program's print(...): 1	2
+  the truncated vararg program's print(x): 1
+  the non-last-vararg program's print(a, b): 1	3
+  the zero-varargs program's print(a, b) (nil pads): nil	nil
+  the named-then-vararg program's print(a, ...): 9	1	2
+  the third computer unchanged by the varargs programs: nil
+PASS: (0.2.21) … (+ EXIT:0)
+```
+
+Phases V, W, X, Y, Z, AA, AB, AC and AD are green earlier in the same run.
+`SELFTEST=varargs` expects the truncated `1` and ends
+`FAIL: the varargs program's print(a, b): expected [1], got [1<TAB>2] …`
++ `EXIT:1` at phase AE (`e2e-selftest-varargs.log`; V/W/X/Y/Z/AA/AB/AC/AD
+green before it in that run). No screenshot leg was run
+(`--offscreen` chat/screen readouts only; the claim has no rendered output),
+so no visual check is claimed. The older `SELFTEST` legs were not re-run at
+0.2.21; their logs remain the earlier runs and are not claimed here.
+
+**Delivered package 0.2.21:** **181,115 B**, sha256
+`3135c230a9b9662a5a1d058c1b78e5f1bcf13cbd73a82bce69f79cec18f39006`, 185 entries, no
+packed `Cargo.lock`; two builds `cmp`-identical (`varargs-0.2.21-build.log`).
+`check` exit 0 (`computercraft 0.2.21 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit 0 (`11cd443  made for`, with
+`HORIZON_SDK_BASE` at the pin channel and `--build` naming the full pin sha)
+(`varargs-0.2.21-check-fits.log`); `verify-sdk-package.py computercraft` exit 0
+(1/1; `varargs-0.2.21-verify-package.log`).
+
+### Changelog for the update (append to the 0.2.20 record)
+
+> Changes in 0.2.21 — **varargs in the Lua subset**. Programs can now declare
+> `local function f(...) return ... end` (and `function g(a, ...)`): the
+> arguments past the named parameters are collected into a pack held for
+> that one call — never snapshotted — and `...` re-expands it only in the
+> last slot of an expression list, so `local a, b = f(1, 2)` binds 1 and 2,
+> `print(...)` forwards the pack and `return ...` forwards it through a
+> caller, while a single target or any non-last slot truncates it to one
+> value (nil when there are none, padding assignment targets). Using `...`
+> outside a vararg function is refused when the program parses, and a
+> suspension inside a vararg function replays with the identical pack.
+> Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **varargs** (`...`) in the Lua subset — the next item on the
-§"Gaps" language-features line that this slice's explist model now makes
-precisely scoped (*"`in`/generic `for` stays behind the missing
-iterator-library surface, so it is not the next slice"*; metamethods and
-`pcall`/`error` are larger surfaces). **What was found:** params are named
-only today and there is no `...` expression, so `function f(...) return ... end`
-is unparseable; the design is the same explist model as this slice — the
-call's argument list (already an explist trailing-expanded) is captured
-under the function's vararg slot in its parameter frame, `...` evaluates
-to that list in function scope, and truncation/padding follow assignment's
-arity rules, all replay-identical (arguments are values, rebuilt per
-pass). **Why it fits the tier (`deep`):** further runtime behaviour behind
-the existing computer, no new content or renderer. **In-game assertion:**
-load `local function f(...) return ... end local a, b = f(1, 2) print(a, b)`
-and require screen lines exactly `1<TAB>2`, `SELFTEST=varargs` inverting
-to `FAIL`/`EXIT:1`, and phases V/W/X/Y/Z/AA/AB/AC/AD green in the same run.
+**Family:** **`pcall`/`error`** in the Lua subset — the next §"Gaps"
+language-features item after generic `for` (still behind the missing
+iterator-library surface) and metamethods (a larger surface: metatables
+would touch indexing, arithmetic and length on every value). **What was
+found:** the subset raises typed runtime errors (`Abort::Error`) that stop
+the whole program, and has no way for a program to catch one or raise its
+own — `pcall(f, ...)` would call `f` under that existing signal boundary
+(answering `true` plus its values, or `false` plus the error message,
+while a suspension still propagates for replay), and `error(msg)` would
+raise through the same boundary. **Why it fits the tier (`deep`):**
+further runtime behaviour behind the existing computer, no new content,
+renderer or API surface. **In-game assertion:** load
+`local ok, e = pcall(function() error("boom") end) print(ok, e)` and require
+screen lines exactly `false<TAB>boom` (with a success leg
+`local function two() return 2 end local ok, v = pcall(two) print(ok, v)`
+reading exactly `true<TAB>2`), `SELFTEST=pcall` inverting the first to
+`FAIL`/`EXIT:1`, and phases V/W/X/Y/Z/AA/AB/AC/AD/AE green in the same run.
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.20, 178,721 B, sha256 `d5f516ea4c3a9911b85b428d3ce36fca5b3a1ce2ec1ccf7d4fc478caf820f2bc`, 185 entries, at the pin
+**Current — 0.2.21, 181,115 B, sha256 `3135c230a9b9662a5a1d058c1b78e5f1bcf13cbd73a82bce69f79cec18f39006`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-22 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.21-varargs.log` (the runtime red run,
+`223 passed; 8 failed`, `TEST_EXIT:101`), `varargs-0.2.21-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **231 passed**), `varargs-0.2.21-build.log`
+(two lock-free builds `cmp`-identical), `varargs-0.2.21-check-fits.log` (`check` 0, `fits` 0
+with `--build` naming the full pin sha), `varargs-0.2.21-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.21`), and `e2e-default.log` (phases A–AE, G;
+phase AE printing exactly `1<TAB>2`, `1<TAB>2`, `1`, `1<TAB>3`, `nil<TAB>nil` and
+`9<TAB>1<TAB>2`, phases V/W/X/Y/Z/AA/AB/AC/AD green earlier in the same run) /
+`e2e-selftest-varargs.log` (`FAIL` + `EXIT:1` at phase AE) — the same two logs are copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.21; `check-e2e-logs.py computercraft --strict` counts both copies.
+
+**Previous — 0.2.20, 178,721 B, sha256 `d5f516ea4c3a9911b85b428d3ce36fca5b3a1ce2ec1ccf7d4fc478caf820f2bc`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-21 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `red-0.2.20-returns.log` (the runtime red run,
 `217 passed; 6 failed`, `TEST_EXIT:101`), `returns-0.2.20-ladder.log` (fmt 0, clippy

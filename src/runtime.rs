@@ -348,6 +348,7 @@ pub fn run_events_with(
         cursor: 0,
         call_depth: 0,
         next_function_id: 1,
+        vararg_stack: Vec::new(),
     };
     match machine.run(&chunk) {
         Ok(()) => Ok(Outcome::Done),
@@ -424,6 +425,7 @@ enum Symbol {
     Colon,
     Comma,
     Dot,
+    Ellipsis,
 }
 
 struct Lexer<'a> {
@@ -654,7 +656,12 @@ impl Lexer<'_> {
             b'.' => {
                 if self.peek() == Some(b'.') {
                     self.bump();
-                    Symbol::Concat
+                    if self.peek() == Some(b'.') {
+                        self.bump();
+                        Symbol::Ellipsis
+                    } else {
+                        Symbol::Concat
+                    }
                 } else {
                     Symbol::Dot
                 }
@@ -797,8 +804,14 @@ enum Expr {
     /// the defining scope chain (see [`LuaFunction`]).
     Function {
         params: Vec<String>,
+        vararg: bool,
         body: Vec<Stmt>,
     },
+    /// The vararg expression `...`: the calling function's argument pack.
+    /// It expands only in the last slot of an expression list (see
+    /// [`Machine::evaluate_list`]); everywhere else it reads as its first
+    /// value, or `nil` when the pack is empty.
+    Vararg,
     /// A table constructor: `{3, 4}`, `{x = 5}`, `{[10] = "ten"}`.
     Table(Vec<TableField>),
     /// An indexed read: `t[1]`, `t.x` (a string key), `peripheral.getNames('right')[1]`.
@@ -872,6 +885,11 @@ fn assignable(target: &Expr) -> bool {
 struct Parser {
     tokens: Vec<(Token, usize)>,
     position: usize,
+    /// Whether the innermost function being parsed declared `...`: a stack
+    /// so a nested function pushes its own answer over the outer one's.
+    /// `...` is a parse error anywhere this does not say `true` (the chunk
+    /// top included), as in Lua.
+    vararg_context: Vec<bool>,
 }
 
 impl Parser {
@@ -879,6 +897,7 @@ impl Parser {
         Self {
             tokens,
             position: 0,
+            vararg_context: Vec::new(),
         }
     }
 
@@ -1188,19 +1207,35 @@ impl Parser {
     fn function_tail(&mut self) -> Result<Expr, LuaError> {
         self.expect(Symbol::LParen)?;
         let mut params = Vec::new();
+        let mut vararg = false;
         if !self.check(Symbol::RParen) {
-            if self.check(Symbol::Dot) {
-                return Err(self.error("varargs are not in this port's Lua subset"));
-            }
-            params.push(self.name()?);
-            while self.eat(Symbol::Comma) {
+            if self.eat(Symbol::Ellipsis) {
+                vararg = true;
+            } else {
                 params.push(self.name()?);
+                while self.eat(Symbol::Comma) {
+                    if self.eat(Symbol::Ellipsis) {
+                        vararg = true;
+                        break;
+                    }
+                    params.push(self.name()?);
+                }
+            }
+            if vararg && self.check(Symbol::Comma) {
+                return Err(self.error("vararg parameter must be the last parameter"));
             }
         }
         self.expect(Symbol::RParen)?;
-        let body = self.block()?;
+        self.vararg_context.push(vararg);
+        let body = self.block();
+        self.vararg_context.pop();
+        let body = body?;
         self.expect_keyword(Keyword::End)?;
-        Ok(Expr::Function { params, body })
+        Ok(Expr::Function {
+            params,
+            vararg,
+            body,
+        })
     }
 
     /// A name used as a value: `x`, a call `print(x)` /
@@ -1408,6 +1443,13 @@ impl Parser {
                 let constructor = self.table_constructor()?;
                 self.postfix(constructor)
             }
+            Token::Symbol(Symbol::Ellipsis) => {
+                if !self.vararg_context.last().copied().unwrap_or(false) {
+                    return Err(self.error("cannot use '...' outside a vararg function"));
+                }
+                self.advance();
+                self.postfix(Expr::Vararg)
+            }
             _ => Err(self.error(&format!("unexpected symbol near {}", self.describe()))),
         }
     }
@@ -1445,6 +1487,10 @@ pub enum LuaValue {
 pub struct LuaFunction {
     id: u64,
     params: Vec<String>,
+    /// Whether the declaration ended in `...`: arguments past `params`
+    /// become that call's vararg pack (transient, per call — see
+    /// [`Machine::call_function`]).
+    vararg: bool,
     body: Vec<Stmt>,
     captured: Vec<Frame>,
 }
@@ -1456,6 +1502,7 @@ impl core::fmt::Debug for LuaFunction {
         f.debug_struct("LuaFunction")
             .field("id", &self.id)
             .field("params", &self.params)
+            .field("vararg", &self.vararg)
             .field("captured_frames", &self.captured.len())
             .finish_non_exhaustive()
     }
@@ -1466,6 +1513,7 @@ impl Clone for LuaFunction {
         Self {
             id: self.id,
             params: self.params.clone(),
+            vararg: self.vararg,
             body: self.body.clone(),
             captured: self.captured.clone(),
         }
@@ -1796,6 +1844,12 @@ struct Machine<'a> {
     cursor: usize,
     call_depth: usize,
     next_function_id: u64,
+    /// The vararg pack of each live call, innermost last: `Some(pack)` for a
+    /// call to a `...` function, `None` for any other call. Transient to one
+    /// execution pass — never stored or snapshotted; a suspension abandons
+    /// the pass whole and replay re-derives every pack from the already
+    /// evaluated argument lists, exactly as it re-derives scopes.
+    vararg_stack: Vec<Option<Vec<Value>>>,
 }
 
 impl Machine<'_> {
@@ -1843,12 +1897,31 @@ impl Machine<'_> {
     /// same way, so `print(pair())` prints both values. Every expression
     /// is evaluated even when the caller will discard extras, so their
     /// side effects happen, as in Lua.
+    /// The innermost live call's vararg pack. The parser already refuses
+    /// `...` outside a vararg function, so reaching this refusal means a
+    /// program the parser let through on some path it did not foresee —
+    /// the same wording, as a runtime error rather than a silent pack.
+    fn vararg_values(&self) -> FlowResult<Vec<Value>> {
+        match self.vararg_stack.last() {
+            Some(Some(pack)) => Ok(pack.clone()),
+            _ => Err(
+                LuaError::runtime(self.line, "cannot use '...' outside a vararg function").into(),
+            ),
+        }
+    }
+
     fn evaluate_list(&mut self, values: &[Expr]) -> FlowResult<Vec<Value>> {
         let mut resolved: Vec<Value> = Vec::new();
         for (index, expression) in values.iter().enumerate() {
-            if index + 1 == values.len()
-                && matches!(expression, Expr::Call { .. } | Expr::CallValue { .. })
-            {
+            let last = index + 1 == values.len();
+            if last && matches!(expression, Expr::Vararg) {
+                // `...` expands only here, in the last explist slot (Lua's
+                // rule): `return ...`, `g(...)`, `print(...)`, and a local
+                // or assignment list ending in `...` all take the whole pack.
+                resolved.extend(self.vararg_values()?);
+                continue;
+            }
+            if last && matches!(expression, Expr::Call { .. } | Expr::CallValue { .. }) {
                 resolved.extend(self.call_multi(expression)?);
                 continue;
             }
@@ -1873,6 +1946,7 @@ impl Machine<'_> {
                 let arguments = self.evaluate_list(args)?;
                 self.call_value_multi(callee, &arguments)
             }
+            Expr::Vararg => self.vararg_values(),
             other => Ok(vec![self.evaluate(other)?]),
         }
     }
@@ -2204,11 +2278,29 @@ impl Machine<'_> {
                 frame.insert(param.clone(), value);
             }
         }
+        // The vararg pack is the evaluated argument list past the named
+        // parameters, held transiently for exactly this call. It is pushed
+        // and popped around the body like the scope chain swap below, on
+        // the suspension path too: a suspended pass is abandoned whole and
+        // deterministic replay re-derives the identical pack (arguments are
+        // values rebuilt per pass), so no pack is ever snapshotted raw.
+        let pack = if function.vararg {
+            Some(
+                arguments
+                    .get(function.params.len()..)
+                    .unwrap_or(&[])
+                    .to_vec(),
+            )
+        } else {
+            None
+        };
         let saved = core::mem::replace(&mut self.scopes, function.captured.clone());
         self.scopes.push(params_frame);
+        self.vararg_stack.push(pack);
         self.call_depth += 1;
         let result = self.exec_block(&function.body);
         self.call_depth -= 1;
+        self.vararg_stack.pop();
         self.scopes = saved;
         match result? {
             // A `break` raised inside the function body but outside any loop
@@ -2676,7 +2768,10 @@ impl Machine<'_> {
                     // single (truncated) value.
                     if index + 1 == fields.len()
                         && let TableField::Positional(expression) = field
-                        && matches!(expression, Expr::Call { .. } | Expr::CallValue { .. })
+                        && matches!(
+                            expression,
+                            Expr::Call { .. } | Expr::CallValue { .. } | Expr::Vararg
+                        )
                     {
                         for value in self.call_multi(expression)? {
                             position += 1;
@@ -2718,15 +2813,30 @@ impl Machine<'_> {
                     .into()),
                 }
             }
-            Expr::Function { params, body } => {
+            Expr::Function {
+                params,
+                vararg,
+                body,
+            } => {
                 let id = self.next_function_id;
                 self.next_function_id = self.next_function_id.saturating_add(1);
                 Ok(Value::Function(Box::new(LuaFunction {
                     id,
                     params: params.clone(),
+                    vararg: *vararg,
                     body: body.clone(),
                     captured: self.scopes.clone(),
                 })))
+            }
+            Expr::Vararg => {
+                // A single-value context (an operand, an index, a non-last
+                // explist slot): the pack truncates to its first value, or
+                // `nil` when it is empty.
+                Ok(self
+                    .vararg_values()?
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Nil))
             }
             Expr::CallValue { .. } => {
                 // A single-value context (an operand, an index, a non-last
@@ -3360,6 +3470,161 @@ mod tests {
         // the same pair from the same AST.
         let program = "local function waitpair() local e, c = os.pullEvent('modem_message') \
                        return 1, 2 end local a, b = waitpair() print(a, b)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert_eq!(lines, Vec::<String>::new());
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1\t2"]);
+    }
+
+    // ------------------------------------------------------------- varargs
+
+    #[test]
+    fn varargs_return_the_identity_pack() {
+        // `return ...` in the last (only) slot expands the pack.
+        assert_eq!(
+            out("local function f(...) return ... end local a, b = f(1, 2) print(a, b)"),
+            ["1\t2"]
+        );
+        // An anonymous vararg function answers the same way.
+        assert_eq!(
+            out("local f = function(...) return ... end local a, b = f(1, 2) print(a, b)"),
+            ["1\t2"]
+        );
+        // Nested forwarding: `f(...)` re-expands the caller's pack.
+        assert_eq!(
+            out("local function f(...) return ... end \
+                 local function g(...) return f(...) end \
+                 local a, b = g(1, 2) print(a, b)"),
+            ["1\t2"]
+        );
+    }
+
+    #[test]
+    fn varargs_forward_through_a_call_argument_list() {
+        // `print(...)` inside a vararg function prints every argument.
+        assert_eq!(
+            out("local function f(...) print(...) end f(1, 2)"),
+            ["1\t2"]
+        );
+        // A longer pack forwards whole, through a trailing explist call.
+        assert_eq!(
+            out("local function f(...) return ... end local a, b, c = f(1, 2, 3) print(a, b, c)"),
+            ["1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn varargs_truncate_outside_the_last_slot() {
+        // One target keeps only the first vararg.
+        assert_eq!(
+            out("local function f(...) local x = ... print(x) end f(1, 2)"),
+            ["1"]
+        );
+        // An operand is a single-value context: first value only.
+        assert_eq!(
+            out("local function f(...) print(... + 10) end f(1, 2)"),
+            ["11"]
+        );
+        // Non-last in an explist: one value only, here before a later slot.
+        assert_eq!(
+            out("local function f(...) local a, b = ..., 3 print(a, b) end f(1, 2)"),
+            ["1\t3"]
+        );
+        assert_eq!(
+            out("local function f(...) print(..., 3) end f(1, 2)"),
+            ["1\t3"]
+        );
+    }
+
+    #[test]
+    fn zero_varargs_pad_with_nil() {
+        // Expanding an empty pack yields nothing; targets pad with nil.
+        assert_eq!(
+            out("local function f(...) local a, b = ... print(a, b) end f()"),
+            ["nil\tnil"]
+        );
+        // A single-value context reads the empty pack as nil.
+        assert_eq!(
+            out("local function f(...) local x = ... print(x) end f()"),
+            ["nil"]
+        );
+        // Non-last with no varargs still contributes one nil.
+        assert_eq!(
+            out("local function f(...) local a, b = ..., 7 print(a, b) end f()"),
+            ["nil\t7"]
+        );
+    }
+
+    #[test]
+    fn named_params_before_varargs_collect_the_rest() {
+        // `g(a, ...)`: `a` binds 9 and the pack is 1, 2.
+        assert_eq!(
+            out("local function g(a, ...) print(a, ...) end g(9, 1, 2)"),
+            ["9\t1\t2"]
+        );
+        assert_eq!(
+            out("local function g(a, ...) return a, ... end \
+                 local x, y, z = g(9, 1, 2) print(x, y, z)"),
+            ["9\t1\t2"]
+        );
+        // A missing named argument is nil and the pack is empty.
+        assert_eq!(
+            out("local function g(a, ...) local x = ... print(a, x) end g()"),
+            ["nil\tnil"]
+        );
+    }
+
+    #[test]
+    fn varargs_expand_in_a_trailing_table_field() {
+        assert_eq!(
+            out("local function f(...) local t = {0, ...} print(#t, t[2], t[3]) end f(1, 2)"),
+            ["3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn varargs_outside_a_vararg_function_are_refused() {
+        // Chunk level, a non-vararg function body, a non-vararg closure
+        // nested inside a vararg function, and a vararg not declared last
+        // are all parse errors in this subset (Lua's own refusal).
+        for program in [
+            "print(...)",
+            "return ...",
+            "local function f() return ... end",
+            "local function f(...) local function g() return ... end return g() end",
+            "local function f(..., a) end",
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(error, LuaError::Syntax { .. }),
+                "expected a syntax error for {program:?}, got {error:?}"
+            );
+        }
+        let error = err("print(...)");
+        assert!(
+            matches!(&error, LuaError::Syntax { message, .. } if message.contains("outside a vararg")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn suspension_inside_a_vararg_function_replays_identically() {
+        // The pack lives in the call frame, never in a snapshot: the
+        // suspended pass is abandoned whole and replay re-derives it.
+        let program = "local function f(...) local e, c = os.pullEvent('modem_message') \
+                       return ... end local a, b = f(1, 2) print(a, b)";
         let (outcome, lines) = events_run(program, &[]);
         assert_eq!(
             outcome,
