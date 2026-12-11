@@ -95,8 +95,14 @@ name = "CC: Tweaked"
 # remainder reading (recorded deviation; math.fmod is the truncating
 # remainder under its own name), and the 5.3 integer functions are not
 # ported because the subset has one number type.
+# 0.2.29 is operator semantics: the % operator is Lua floor-modulo (the
+# sign follows the divisor, so -5 % 3 is 1) while math.fmod keeps the
+# truncating remainder under its own name, and // floor division is
+# new (one lexer token, the multiply-level precedence, and an __idiv
+# metamethod beside __mod); a zero divisor answers NaN or infinity
+# rather than an error, as / already did.
 # The registry entry, the file name and the release must agree.
-version = "0.2.28"
+version = "0.2.29"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -274,7 +280,11 @@ math.random with math.randomseed over a seeded generator held for one
 run pass, so a suspension's deterministic replay re-derives the
 identical draw sequence and an unseeded stream starts from a fixed seed
 every run. The functions are also callable builtin values with no
-snapshot form. Complete CCPL source
+snapshot form. At 0.2.29 the percent operator is Lua floor modulo
+and double-slash floor division joins it at multiply precedence, with
+an __idiv metamethod beside __mod, while math.fmod keeps the
+truncating remainder under its own name; a zero divisor answers NaN
+or infinity rather than an error. Complete CCPL source
 inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as

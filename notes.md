@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.28` (metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, and the math library, in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.29` (metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, the math library, floor-modulo `%` and floor division `//`, in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -129,6 +129,10 @@ hyperbolic functions, `deg`/`rad`, `modf`/`frexp`/`ldexp`/`fmod`, the
 `pi`/`huge` constants as field reads, and `random`/`randomseed` over a
 per-pass seeded stream that deterministic replay re-derives identically;
 `runtime.rs` changes again;
+`0.2.29` is **slice 30 — operator semantics** (§"Slice 30" below): the
+`%` operator is Lua floor-modulo while `math.fmod` keeps the truncating
+remainder, and `//` floor division (with `__idiv` beside `__mod`) joins
+the subset; `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -214,8 +218,12 @@ One block, one program, one observable:
    `exp`/`log`, the trig and hyperbolic functions, `deg`/`rad`, `modf`/
    `frexp`/`ldexp`/`fmod`, the `pi`/`huge` constants as field reads, and
    a seeded `random`/`randomseed` stream held for one pass so replay
-   re-derives it; the `%` operator keeps its truncating remainder,
-   recorded as a deviation),
+   re-derives it; the `%` operator's truncating remainder was recorded
+   as a deviation there and is corrected in 0.2.29),
+   operator semantics (0.2.29: `%` is Lua floor-modulo, the sign
+   follows the divisor, and `//` is floor division at the multiply
+   precedence with an `__idiv` metamethod beside `__mod`; a zero
+   divisor answers NaN or infinity, never an error),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -430,10 +438,12 @@ recorded above, not by reproducing a broken behaviour.
   math library (0.2.28 done: floor/ceil/abs/min/max, sqrt/exp/log, trig
   and hyperbolic functions, deg/rad, modf/frexp/ldexp/fmod, pi/huge
   constants and a seeded random stream, see slice 29; the `%` operator's
-  truncating remainder is a recorded deviation there), os library,
+  truncating remainder was a recorded deviation there, corrected in
+  0.2.29), operator semantics (0.2.29 done: `%` floor-modulo and `//`
+  floor division with `__idiv`, see slice 30), os library,
   `require`/`dofile`,
-  coroutines (the basis of every CC API), `#` on tables, integer
-  division `//`, `goto`, long strings / hex literals / decimal escapes (0.2.23 done).
+  coroutines (the basis of every CC API), `#` on tables,
+  `goto`, long strings / hex literals / decimal escapes (0.2.23 done).
 - **Peripherals and the world — the asking half is DONE (slice 3, 0.2.3); the
   monitor answering half is DONE (slice 4, 0.2.4); the disk drive and floppy are
   DONE (slice 5, 0.2.5); the speaker is DONE (slice 6, 0.2.6).** What is left of
@@ -2990,7 +3000,7 @@ below: no `math.*` callee exists and a `math.<field>` read answers `nil`.
 | trig / hyperbolic / `deg` / `rad` | **tested** | unit: `sin(0)`/`cos(0)`/`tan(0)`, the `asin`/`acos`/`atan` zeroes, `atan2(1, 1)` and `sin(pi/2)`/`cos(pi)` pinned at thousandths, `sinh(0)`/`cosh(0)`/`tanh(0)`, `deg(1)` and `rad(180)` at thousandths |
 | `math.modf` / `math.frexp` / `math.ldexp` | **tested** | unit: `modf(3.25)` answers `3<TAB>0.25` (two values, truncating in a single-value context), `frexp(8)` answers `0.5<TAB>4`, `ldexp` scales exactly in bounded power-of-two chunks and saturates to `inf`/`0` |
 | `math.fmod` | **tested** | unit: the truncating remainder under its own name — `fmod(-5, 3)` is -2, `fmod(5, -3)` is 2, `fmod(5, 0)` prints `nan` |
-| the `%` operator | **deviation recorded, unchanged** | the subset's `%` is Rust's truncating remainder, so `-5 % 3` reads -2 where Lua 5.2's floor-modulo reads 1; fixing shipped arithmetic is the next operator-semantics slice (see `## Next slice`), and `math.fmod` above is correct under the truncating definition it names |
+| the `%` operator | **deviation recorded at 0.2.28, closed by slice 30** | the subset's `%` was Rust's truncating remainder, so `-5 % 3` read -2 where Lua 5.2's floor-modulo reads 1; slice 30 made `%` floor-modulo (see `## Slice 30`), and `math.fmod` above is unchanged, correct under the truncating definition it names |
 | `math.pi` / `math.huge` constants | **tested** | unit: field reads answering plain numbers (`floor(pi * 100)` is 314, `huge` prints `inf`), an unknown field and the bare name `math` answer `nil` |
 | `math.random` / `math.randomseed` | **tested** | unit: seed 42's first three draws in [1, 100] are 55, 78, 43 (computed independently of the code), reseeding reproduces the stream, the unseeded first draw is 82 from the fixed default seed, `random(5, 5)` is 5, an empty interval refuses before any draw, and a draw before an `os.pullEvent` suspension and the draw after it are the stream's first two values on both passes (suspension replay) |
 | builtin values (`local f = math.floor`, table fields, shadowing) | **tested** | unit: minted builtin values callable through locals and table fields, a program-defined `math` table shadows the library, a defined `math` (even nil) refuses reads and calls as an index/call of nil |
@@ -3076,38 +3086,173 @@ entries, no packed `Cargo.lock`; two builds `cmp`-identical
 > operator keeps its truncating remainder (recorded deviation).
 > Complete CCPL source inside the package.
 
+## Slice 30 (0.2.29) — operator semantics
+
+**The gap line it comes from** (slice 29's `## Next slice`): *"operator
+semantics — probe first, then fix the `%` operator to Lua's
+floor-modulo and add the `//` integer-division operator. Assertion:
+`print(-5 % 3, -7 // 2)` → exactly `1<TAB>-4`; `SELFTEST=operators`
+inverting the first element to `FAIL`/`EXIT:1`, phases V–AL green."*
+The full probe is
+`../_shared/evidence/computercraft/repin-11cd443/operators-probe-0.2.29.md`;
+the verdicts below are its summary.
+
+**Probe first (recorded measurement).** At 0.2.28 the `%` operator
+had exactly two number sites, both Rust's truncating remainder: the
+fast path and the fallback in `arithmetic()`. `math.fmod` shares the
+truncating operation under its own name and is unchanged, as is the
+integer span pick inside `math.random`. The metamethod rule composes
+unchanged: `binary()` calls `arithmetic` with the `__mod` name, two
+numbers take the fast path (numbers carry no metatable), otherwise
+the left operand's metamethod is consulted, then the right's, and
+only then the typed error. No existing test pinned a negative-operand
+`%` result, and positive-operand results are identical under both
+readings. The lexer skips `--` comments before tokenising, so a new
+`//` token in `symbol()` cannot collide with them, and Lua has no
+`//` comment form. Reference semantics were measured on this box with
+the system Lua 5.4 and LuaJIT interpreters (results in the probe):
+`%` follows `a - floor(a / b) * b` with the sign of the divisor, and
+`//` is `floor(a / b)` at the multiply precedence, left-associative
+(`8//3//2` is 1, `2*3//2` is 3, `-7//2` is -4).
+
+**Coverage of the operator slice**
+
+| family | state | how |
+|---|---|---|
+| `%` floor-modulo | **tested** | unit: `-5 % 3` is 1, `5 % -3` is -1, `-5 % -3` is -2, `5 % 3` is 2 (unchanged), `-5.5 % 2` is 0.5, `5.5 % -2` is -0.5; closes slice 29's deviation row |
+| `//` floor division | **tested** | unit: `-7 // 2` and `7 // -2` are -4, `7 // 2` and `-7 // -2` are 3, `7.5 // 2` is 3, `-7.5 // 2` is -4; precedence and associativity (`8 // 3 // 2` is 1, `2 * 3 // 2` is 3, `2^2 // 2` is 2, `7 / 2` still 3.5); a `//` expression followed by a `--` tail comment still lexes |
+| zero divisors and non-finite operands | **tested** | unit: `5 % 0` prints `nan`, `1 // 0` prints `inf`, `-1 // 0` prints `-inf`, `0 // 0` prints `nan`, `1 / 0` still `inf`; `5 % math.huge` is 5, `math.huge % 3` is `nan`, `math.huge // 3` is `inf`, `5 // math.huge` is 0 — no error is raised, as with `/` |
+| `__mod` / `__idiv` metamethods | **tested** | unit: the left table's `__mod` answers 7 over the right's 100, a table's `__idiv` answers 99 for `t // 2` and a right table's `__idiv` answers for `20 // u`; a plain table under `//` keeps the typed arithmetic error |
+| `math.fmod` | **tested (unchanged)** | unit: still the truncating remainder (`fmod(-5, 3)` is -2, `fmod(5, 0)` prints `nan`) under its own name |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) + AE (varargs) + AF (pcall) + AG (literals) + AH (generic for) + AI (metamethods) + AJ (strings) + AK (tables) + AL (math) regression | **tested** | same default run, before AM |
+
+**Semantics adopted (each unit-tested):** `%` is floor-modulo,
+computed as the truncating remainder (the operation `math.fmod`
+names) adjusted by the divisor when the signs differ — identical to
+`a - floor(a / b) * b` for every finite nonzero divisor, without the
+literal formula's overflow when the quotient itself overflows. The
+one stated boundary divergence from the PUC 5.2 literal formula: a
+finite dividend with an infinite divisor reads the dividend here
+(`5 % math.huge` is 5, as Lua 5.4's float modulo reads), where the
+literal 5.2 formula yields NaN through `0 * inf` (measured with
+LuaJIT). `//` is `floor(a / b)` over the subset's one `f64` number
+type — an adoption from Lua 5.3, since the CC 5.2 runtime has no such
+token; upstream 5.2 programs cannot contain it, so nothing shipped
+changes meaning. Zero divisors are not errors (the Lua 5.3 integer
+division-by-zero error names a type this subset does not have, the
+same reason slice 29 left the integer functions unported): they ride
+IEEE arithmetic exactly as `/` and `math.fmod` already did. `//`
+consults `__idiv` by slice 26's left-then-right rule; `__div` is
+never consulted for it. Operators are pure, so suspension and
+deterministic replay are untouched — a pass re-derives them
+identically.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.29-operators.log`).**
+
+```
+test result: FAILED. 320 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+
+The `%` failure reads the truncating values (`-2<TAB>2<TAB>-2<TAB>2<TAB>-1.5<TAB>1.5`
+against the floored expectation) and every `//` failure is the absent
+token (`unexpected symbol near 'Slash'`). Green: **324 tests** (320
+before + 4), clippy `-D warnings` 0, `fmt --check` clean
+(`operators-0.2.29-ladder.log`). `runtime.rs` sha256
+`15e0a8238235b4cdfcfc448b5282713d2f5cceb4e5106f3a318e7a953ccd4d79`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AM, G):
+
+```
+== AM: operator semantics — floor-modulo and floor division ==
+  the operators program's print(-5 % 3, -7 // 2): 1<TAB>-4
+  the zero-divisor operators program's print(5 % 0, 1 // 0): nan<TAB>inf
+  the third computer unchanged by the operator programs: nil
+PASS: … (+ EXIT:0)
+```
+
+Phases V through AL are green earlier in the same run.
+`SELFTEST=operators` expects `-1<TAB>-4` and ends
+`FAIL: the operators program's print(-5 % 3, -7 // 2): expected [-1<TAB>-4], got [1<TAB>-4] …` +
+`EXIT:1` at phase AM (`e2e-selftest-operators.log`; V–AL green before
+it in that run; the two FAIL lines are the harness's own duplicated
+copy, as in prior slices' selftest logs). No screenshot leg was run
+(`--offscreen` chat/screen readouts only; the claim has no rendered
+output), so no visual check is claimed. The older `SELFTEST` legs
+were not re-run at 0.2.29; their logs remain the earlier runs and are
+not claimed here.
+
+**Delivered package 0.2.29:** **221,696 B**, sha256
+`16e9bf67d7848d77399cf7929106e83cfe9105c2b1aa823bd0323bbf12066a6a`, 185
+entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`operators-0.2.29-build.log`). `check` exit 0 (`computercraft 0.2.29
+(native-mod, format native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit
+0 (`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin channel and
+`--build` naming the full pin sha) (`operators-0.2.29-check-fits.log`);
+`verify-sdk-package.py computercraft` exit 0 (1/1;
+`operators-0.2.29-verify-package.log`).
+
+### Changelog for the update (append to the 0.2.28 record)
+
+> Changes in 0.2.29 — **operator semantics**. The percent operator
+> is now Lua floor modulo, so negative operands take the divisor
+> sign (`-5 % 3` prints 1), while math.fmod keeps the truncating
+> remainder under its own name. Double-slash floor division joins
+> the subset at the multiply precedence, with an __idiv metamethod
+> consulted beside __mod for table operands; a zero divisor answers
+> NaN or infinity rather than an error, exactly as plain division
+> already did. Positive-operand arithmetic is unchanged.
+> Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **operator semantics — probe first, then fix the `%`
-operator to Lua's floor-modulo and add the `//` integer-division
-operator.**
-This comes from slice 29's probe finding, recorded in its coverage
-table: the subset's `%` operator is Rust's truncating remainder, so
-`-5 % 3` reads -2 where Lua's floor-modulo reads 1, and the lexer has
-no `//` token at all. **What was found:** slice 29 adopted `math.fmod`
-under the truncating definition that function names, which left the
-operator itself as the one shipped arithmetic reading that disagrees
-with Lua; the fix is a deliberate behaviour change to slices 1-28's
-arithmetic (floor-modulo for `%`, floor for `//`), so it wants its own
-fail-capable slice rather than a silent correction inside the math
-slice. The os library stays the item after it.
-**Why it fits the tier (`deep`):** lexer and evaluator behaviour behind
-the existing computer, no new content or API surface; the existing
-arithmetic tests pin the truncating cases that must not move (positive
-operands are identical under both readings).
-**In-game assertion:** load `print(-5 % 3, -7 // 2)` and require screen
-lines exactly `1<TAB>-4`; `SELFTEST=operators` inverting the first
-element to `FAIL`/`EXIT:1` at the new phase, phases V–AL green in the
-same run.
-(The pattern functions stay `blocked(pattern-engine)` — a Lua pattern
-engine is its own slice — and the remaining metamethod pieces from
-slice 26, plus slice 28's `blocked(pcall-table-writeback)`,
-`blocked(invalid-order-detection)` and `blocked(metamethod-lt)`, stay
-recorded open.)
+**Family:** **the os library — probe first, then implement only the
+`os.*` surface the probe proves mintable under deterministic replay.**
+This comes from the `## Gaps` language list, which still names the os
+library open after slices 12, 15 and 16 carried the event queue,
+timers, alarms and computer ids. **What the probe must decide:**
+which upstream `os` functions remain unimplemented in the subset
+(the jar's ROM `bios.lua` surface against the builtins this port
+already answers), and what a host-clock read would mean under
+deterministic suspension replay — a clock sampled from the host
+cannot be re-derived identically on replay, so clock-shaped pieces
+either ride a per-pass derived value (the slice-29 `math.random`
+pattern) or stay `blocked(<symbol>)` with the 0.2.29 legs green.
+**Why it fits the tier (`deep`):** evaluator builtins behind the
+existing computer, no new content or API surface; the event-queue
+machinery they would hang on already exists and is replay-proven.
+**In-game assertion:** the probe pins the exact first element before
+minting (a clock value itself cannot be pinned exact); the candidate
+shape is a monotonic pair — load a program that reads the clock
+twice and prints their comparison, requiring screen exactly `true`;
+`SELFTEST=os` inverting that element to `FAIL`/`EXIT:1` at the new
+phase, phases V–AM green in the same run. (The pattern functions stay
+`blocked(pattern-engine)` — a Lua pattern engine is its own slice —
+and the remaining metamethod pieces from slice 26, plus slice 28's
+`blocked(pcall-table-writeback)`, `blocked(invalid-order-detection)`
+and `blocked(metamethod-lt)`, stay recorded open.)
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.28, 220,181 B, sha256 `322115bf7d4cefc8a378477adeaa8020abb664f03761d4f7dfbd7e4dc52d6d24`, 185 entries, at the pin
+**Current — 0.2.29, 221,696 B, sha256 `16e9bf67d7848d77399cf7929106e83cfe9105c2b1aa823bd0323bbf12066a6a`, 185 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-30 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `operators-probe-0.2.29.md` (the per-operator
+probe and the adopted readings), `red-0.2.29-operators.log` (the runtime red run,
+`320 passed; 4 failed`, `TEST_EXIT:101`), `operators-0.2.29-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **324 passed**), `operators-0.2.29-build.log`
+(two lock-free builds `cmp`-identical), `operators-0.2.29-check-fits.log` (`check` 0, `fits` 0
+with `--build` naming the full pin sha), `operators-0.2.29-verify-package.log` (exit 0, 1/1),
+`operators-0.2.29-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.29`), and `e2e-default.log` (phases A–AM, G;
+phase AM printing exactly `1<TAB>-4` and `nan<TAB>inf`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK/AL green earlier in the same run) /
+`e2e-selftest-operators.log` (`FAIL` + `EXIT:1` at phase AM, expected
+`-1<TAB>-4`, got `1<TAB>-4`) — the same two logs are copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.29; `check-e2e-logs.py computercraft --strict` counts both copies (52 logs).
+
+**Previous — 0.2.28, 220,181 B, sha256 `322115bf7d4cefc8a378477adeaa8020abb664f03761d4f7dfbd7e4dc52d6d24`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-29 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `mathlib-probe-0.2.28.md` (the per-function
 probe and the adopted readings), `red-0.2.28-mathlib.log` (the runtime red run,

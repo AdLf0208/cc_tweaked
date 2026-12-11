@@ -422,6 +422,7 @@ enum Symbol {
     Minus,
     Star,
     Slash,
+    SlashSlash,
     Percent,
     Caret,
     Hash,
@@ -838,7 +839,18 @@ impl Lexer<'_> {
             b'+' => Symbol::Plus,
             b'-' => Symbol::Minus,
             b'*' => Symbol::Star,
-            b'/' => Symbol::Slash,
+            b'/' => {
+                // `//` is one token (floor division, slice 30); a lone
+                // `/` stays division. `--` comments never reach here:
+                // they are skipped before tokenising, and Lua has no
+                // `//` comment form for this token to collide with.
+                if self.peek() == Some(b'/') {
+                    self.bump();
+                    Symbol::SlashSlash
+                } else {
+                    Symbol::Slash
+                }
+            }
             b'%' => Symbol::Percent,
             b'^' => Symbol::Caret,
             b'#' => Symbol::Hash,
@@ -1055,6 +1067,7 @@ enum Operator {
     Subtract,
     Multiply,
     Divide,
+    FloorDivide,
     Modulo,
     Power,
     Concat,
@@ -1068,7 +1081,23 @@ enum Operator {
     Or,
 }
 
-/// Left and right binding powers, Lua 5.2's `luaP_priority`.
+/// Lua's `%` operator: `a - floor(a / b) * b`, so the sign follows the
+/// divisor. Computed as the truncating remainder adjusted by the
+/// divisor when the signs differ — identical for every finite nonzero
+/// divisor, without the literal formula's overflow when the quotient
+/// itself overflows. A zero divisor or infinite dividend reads NaN,
+/// as the truncating remainder already did.
+fn floor_modulo(a: f64, b: f64) -> f64 {
+    let remainder = a % b;
+    if remainder != 0.0 && (remainder < 0.0) != (b < 0.0) {
+        remainder + b
+    } else {
+        remainder
+    }
+}
+
+/// Left and right binding powers, Lua's `luaP_priority` (`//`, adopted
+/// in slice 30, takes the Lua 5.3 slot beside `*`, `/` and `%`).
 fn binding_power(operator: Operator) -> (u8, u8) {
     match operator {
         Operator::Or => (1, 1),
@@ -1081,7 +1110,9 @@ fn binding_power(operator: Operator) -> (u8, u8) {
         | Operator::NotEqual => (3, 3),
         Operator::Concat => (9, 8),
         Operator::Add | Operator::Subtract => (10, 10),
-        Operator::Multiply | Operator::Divide | Operator::Modulo => (11, 11),
+        Operator::Multiply | Operator::Divide | Operator::FloorDivide | Operator::Modulo => {
+            (11, 11)
+        }
         Operator::Power => (14, 13),
     }
 }
@@ -1630,6 +1661,7 @@ impl Parser {
                 Symbol::Minus => Some(Operator::Subtract),
                 Symbol::Star => Some(Operator::Multiply),
                 Symbol::Slash => Some(Operator::Divide),
+                Symbol::SlashSlash => Some(Operator::FloorDivide),
                 Symbol::Percent => Some(Operator::Modulo),
                 Symbol::Caret => Some(Operator::Power),
                 Symbol::Concat => Some(Operator::Concat),
@@ -5489,7 +5521,8 @@ impl Machine<'_> {
                 Operator::Subtract => a - b,
                 Operator::Multiply => a * b,
                 Operator::Divide => a / b,
-                Operator::Modulo => a % b,
+                Operator::FloorDivide => (a / b).floor(),
+                Operator::Modulo => floor_modulo(a, b),
                 Operator::Power => a.powf(b),
                 _ => unreachable!("arithmetic operators only"),
             }));
@@ -5509,7 +5542,8 @@ impl Machine<'_> {
             Operator::Subtract => self.number(left)? - self.number(right)?,
             Operator::Multiply => self.number(left)? * self.number(right)?,
             Operator::Divide => self.number(left)? / self.number(right)?,
-            Operator::Modulo => self.number(left)? % self.number(right)?,
+            Operator::FloorDivide => (self.number(left)? / self.number(right)?).floor(),
+            Operator::Modulo => floor_modulo(self.number(left)?, self.number(right)?),
             Operator::Power => self.number(left)?.powf(self.number(right)?),
             _ => unreachable!("arithmetic operators only"),
         }))
@@ -5539,6 +5573,7 @@ impl Machine<'_> {
             Operator::Subtract => self.arithmetic("__sub", operator, left, right),
             Operator::Multiply => self.arithmetic("__mul", operator, left, right),
             Operator::Divide => self.arithmetic("__div", operator, left, right),
+            Operator::FloorDivide => self.arithmetic("__idiv", operator, left, right),
             Operator::Modulo => self.arithmetic("__mod", operator, left, right),
             Operator::Power => self.arithmetic("__pow", operator, left, right),
             Operator::Concat => {
@@ -8722,13 +8757,81 @@ mod tests {
     #[test]
     fn math_fmod_is_the_truncating_remainder() {
         // math.fmod's own definition: the sign follows the dividend, so
-        // -5 mod 3 by fmod is -2 where Lua's % operator (below, unchanged
-        // by this slice) floors to 1.
+        // -5 mod 3 by fmod is -2 where Lua's % operator (slice 30)
+        // floors to 1.
         assert_eq!(
             out("print(math.fmod(-5, 3), math.fmod(5, -3), math.fmod(5.5, 2))"),
             ["-2\t2\t1.5"]
         );
         assert_eq!(out("print(math.fmod(5, 0))"), ["nan"]);
+    }
+
+    #[test]
+    fn modulo_is_floor_modulo_sign_follows_divisor() {
+        // Lua's `%` is `a - floor(a / b) * b`: the sign follows the
+        // divisor, so negative dividends read positive against a
+        // positive divisor (slice 29 recorded the truncating reading
+        // as the deviation this slice closes). Positive-operand
+        // results are identical under both readings and must not move.
+        assert_eq!(
+            out("print(-5 % 3, 5 % -3, -5 % -3, 5 % 3, -5.5 % 2, 5.5 % -2)"),
+            ["1\t-1\t-2\t2\t0.5\t-0.5"]
+        );
+    }
+
+    #[test]
+    fn floor_division_floors_and_binds_like_multiply() {
+        // `//` is `floor(a / b)` over the subset's one number type,
+        // at the `*`/`/`/`%` precedence (11, 11), left-associative.
+        assert_eq!(
+            out("print(-7 // 2, 7 // -2, 7 // 2, -7 // -2, 7.5 // 2, -7.5 // 2)"),
+            ["-4\t-4\t3\t3\t3\t-4"]
+        );
+        assert_eq!(
+            out("print(8 // 3 // 2, 2 * 3 // 2, 2^2 // 2, 7 / 2)"),
+            ["1\t3\t2\t3.5"]
+        );
+        // The `//` token never eats a `--` comment, and a comment
+        // after a `//` expression still runs to the end of its line.
+        assert_eq!(out("print(7//2) -- a tail comment\nprint(8/2)"), ["3", "4"]);
+    }
+
+    #[test]
+    fn zero_divisors_and_infinities_ride_the_f64_operators() {
+        // One number type, so there is no integer division-by-zero
+        // error to raise: zero divisors ride IEEE arithmetic exactly
+        // as `/` already does, and NaN propagates.
+        assert_eq!(
+            out("print(5 % 0, 1 // 0, -1 // 0, 0 // 0, 1 / 0)"),
+            ["nan\tinf\t-inf\tnan\tinf"]
+        );
+        assert_eq!(
+            out("print(5 % math.huge, math.huge % 3, math.huge // 3, 5 // math.huge)"),
+            ["5\tnan\tinf\t0"]
+        );
+    }
+
+    #[test]
+    fn mod_and_idiv_metamethods_are_consulted_left_then_right() {
+        // Slice 26's rule, unchanged for `%` and adopted for `//`:
+        // a non-number operand's metamethod answers, left first.
+        assert_eq!(
+            out(
+                "local a = setmetatable({v = 3}, {__mod = function(x, y) return x.v + y.v end}) local b = setmetatable({v = 4}, {__mod = function(x, y) return 100 end}) print(a % b)"
+            ),
+            ["7"]
+        );
+        assert_eq!(
+            out(
+                "local t = setmetatable({}, {__idiv = function(a, b) return 99 end}) print(t // 2) local u = setmetatable({}, {__idiv = function(a, b) return a + 1 end}) print(20 // u)"
+            ),
+            ["99", "21"]
+        );
+        let error = err("print({} // 1)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to perform arithmetic on a table value")),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
