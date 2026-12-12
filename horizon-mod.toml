@@ -144,8 +144,18 @@ name = "CC: Tweaked"
 # lines with one ink; cursor blink stays blocked(term-cursor-blink)
 # because no cursor glyph is drawn; redirect, current and native stay
 # blocked(term-redirect) for want of a terminal-object table.
+# 0.2.34 is the monitors term surface over per-monitor state: a program
+# reaches a monitor beside it through peripheral.call and the terminal
+# methods write, clear, clearLine, setCursorPos, getCursorPos, getSize
+# and scroll run over that monitor own 16 by 10 terminal, kept in its
+# block entity saved compound and committed after the run, with
+# multi-value answers expanding like upstream. isColor answers the
+# block advanced flag, and getTextScale/setTextScale keep the stored
+# scale in half steps (0.5 to 5, refusing outside). The colour family
+# and blit stay blocked(term-colour-screen) and cursor blink stays
+# blocked(term-cursor-blink), inherited from the term library slice.
 # The registry entry, the file name and the release must agree.
-version = "0.2.33"
+version = "0.2.34"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -367,7 +377,15 @@ unclamped, term.scroll shifts rows up or down, term.getSize answers
 getters, the palette pair and term.blit stay
 blocked(term-colour-screen), cursor blink stays
 blocked(term-cursor-blink), and redirect, current and native stay
-blocked(term-redirect), each recorded in the port notes. Complete CCPL source
+blocked(term-redirect), each recorded in the port notes. At 0.2.34 the
+monitors gain their term surface over per-monitor state: peripheral.call
+write, clear, clearLine, setCursorPos, getCursorPos, getSize and scroll
+run over the addressed monitor own terminal (kept in its block entity),
+multi-value reads expand as upstream answers them, isColor answers the
+advanced flag, and getTextScale/setTextScale keep a stored scale in half
+steps from 0.5 to 5. The colour family and blit stay
+blocked(term-colour-screen) and cursor blink stays
+blocked(term-cursor-blink). Complete CCPL source
 inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as

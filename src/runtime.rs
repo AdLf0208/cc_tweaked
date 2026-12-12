@@ -104,6 +104,24 @@ impl Terminal {
         }
     }
 
+    /// A terminal rebuilt from saved rows and cursor (slice 35's
+    /// per-monitor state): the rows are taken as stored, capped at
+    /// `max_lines`, with no wrapping or scrolling on the way in.
+    #[must_use]
+    pub fn restored(
+        width: usize,
+        max_lines: usize,
+        lines: Vec<String>,
+        cursor_x: i64,
+        cursor_y: i64,
+    ) -> Self {
+        let mut terminal = Self::new(width, max_lines);
+        terminal.lines = lines.into_iter().take(terminal.max_lines).collect();
+        terminal.cursor_x = cursor_x;
+        terminal.cursor_y = cursor_y;
+        terminal
+    }
+
     /// Writes one line, wrapping at the terminal's width.
     pub fn write_line(&mut self, line: &str) {
         for source in line.split('\n') {
@@ -295,6 +313,20 @@ pub trait World {
         method: &str,
         arguments: &[LuaValue],
     ) -> Result<LuaValue, String>;
+
+    /// `peripheral.call(side, method, …)` keeping every answer value
+    /// (slice 35): upstream answers several Lua values for the terminal
+    /// reads (`getCursorPos`, `getSize`), and a call in the last explist
+    /// slot expands to all of them. The default wraps the one-value call
+    /// above, so a peripheral answering one value is unchanged.
+    fn peripheral_call_multi(
+        &mut self,
+        side: &str,
+        method: &str,
+        arguments: &[LuaValue],
+    ) -> Result<Vec<LuaValue>, String> {
+        Ok(vec![self.peripheral_call(side, method, arguments)?])
+    }
 
     /// `os.getComputerID()`: this computer's persistent id, or -1 before one
     /// was allocated (a fresh computer in its first tick).
@@ -2906,7 +2938,7 @@ struct Flags {
 }
 
 /// Lua prints a number with `%.14g`: a whole number has no decimal point.
-fn format_number(value: f64) -> String {
+pub(crate) fn format_number(value: f64) -> String {
     if value.is_nan() {
         return "nan".to_owned();
     }
@@ -5994,6 +6026,37 @@ impl Machine<'_> {
                 }),
             };
         }
+        if callee == "peripheral.call" {
+            // Slice 35's multi-value door: upstream answers several Lua
+            // values for the terminal reads, and a call in the last
+            // explist slot expands to all of them. The wrapper's own
+            // `getType`/`getNames` stay one-value answers here exactly as
+            // `invoke` words them; every other method goes through the
+            // world's multi call behind the same coroutine-prefix door
+            // the one-value door applies.
+            let side = self.text_argument(callee, arguments, 0)?;
+            let method = self.text_argument(callee, arguments, 1)?;
+            return match method.as_str() {
+                "getType" => Ok(vec![
+                    self.world
+                        .peripheral_type(&side)
+                        .map_or(Value::Nil, Value::Str),
+                ]),
+                "getNames" => Ok(vec![
+                    self.world
+                        .peripheral_methods(&side)
+                        .map_or(Value::Nil, |names| {
+                            Value::array(names.into_iter().map(Value::Str).collect())
+                        }),
+                ]),
+                _ => {
+                    self.forbid_coroutine_prefix_effect(callee)?;
+                    self.world
+                        .peripheral_call_multi(&side, &method, arguments.get(2..).unwrap_or(&[]))
+                        .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))
+                }
+            };
+        }
         Ok(vec![self.invoke(callee, arguments)?])
     }
 
@@ -8257,6 +8320,110 @@ mod tests {
                     LuaValue::Bool(true)
                 ]
             )]
+        );
+    }
+
+    /// A world answering one two-value method through the multi door
+    /// (slice 35), like a monitor's `getCursorPos`.
+    struct MultiStub;
+
+    impl World for MultiStub {
+        fn peripheral_type(&mut self, side: &str) -> Option<String> {
+            (side == "right").then(|| "computercraft:monitor".to_owned())
+        }
+
+        fn peripheral_methods(&mut self, side: &str) -> Option<Vec<String>> {
+            (side == "right").then(|| vec!["pair2".to_owned()])
+        }
+
+        fn peripheral_call(
+            &mut self,
+            _side: &str,
+            method: &str,
+            _arguments: &[LuaValue],
+        ) -> Result<LuaValue, String> {
+            Err(format!("{method} is not a one-value method"))
+        }
+
+        fn peripheral_call_multi(
+            &mut self,
+            side: &str,
+            method: &str,
+            _arguments: &[LuaValue],
+        ) -> Result<Vec<LuaValue>, String> {
+            if side != "right" {
+                return Ok(vec![LuaValue::Nil]);
+            }
+            match method {
+                "pair2" => Ok(vec![LuaValue::Number(3.0), LuaValue::Number(1.0)]),
+                other => Err(format!("{other} is not a method")),
+            }
+        }
+    }
+
+    #[test]
+    fn peripheral_call_expands_every_answer_in_the_last_slot() {
+        // Slice 35: a monitor's getCursorPos answers two values upstream;
+        // through the multi door print expands both, a two-target
+        // assignment binds both, and a single-value context truncates.
+        assert_eq!(
+            out_with("print(peripheral.call('right', 'pair2'))", &mut MultiStub),
+            ["3\t1"]
+        );
+        assert_eq!(
+            out_with(
+                "local a, b = peripheral.call('right', 'pair2') print(a, b)",
+                &mut MultiStub
+            ),
+            ["3\t1"]
+        );
+        assert_eq!(
+            out_with(
+                "local a = peripheral.call('right', 'pair2') print(a)",
+                &mut MultiStub
+            ),
+            ["3"]
+        );
+        assert_eq!(
+            out_with(
+                "print(peripheral.call('right', 'pair2'), 9)",
+                &mut MultiStub
+            ),
+            ["3\t9"]
+        );
+        assert_eq!(
+            out_with("print(peripheral.call('right', 'getType'))", &mut MultiStub),
+            ["computercraft:monitor"]
+        );
+        assert_eq!(
+            out_with(
+                "local ok, x, y = pcall(function() return peripheral.call('right', 'pair2') end) print(ok, x, y)",
+                &mut MultiStub
+            ),
+            ["true\t3\t1"]
+        );
+    }
+
+    #[test]
+    fn peripheral_call_multi_in_a_coroutine_prefix_segment_is_blocked() {
+        // Slice 33's shape: the first resume runs the segment live and
+        // yields; the replay of that segment is where the door refuses.
+        // A 200-column terminal so the refusal does not wrap (slice 34's
+        // test does the same).
+        let mut terminal = Terminal::new(200, 19);
+        run_with(
+            "local co = coroutine.create(function() peripheral.call('right', 'pair2') coroutine.yield(1) coroutine.yield(2) end) print(coroutine.resume(co)) print(coroutine.resume(co)) print(coroutine.status(co))",
+            &mut terminal,
+            &mut MultiStub,
+        )
+        .expect("the blocked effect is answered, not raised past resume");
+        assert_eq!(
+            terminal.lines(),
+            [
+                "true\t1",
+                "false\tperipheral.call is blocked(coroutine-prefix-effect)",
+                "dead"
+            ]
         );
     }
 

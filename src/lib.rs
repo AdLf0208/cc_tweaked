@@ -102,6 +102,12 @@ struct Computer {
     /// This computer's label (`os.getComputerLabel`/`setComputerLabel`),
     /// persisted across invocations like the artefact's.
     label: Option<String>,
+    /// The invocation snapshot of the monitors this program touched
+    /// (slice 35): each monitor's state as its first touch this
+    /// invocation found it, keyed by block position. A suspended pass
+    /// replays from these copies, so a monitor write re-derives exactly
+    /// once; cleared when the invocation ends.
+    monitor_snapshot: Vec<([i32; 3], monitor::MonitorState)>,
 }
 
 impl Computer {
@@ -124,6 +130,7 @@ impl Computer {
             clock: clock::Clock::default(),
             queued: events::Queued::default(),
             label: None,
+            monitor_snapshot: Vec::new(),
         }
     }
 
@@ -273,6 +280,27 @@ impl Computer {
             Some(Tag::String(text)) => Some(text.to_string_lossy()),
             _ => None,
         };
+        let monitor_snapshot = match nbt.get(&"MonitorSnapshot".into()) {
+            Some(Tag::List(entries)) => entries
+                .iter()
+                .filter_map(|entry| {
+                    let Tag::Compound(saved) = entry else {
+                        return None;
+                    };
+                    let pos = match (
+                        saved.get(&"X".into()),
+                        saved.get(&"Y".into()),
+                        saved.get(&"Z".into()),
+                    ) {
+                        (Some(Tag::Int(x)), Some(Tag::Int(y)), Some(Tag::Int(z))) => [*x, *y, *z],
+                        _ => return None,
+                    };
+                    let advanced = matches!(saved.get(&"Advanced".into()), Some(Tag::Byte(1)));
+                    Some((pos, monitor::state_in(saved, advanced)))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         Self {
             program,
             buffer,
@@ -290,6 +318,7 @@ impl Computer {
             clock,
             queued,
             label,
+            monitor_snapshot,
         }
     }
 
@@ -431,6 +460,23 @@ impl Computer {
                 nbt.remove(&"Label".into());
             }
         }
+        nbt.insert(
+            "MonitorSnapshot".into(),
+            Tag::List(
+                self.monitor_snapshot
+                    .iter()
+                    .map(|(pos, state)| {
+                        let mut saved = Compound::new();
+                        saved.insert("X".into(), Tag::Int(pos[0]));
+                        saved.insert("Y".into(), Tag::Int(pos[1]));
+                        saved.insert("Z".into(), Tag::Int(pos[2]));
+                        saved.insert("Advanced".into(), Tag::Byte(i8::from(state.advanced())));
+                        monitor::write_state(&mut saved, state);
+                        Tag::Compound(saved)
+                    })
+                    .collect(),
+            ),
+        );
     }
 
     /// What clients get of the computer (`BlockEntity.getUpdateTag`): the terminal and the
@@ -733,6 +779,7 @@ impl BlockEntityPart for ComputerPart {
         let mut terminal = runtime::Terminal::new(runtime::TERM_WIDTH, runtime::TERM_LINES);
         let mut loopback: Vec<events::Event> = Vec::new();
         let mut power_request: Option<runtime::PowerRequest> = None;
+        let mut touched_monitors: Vec<([i32; 3], monitor::MonitorState)> = Vec::new();
         let outcome = match in_place_level(host) {
             Some(level) => {
                 let facing = facing_at(host, level, event.pos);
@@ -751,6 +798,8 @@ impl BlockEntityPart for ComputerPart {
                     label: computer.label.clone(),
                     power: None,
                     loopback: Vec::new(),
+                    monitors: computer.monitor_snapshot.iter().cloned().collect(),
+                    monitor_initial: computer.monitor_snapshot.iter().cloned().collect(),
                 };
                 let outcome = runtime::run_events_with(
                     &computer.program,
@@ -772,6 +821,16 @@ impl BlockEntityPart for ComputerPart {
                 computer.label = world.label.take();
                 power_request = world.power;
                 loopback = std::mem::take(&mut world.loopback);
+                touched_monitors = world
+                    .monitors
+                    .iter()
+                    .map(|(at, state)| (*at, state.clone()))
+                    .collect();
+                computer.monitor_snapshot = world
+                    .monitor_initial
+                    .iter()
+                    .map(|(at, state)| (*at, state.clone()))
+                    .collect();
                 outcome
             }
             // The level is not in place (a parked level): the program still runs, and every side
@@ -795,6 +854,7 @@ impl BlockEntityPart for ComputerPart {
                 computer.wait_timer = None;
                 computer.timers.clear_invocation();
                 computer.clock.clear_invocation();
+                computer.monitor_snapshot.clear();
             }
             Ok(runtime::Outcome::Awaiting {
                 filter,
@@ -811,6 +871,7 @@ impl BlockEntityPart for ComputerPart {
                 computer.wait_timer = None;
                 computer.timers.clear_invocation();
                 computer.clock.clear_invocation();
+                computer.monitor_snapshot.clear();
             }
         }
         // Slice 31: a shutdown/reboot halt folds back here. Shutdown powers
@@ -834,6 +895,8 @@ impl BlockEntityPart for ComputerPart {
                 computer.clock.clear_invocation();
                 computer.queued.clear();
                 computer.rednet_sent.clear();
+                computer.monitor_snapshot.clear();
+                computer.monitor_snapshot.clear();
             }
             None => {}
         }
@@ -849,6 +912,12 @@ impl BlockEntityPart for ComputerPart {
         // set is mirrored onto the modem beside this computer: a modem asked through the
         // read-only capability can then answer `isOpen` from a neighbour it may write for.
         mirror_channels(host, event.pos, &modem::channels_in(&event.entity.nbt));
+        // Slice 35: the pass's monitor writes land on the monitors'
+        // block entities now the run is over (a monitor beside this
+        // computer is a different entity, writable during its tick).
+        for (at, state) in &touched_monitors {
+            write_monitor_state(host, *at, state);
+        }
     }
 
     /// `BlockEntity.getUpdateTag`: clients get the terminal, so the screen draws what the
@@ -1067,6 +1136,14 @@ impl Hooks for Mod {
         // on them: they carry a block entity of this package too, so a computer's tick can write
         // a neighbour's saved compound (its own is out of the world for that tick).
         let _modem = r.block_entity_type("modem").blocks(&modem::PATHS).build();
+        // The two monitors carry a block entity too (slice 35): their
+        // terminal state lives in its saved compound, written by the
+        // computer beside them after its run and read back by the next
+        // invocation and by `/computercraft screen`.
+        let _monitor = r
+            .block_entity_type("monitor")
+            .blocks(&monitor::PATHS)
+            .build();
         let harness = r.block_key(peripheral::HARNESS_BLOCK);
         r.block_capability(
             &peripheral::PERIPHERAL,
@@ -1318,6 +1395,15 @@ fn act(
             .feedback(Text::literal("That dimension is not loaded."));
         return;
     };
+    // Slice 35: `screen` also answers a monitor position, from the
+    // terminal its block entity holds — the same diagnostic readout a
+    // computer answers, naming the block it read.
+    if matches!(action, commands::Action::Screen)
+        && let Some(answer) = monitor_screen(host, dimension, at)
+    {
+        let _ = host.commands().feedback(Text::literal(answer));
+        return;
+    }
     let Some((block, entity)) = computer_at(host, dimension, at) else {
         let _ = host.commands().feedback(Text::literal(format!(
             "No computer at {},{},{}.",
@@ -1356,6 +1442,7 @@ fn act(
             computer.queued.clear();
             // A fresh program invocation may send the same rednet message again.
             computer.rednet_sent.clear();
+            computer.monitor_snapshot.clear();
             "Program loaded; it runs on the next tick.".to_owned()
         }
         commands::Action::Run => {
@@ -1370,6 +1457,7 @@ fn act(
             computer.queued.clear();
             // A fresh program invocation may send the same rednet message again.
             computer.rednet_sent.clear();
+            computer.monitor_snapshot.clear();
             "Running again.".to_owned()
         }
         commands::Action::RunProgram { program } => {
@@ -1385,6 +1473,7 @@ fn act(
             computer.queued.clear();
             // A fresh program invocation may send the same rednet message again.
             computer.rednet_sent.clear();
+            computer.monitor_snapshot.clear();
             "Program loaded and running; the terminal updates on the next tick.".to_owned()
         }
         commands::Action::Power { on } => {
@@ -1400,6 +1489,7 @@ fn act(
             computer.queued.clear();
             // A fresh program invocation may send the same rednet message again.
             computer.rednet_sent.clear();
+            computer.monitor_snapshot.clear();
             if *on {
                 "Computer powered on.".to_owned()
             } else {
@@ -1528,6 +1618,28 @@ fn mirror_channels(host: &mut dyn ServerHost, computer: [i32; 3], channels: &[i3
 /// beside a modem block, looked up through its position and the six neighbours.
 /// The level a block at `every` is in, and the computer it answers for: the adjacent computer
 /// beside a modem block, looked up through its position and the six neighbours.
+/// Writes one monitor's terminal state into its block entity's saved
+/// compound (slice 35), the commit a computer's tick makes after its run
+/// touched that monitor — the artefact keeps the terminal on the monitor
+/// block, so the screen readout and later invocations read it there.
+fn write_monitor_state(host: &mut dyn ServerHost, at: [i32; 3], state: &monitor::MonitorState) {
+    for level in host.levels().list_levels() {
+        let Some(entity) = host.block_entity(level, at) else {
+            continue;
+        };
+        let Some(mut data) = entity.data(host) else {
+            continue;
+        };
+        if monitor::state_in(&data, state.advanced()) == *state {
+            return;
+        }
+        monitor::write_state(&mut data, state);
+        let _ = entity.merge_data(host, data);
+        host.block_entity_sync(at);
+        return;
+    }
+}
+
 fn computer_beside(host: &mut dyn ServerHost, at: [i32; 3]) -> Option<(LevelRef, [i32; 3])> {
     for direction in Direction::ALL {
         let normal = direction.normal();
@@ -1814,6 +1926,33 @@ fn direction_of(normal: [i32; 3]) -> Option<Direction> {
         .find(|direction| direction.normal() == normal)
 }
 
+/// The monitor at `at` in `dimension`, with its block id, when one is
+/// there: the `screen` readout's monitor half (slice 35).
+fn monitor_screen(
+    host: &mut dyn ServerHost,
+    dimension: mod_api::DimensionKey,
+    at: [i32; 3],
+) -> Option<String> {
+    let name = dimension.id(host)?;
+    let level = host.level(&name)?;
+    let block = level.block(host, at)?;
+    let id = block.id(host).to_string();
+    if !monitor::is_monitor(&id) {
+        return None;
+    }
+    let entity = host.block_entity(level, at)?;
+    let data = entity.data(host)?;
+    let state = monitor::state_in(&data, id == monitor::MONITORS[1]);
+    Some(commands::screen_json(
+        &id,
+        at,
+        true,
+        false,
+        state.lines(),
+        None,
+    ))
+}
+
 /// The world a running program sees: the six blocks beside the computer, asked for
 /// `computercraft:peripheral`.
 struct Lookup<'a> {
@@ -1844,6 +1983,14 @@ struct Lookup<'a> {
     /// Rednet messages this program queued to itself (loopback), applied to
     /// its own event queue after the tick's run.
     loopback: Vec<events::Event>,
+    /// The working copies of the monitors this pass touched, by block
+    /// position, seeded from the invocation snapshot (slice 35) and
+    /// committed to their block entities when the pass ends.
+    monitors: std::collections::BTreeMap<[i32; 3], monitor::MonitorState>,
+    /// Each touched monitor's state as this invocation first found it:
+    /// folded into the computer's snapshot only while the invocation
+    /// suspends, so a replay re-derives its writes exactly once.
+    monitor_initial: std::collections::BTreeMap<[i32; 3], monitor::MonitorState>,
 }
 
 /// One rednet peer a scan found: a computer with an id and rednet open,
@@ -1977,6 +2124,44 @@ impl Lookup<'_> {
             .map(|(_, found)| found)
     }
 
+    /// The working state of the monitor at `at`, loading it on first
+    /// touch this invocation: from the invocation snapshot when one
+    /// exists (a replayed pass), else from the monitor's block entity.
+    /// The initial state is captured into `monitor_initial` so a
+    /// suspended invocation replays from the same starting point.
+    fn monitor_state(&mut self, at: [i32; 3], advanced: bool) -> &mut monitor::MonitorState {
+        if !self.monitors.contains_key(&at) {
+            let initial = self
+                .monitor_initial
+                .get(&at)
+                .cloned()
+                .unwrap_or_else(|| self.load_monitor(at, advanced));
+            self.monitor_initial
+                .entry(at)
+                .or_insert_with(|| initial.clone());
+            self.monitors.insert(at, initial);
+        }
+        self.monitors
+            .get_mut(&at)
+            .expect("the monitor state was just inserted")
+    }
+
+    /// A monitor's persisted state from its block entity, or a fresh
+    /// state where no entity answers (a monitor placed before the type
+    /// existed).
+    fn load_monitor(&mut self, at: [i32; 3], advanced: bool) -> monitor::MonitorState {
+        for level in self.host.levels().list_levels() {
+            if let Some(data) = self
+                .host
+                .block_entity(level, at)
+                .and_then(|entity| entity.data(&*self.host))
+            {
+                return monitor::state_in(&data, advanced);
+            }
+        }
+        monitor::MonitorState::new(advanced)
+    }
+
     /// The peripheral `side` reaches, with the block position it stood at.
     fn neighbour_block(&mut self, side: &str) -> Option<(BlockPos, FoundPeripheral)> {
         let (at, normal) = peripheral::neighbour(self.pos, &self.facing, side)?;
@@ -2014,17 +2199,47 @@ impl runtime::World for Lookup<'_> {
         method: &str,
         arguments: &[runtime::LuaValue],
     ) -> Result<runtime::LuaValue, String> {
+        Ok(self
+            .peripheral_call_multi(side, method, arguments)?
+            .into_iter()
+            .next()
+            .unwrap_or(runtime::LuaValue::Nil))
+    }
+
+    fn peripheral_call_multi(
+        &mut self,
+        side: &str,
+        method: &str,
+        arguments: &[runtime::LuaValue],
+    ) -> Result<Vec<runtime::LuaValue>, String> {
         let Some((at, Some(found))) = self.neighbour_block(side) else {
-            return Ok(runtime::LuaValue::Nil);
+            return Ok(vec![runtime::LuaValue::Nil]);
         };
-        found
-            .call(&mut *self.host, at, method, arguments)
-            .unwrap_or_else(|| {
-                Err(format!(
-                    "attempt to call a nil value (method '{method}' of {})",
-                    found.peripheral_type()
-                ))
-            })
+        // Slice 35: a monitor's term methods run over its own terminal
+        // state, which the read-only handler cannot hold. The state
+        // machine owns every method it recognises; anything else falls
+        // through to the handler's one-value answer (and its refusal).
+        if found.peripheral_type() == monitor::MONITOR_TYPE {
+            let advanced = self
+                .level
+                .block(&*self.host, at)
+                .is_some_and(|block| block.id(&*self.host) == monitor::MONITORS[1]);
+            let answered = {
+                let state = self.monitor_state(at, advanced);
+                state.apply(method, arguments)
+            };
+            if let Some(result) = answered {
+                return result;
+            }
+        }
+        match found.call(&mut *self.host, at, method, arguments) {
+            Some(Ok(value)) => Ok(vec![value]),
+            Some(Err(error)) => Err(error),
+            None => Err(format!(
+                "attempt to call a nil value (method '{method}' of {})",
+                found.peripheral_type()
+            )),
+        }
     }
 
     fn computer_id(&mut self) -> i64 {
@@ -2365,6 +2580,25 @@ mod tests {
             args: vec![table],
         };
         assert_eq!(decode_event(&encode_event(&event)), Some(event));
+    }
+
+    #[test]
+    fn a_monitor_snapshot_survives_the_saved_compound() {
+        // Slice 35: the invocation snapshot a suspended program replays
+        // from rides the computer's saved compound like the timers.
+        let mut computer = Computer::fresh();
+        let mut state = monitor::MonitorState::new(true);
+        state.apply("write", &[runtime::LuaValue::Str("hi".to_owned())]);
+        state.apply("setTextScale", &[runtime::LuaValue::Number(2.0)]);
+        computer.monitor_snapshot = vec![([214, 101, -6], state)];
+        let mut nbt = Compound::new();
+        computer.write(&mut nbt);
+        let back = Computer::read(&nbt);
+        assert_eq!(back.monitor_snapshot, computer.monitor_snapshot);
+        assert_eq!(back.monitor_snapshot[0].1.lines(), ["hi"]);
+        assert_eq!(back.monitor_snapshot[0].1.cursor_pos(), (3, 1));
+        assert_eq!(back.monitor_snapshot[0].1.scale(), 2.0);
+        assert!(Computer::fresh().monitor_snapshot.is_empty());
     }
 
     #[test]

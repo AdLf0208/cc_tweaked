@@ -3,11 +3,14 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.33` (coroutines and metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, the math library, floor-modulo `%` and floor division `//`, and the os library surface proven mintable under deterministic replay — `os.version`, `os.pullEventRaw`, `os.queueEvent`, `os.sleep`, the computer label pair, recorded `os.clock` and ingame time/day/epoch reads, `os.shutdown`/`os.reboot`, and the remaining metamethods proven mintable under replay — `__len` with `rawlen`, `__unm`, `__concat`, the comparison metamethods under the shared-metamethod rule, `__tostring` through `tostring`/`print`/`error`, the raw family and `__newindex` in both forms, coroutines
+**Format: the flat SDK package (mod API `0.2`), version `0.2.34` (coroutines and metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, the math library, floor-modulo `%` and floor division `//`, and the os library surface proven mintable under deterministic replay — `os.version`, `os.pullEventRaw`, `os.queueEvent`, `os.sleep`, the computer label pair, recorded `os.clock` and ingame time/day/epoch reads, `os.shutdown`/`os.reboot`, and the remaining metamethods proven mintable under replay — `__len` with `rawlen`, `__unm`, `__concat`, the comparison metamethods under the shared-metamethod rule, `__tostring` through `tostring`/`print`/`error`, the raw family and `__newindex` in both forms, coroutines
 (`create`/`resume`/`yield`/`wrap`/`status`/`running` as a resume-log
-replay), and the term library's screen-observable surface (`write` at
+replay), the term library's screen-observable surface (`write` at
 an unclamped cursor, `clear`, `clearLine`, `setCursorPos`/
-`getCursorPos`, `scroll`, `getSize`, `isColor`) — in the Lua subset).** The retired
+`getCursorPos`, `scroll`, `getSize`, `isColor`), and the monitors
+term surface over per-monitor state (`peripheral.call` `write`,
+`clear`, `clearLine`, `setCursorPos`/`getCursorPos`, `getSize`,
+`scroll`, `isColor`, and the stored text-scale pair) — in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -167,6 +170,13 @@ under deterministic replay; the colour family and `blit` stay
 `blocked(term-cursor-blink)` and `redirect`/`current`/`native` stay
 `blocked(term-redirect)`;
 `runtime.rs` changes again;
+`0.2.34` is **slice 35 — the monitors term surface** (§"Slice 35" below):
+`peripheral.call` terminal methods over per-monitor state kept in the
+monitor block entity (multi-value answers expanding like upstream),
+the advanced flag behind `isColor`, and the stored text-scale pair in
+half steps; the colour family stays `blocked(term-colour-screen)` and
+cursor blink stays `blocked(term-cursor-blink)`;
+`runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -285,7 +295,11 @@ One block, one program, one observable:
    owned buffer and `isColor` answers false; the colour family and
    `blit` are `blocked(term-colour-screen)`, cursor blink is
    `blocked(term-cursor-blink)` and `redirect`/`current`/`native` are
-   `blocked(term-redirect)`, see slice 34),
+   `blocked(term-redirect)`, see slice 34), the monitors term surface
+   (0.2.34: the same cursor model per monitor behind
+   `peripheral.call`, multi-value reads expanding, `isColor` answering
+   the block's advanced flag and the text-scale pair storing halves;
+   see slice 35),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -466,6 +480,7 @@ tick and in all four commands. The two screenshots are the proof.
 | Block template numbers | the stone template's hardness/resistance/sounds, for all three computers | upstream's `ComputerBlock` properties (Java, not read) |
 | The three computers' terminals | one terminal and one ink for all three: the advanced computer's colour palette and the command computer's `commands.exec` are not modelled | the advanced terminal prints in colour and a command computer runs commands from Lua |
 | `print` against the `term` cursor (slice 34) | `print` keeps the append-and-wrap line model and neither reads nor moves the cursor; `term.write` splices at the cursor row of the shared buffer, and the colour/blink/redirect kin are blocked by symbol | bios `print` is Lua driving the real cursor; the terminal carries colour cells and can be redirected |
+| Monitor terminals (slice 35) | each monitor block is its own fixed 16 by 10 terminal at any text scale (the scale is stored and validated but resizes and clears nothing), groups of edge-connected monitors do not merge, and the terminal and scale persist in the saved compound across a reload; two computers writing one monitor interleave by whole-pass commits (last commit wins) | upstream groups connected monitors into one terminal sized by the multiblock-and-scale formula, a scale change resizes and clears it, nothing of it is saved, and writers share the one live terminal |
 | The command computer's recipe | gold ingots around `minecraft:command_block` (26.3 has no `c:` tags) | the same shape with the `c:ingots/gold` tag |
 | Loot | self-drop with `survives_explosion` | the jar's table is gated on `computercraft:block_named` / `has_id` / `player_creative`, three custom conditions 26.3 does not have (recorded gap: a named/ID'd computer keeps its label upstream) |
 | Recipe | stone ×7 + `minecraft:redstone` + `minecraft:glass_pane` | the same shape with `c:dusts/redstone` and `c:glass_panes` (26.3 ships no `c:` tags) |
@@ -525,7 +540,10 @@ recorded above, not by reproducing a broken behaviour.
   line buffer; the colour family and `blit` stay
   `blocked(term-colour-screen)`, cursor blink stays
   `blocked(term-cursor-blink)`, `redirect`/`current`/`native` stay
-  `blocked(term-redirect)`, see slice 34), `#` on tables,
+  `blocked(term-redirect)`, see slice 34; the monitors term surface over
+  per-monitor state is 0.2.34 done: the same methods behind
+  `peripheral.call` with multi-value reads, the advanced flag behind
+  `isColor` and the stored text-scale pair, see slice 35), `#` on tables,
   `goto`, long strings / hex literals / decimal escapes (0.2.23 done).
 - **Peripherals and the world — the asking half is DONE (slice 3, 0.2.3); the
   monitor answering half is DONE (slice 4, 0.2.4); the disk drive and floppy are
@@ -537,8 +555,12 @@ recorded above, not by reproducing a broken behaviour.
   pocket upgrades, turtles and their upgrades, `gps`, `http`, and `os.pullEvent`
   with an event queue. The key, the trait, the lookup and the three Lua builtins
   are in place; the monitors now answer it with the artefact's one type and its
-  exact method list (their colour terminal and `monitor_touch`/`monitor_resize`
-  events still need the Lua table/function/event surface), and the drive answers
+  exact method list, and since 0.2.34 their term methods run over
+  per-monitor state behind `peripheral.call` (their colour cells stay
+  `blocked(term-colour-screen)`, cursor blink stays
+  `blocked(term-cursor-blink)`, `monitor_touch`/`monitor_resize` have no
+  source, and `peripheral.wrap`/`term.redirect` stay
+  `blocked(term-redirect)`), and the drive answers
   the same key with its one type and eleven method names, reading its presence
   from the jar's `state` property. Each remaining block is its own family.
 - **A shared peripheral `[api]` crate — `blocked(peripheral-api-crate)`.** The pin
@@ -579,8 +601,9 @@ recorded above, not by reproducing a broken behaviour.
   `BlockEntityPart::screen`/`screen_draw`, and a *content menu type* is the
   route — a block entity's own menu opens with zero slots in single player);
   the terminal's colours and `term.setTextColour` (its cursor, clear,
-  scroll and size forms are slice 34; the colour family stays
-  `blocked(term-colour-screen)`); the computer's real
+  scroll and size forms are slice 34, and the monitors' forms over
+  per-monitor state are slice 35; the colour family stays
+  `blocked(term-colour-screen)` on both); the computer's real
   loot conditions; `computercraft:*` component types (a computer keeps its ID).
 - **A `BlockState`'s property read**: the pin reads a *position's* property and
   asks a `BlockMetadata` for a state's; a hook is given neither for a `BlockState`
@@ -3873,38 +3896,196 @@ exit 0 (1/1; `term-0.2.33-verify-package.log`).
 > blocked(term-cursor-blink), and redirect, current and native stay
 > blocked(term-redirect). Complete CCPL source inside the package.
 
+## Slice 35 (0.2.34) — the monitors term surface
+
+**The gap line it comes from** (slice 34's `## Next slice`): *"the
+monitors' term surface — probe first, then implement only the
+`peripheral.call` methods (`write`, `clear`, `clearLine`,
+`setCursorPos`/`getCursorPos`, `getSize`, `scroll`, `isColor`) the probe
+proves mintable over a per-monitor terminal state under deterministic
+replay"* beside slice 4's record that the monitors answer the peripheral
+key while their terminal methods wait on the Lua surface. The full
+probe is
+`../_shared/evidence/computercraft/repin-11cd443/monitor-probe-0.2.34.md`
+(raw javap in `monitor-probe/` beside it), recorded before any code; the
+verdicts below are its summary. The probe pinned the first element
+before minting: on a fresh `monitor_normal`,
+`peripheral.call("right", "clear")`,
+`peripheral.call("right", "setCursorPos", 1, 1)` and
+`peripheral.call("right", "write", "hi")` leave the monitor screen
+exactly `hi` with its cursor at (3, 1), and `getCursorPos` answers
+(3, 1).
+
+**Probe first (recorded measurement).** `MonitorPeripheral` extends
+`TermMethods`, so the monitor surface is slice 34's term surface
+verbatim plus its own two methods: `getType` is the literal `monitor`
+for both blocks, `setTextScale` quantises through
+`trunc(scale * 2)` halves in 1..=10 (`Expected number in range 0.5-5`
+outside, store default 2 halves), and `getTextScale` answers
+`halves / 2.0`. `ServerMonitor` holds one terminal per monitor, sizes it
+by the multiblock-and-scale formula (a 1 by 1 group at scale 1.0 is 7 by
+5 characters), and clears it when that size changes;
+`MonitorBlockEntity` saves only the multiblock geometry — neither the
+terminal nor the scale survives an upstream reload. There is no
+`rom/apis/monitor.txt`; the ROM program reaches monitors through
+`peripheral.wrap` and `term.redirect`, which stay
+`blocked(term-redirect)`. Against this port the cursor writes, blanks,
+scroll and size transfer verbatim over a per-monitor terminal, the
+reads answer two values like upstream (the multi-value
+`peripheral.call` door this slice adds), and no colour cell, cursor
+glyph, multiblock grouping or resize source exists for a screen proof —
+so the colour family and `blit` inherit `blocked(term-colour-screen)`,
+blink inherits `blocked(term-cursor-blink)`, and the size stays the
+owned one-block 16 by 10 at any scale (deviations recorded).
+
+**Coverage of the monitor slice**
+
+| family | state | how |
+|---|---|---|
+| first element (clear + setCursorPos(1, 1) + write hi -> `hi`, cursor (3, 1)) | **tested** | unit (`monitor::tests::clear_cursor_write_is_the_first_element`); in game phase AR: receiver prints `3<TAB>1`, monitor screen exactly `hi` |
+| `write` overwrite, number coercion, width clip and off-grid advance | **tested** | unit; in game phase AR: `hello` at (3, 1) then `a` at (2, 1) leaves the monitor exactly `hahello` with cursor (3, 1) |
+| `clearLine` and `scroll` both ways | **tested** | unit (the term algorithms over the monitor terminal) |
+| `setCursorPos`/`getCursorPos` multi-value expansion (print, two-target assignment, single-value truncation, non-last slot, `pcall`) | **tested** | unit (`runtime::tests::peripheral_call_expands_every_answer_in_the_last_slot`); in game phase AR through `print(peripheral.call(...))` |
+| `getSize` (16, 10) and `isColor` (normal false, advanced true, both spellings) | **tested** | unit; in game phase AR: `16<TAB>10|false` on the normal monitor, `true` on the advanced at the back |
+| `getTextScale`/`setTextScale` (default 1.0, halve quantisation incl. 5.1 reading back 5.0, range refusal, bad-argument wordings) | **tested** | unit; in game phase AR: set 2 reads back `2` |
+| colour family (both spellings) and `blit` | **blocked(term-colour-screen)** | unit: every spelling answers `monitor.<name> is blocked(term-colour-screen)`; in game phase AR: the wrapped refusal through `pcall` |
+| `setCursorBlink`/`getCursorBlink` | **blocked(term-cursor-blink)** | unit: both answer their blocked message (`getCursorBlink` is a real inherited upstream function although the method list omits it) |
+| `monitor_touch` / `monitor_resize` events | **not minted** | no touch source and no resize source (fixed one-block size); recorded in the probe inventory |
+| per-monitor isolation | **tested** | unit (independent states); in game phase AR: the back advanced monitor keeps cursor (1, 1) and empty lines while the right monitor holds text, and the third computer stays `nil` |
+| suspension replay (a write before a timer lands exactly once) | **tested** | unit snapshot round-trip (`a_monitor_snapshot_survives_the_saved_compound`); in game phase AR: the timer program prints cursor `4<TAB>1` and the monitor holds exactly `haxello` |
+| mutator in a coroutine prefix segment | **blocked(coroutine-prefix-effect)** | unit: the multi door refuses on replay (`false` plus the door's message, thread dead), the slice 33 door |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) + AE (varargs) + AF (pcall) + AG (literals) + AH (generic for) + AI (metamethods) + AJ (strings) + AK (tables) + AL (math) + AM (operators) + AN (os) + AO (metamethods2) + AP (coroutines) + AQ (term) regression | **tested** | same default run, before AR |
+
+**Semantics adopted (each unit-tested):** `MonitorState` (`src/monitor.rs`)
+holds a slice-34 `Terminal` at the owned 16 by 10, the advanced flag and
+the scale in halves; its `apply` reuses the cursor algorithms verbatim
+(no wrap, width clip, cursor advancing by the character count even
+off-grid, numbers formatted like text). Where it lives: a new `monitor`
+block-entity type over the two blocks (registration only, the modem
+shape); the computer's tick seeds working copies from the invocation
+snapshot in the computer's saved compound, loads a touched monitor's
+persisted state on first touch of a fresh invocation, captures that
+initial state into the snapshot, and commits the working copies back to
+their block entities when the pass ends — the snapshot folds back only
+while the invocation suspends, so replay re-derives monitor writes
+exactly once, and a later program finds the earlier one's text (where
+upstream would too, while loaded; the reload persistence is the
+recorded deviation). `Lookup::peripheral_call_multi` routes
+monitor-typed neighbours to the state machine and everything else to
+the handler's one-value answer byte-identical to before; the runtime's
+multi door answers `getType`/`getNames` as before and applies the
+coroutine-prefix door to every other method. `/computercraft screen`
+also answers a monitor position from its block entity (powered true,
+running false), which is how the in-game leg reads the monitor lines.
+`setTextScale` stores and validates upstream's halves but resizes and
+clears nothing (the fixed-size deviation); groups do not merge.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.34-monitorterm.log`).**
+
+```
+test result: FAILED. 380 passed; 11 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+
+Every failure is a new slice-35 test on the absent surface
+(`not yet implemented: fresh monitor state`, the handler's old
+stateless answers, and the one-value door truncating `pair2`).
+Green: **392 tests** (381 before + 11), clippy `-D warnings` 0,
+`fmt --check` clean (`monitorterm-0.2.34-ladder.log` is the green run,
+kept whole: fmt applied then checked, clippy, then the test run).
+`runtime.rs` sha256
+`b01f26b65255ecfe18a2cc2156ce28ef3af1bef9663d8ae3b81e67351b3f3cde`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AR, G; the launcher build logged `Compiling computercraft
+(1 of 1)`, `computercraft 0.2.34`):
+
+```
+== AR: the monitors term surface — peripheral.call over per-monitor state ==
+  the monitor write and cursor position: 3<TAB>1
+  the right monitor clear/cursor/write screen: hi
+  the monitor overwrite and cursor position: 3<TAB>1
+  the right monitor after the overwrite program: hahello
+  the monitor size, colour flag and text scale: 16<TAB>10|false|2
+  the monitor blocked colour kin: false<TAB>monitor.se|tTextColor is bl|ocked(term-colou|r-screen)
+  the back advanced monitor isColor and fresh cursor: true|1<TAB>1
+  the back monitor unchanged by the right monitor writes:
+  the monitor timer program suspended silent before its second:
+  the monitor timer program's screen after its due ticks: 4<TAB>1
+  the monitor timer program replayed the write exactly once (cursor): 4<TAB>1
+  the right monitor after the replayed write: haxello
+  the third computer unchanged by the monitor programs: nil
+PASS: … (+ EXIT:0)
+```
+
+Phases V through AQ are green earlier in the same run. Two harness
+findings were fixed on the way (recorded in the phase comments): the
+combined overwrite program exceeded the 256-character chat cap and now
+runs as three programs over the persisted monitor state, and the
+first AR run at exit 3 under load (a ctl timeout at phase X, no FAIL)
+passed on rerun. `SELFTEST=monitor-term` expects `ho` and ends
+`FAIL: the right monitor clear/cursor/write screen: expected [ho], got
+[hi] …` + `EXIT:1` at phase AR (`e2e-selftest-monitorterm.log`, both
+evidence copies; V–AQ green before it in that run). No screenshot leg
+was run (`--offscreen` chat/screen readouts only; the claim has no
+rendered output and no visual check is claimed), so no colour state was
+minted. The older `SELFTEST` legs were not re-run at 0.2.34; their logs
+remain the earlier runs and are not claimed here.
+
+**Delivered package 0.2.34:** **256,808 B**, sha256
+`e87d8dda76fa3924f6eb1694ca95f5031c58178954ecde1e229286d0586626cf`,
+186 entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`monitorterm-0.2.34-build.log`; the first attempt packed a generated
+`Cargo.lock` at 187 entries, removed and rebuilt clean). `check` exit 0
+(`computercraft 0.2.34 (native-mod, format native-1/11cd443…/e59da909…, for 26.3)`),
+`fits` exit 0 (`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin
+channel and `--build` naming the full pin sha)
+(`monitorterm-0.2.34-check-fits.log`); `verify-sdk-package.py computercraft`
+exit 0 (1/1; `monitorterm-0.2.34-verify-package.log`).
+
+### Changelog for the update (append to the 0.2.33 record)
+
+> Changes in 0.2.34 — **the monitors term surface**. Programs can now
+> drive a monitor beside them through peripheral.call: write, clear and
+> clearLine run over that monitor own terminal at an unclamped cursor,
+> setCursorPos and getCursorPos store and answer the pair (multi-value
+> answers expand like upstream), getSize answers the owned 16 by 10,
+> scroll shifts rows, and isColor answers the advanced flag. The
+> text-scale pair keeps a stored scale in half steps from 0.5 to 5.
+> Monitor state persists in the monitor block entity and replays
+> exactly once under suspension. The colour family and blit stay
+> blocked(term-colour-screen) and cursor blink stays
+> blocked(term-cursor-blink). Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **the monitors' term surface — probe first, then
-implement only the `peripheral.call` methods (`write`, `clear`,
-`clearLine`, `setCursorPos`/`getCursorPos`, `getSize`, `scroll`,
-`isColor`) the probe proves mintable over a per-monitor terminal
-state under deterministic replay.**
-**Gap line:** slice 4's record that the monitors answer the
-peripheral key with their type and method list while their terminal
-methods wait on the Lua surface (the `## Gaps` peripherals bullet:
-"their colour terminal and `monitor_touch`/`monitor_resize` events
-still need the Lua table/function/event surface") — tables,
-functions, events and now the cursor model all exist, so the
-answering half (`src/monitor.rs`, whose sixteen terminal methods
-today error "needs the Lua terminal surface") is the open half.
-**What the probe must decide:** where a monitor's terminal state
-lives (a saved compound on the monitor block entity the port does
-not yet declare, or derived state), how `peripheral.call` answers
-multi-value reads (`getCursorPos`, `getSize`) through the subset's
-single-value call door, and which spellings stay
-`blocked(term-colour-screen)` / `blocked(term-cursor-blink)` exactly
-as slice 34 blocked them for the computer's own terminal.
-**Why it fits the tier (`deep`):** the same owned-terminal cursor
-model slice 34 proved, behind the existing capability handler; no
-new content, and the ROM's `monitor` program becomes reachable.
-**In-game assertion:** the probe pins the exact first element
-before minting; candidate shape — `peripheral.call("right",
-"write", "hi")` then `peripheral.call("right", "getCursorPos")`
-answers exactly (3, 1) through the computer's own screen print;
-a `SELFTEST=monitor-term` inverting that element to
-`FAIL`/`EXIT:1` at the new phase, phases V–AQ green in the same
-run. (The pattern functions stay `blocked(pattern-engine)`;
+**Family:** **wrapped monitors and term redirect — probe first, then
+implement only what the probe proves mintable of `peripheral.wrap`
+plus `term.redirect`/`term.current` over the per-monitor state slice
+35 landed.**
+**Gap line:** slice 34's `blocked(term-redirect)` and slice 35's
+probe record that the ROM `monitor` program reaches its display
+through `peripheral.wrap(sName)` + `term.redirect(monitor)` (with its
+`monitor_resize` -> `term_resize` translation), neither of which the
+subset has today. **What the probe must decide:** how a wrapped
+peripheral table is minted in this subset (function values closing
+over the side, calling through the multi door), whether the machine's
+terminal can be retargeted at a monitor's `MonitorState` for `print`
+and the `term.*` builtins under deterministic replay (the invocation
+snapshot already commits monitor state at pass end), and what
+`term.current` answers while redirected and after restore.
+**Why it fits the tier (`deep`):** slice 35 put the per-monitor
+terminal, its persistence and its snapshot behind the same machine;
+redirect is the remaining routing, and it is what makes the ROM
+`monitor` program's shape runnable. Colour/blink parts keep slice
+34's blocked symbols per part.
+**In-game assertion:** the probe pins the exact first element before
+minting; candidate shape — `local m = peripheral.wrap("right")
+term.redirect(m) print("hi")` then restore, with the right monitor
+screen reading exactly `hi`, the receiver screen reading its own
+post-restore print, and a `SELFTEST=monitor-redirect` inverting that
+element to `FAIL`/`EXIT:1` at the new phase, phases V–AR green in the
+same run. (The pattern functions stay `blocked(pattern-engine)`;
 `require`/`dofile` and the `os.run` family stay
 `blocked(fs-loadfile)`; slice 32's
 `blocked(no-newindex-intermediate-index)` and
@@ -3913,13 +4094,34 @@ run. (The pattern functions stay `blocked(pattern-engine)`;
 `blocked(invalid-order-detection)`, slice 33's
 `blocked(coroutine-host-suspend)`,
 `blocked(coroutine-prefix-effect)` and
-`blocked(coroutine-builtin-body)`, and slice 34's
+`blocked(coroutine-builtin-body)`, and slices 34/35's
 `blocked(term-colour-screen)`, `blocked(term-cursor-blink)` and
-`blocked(term-redirect)` stay recorded open.)
+`blocked(term-redirect)` (except where this slice supersedes parts)
+stay recorded open.)
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.33, 249,554 B, sha256 `1616e4a64b65a8e0976b2c96e43683ab02af36ca5fc87dd260ccadd9d90e6ba3`, 186 entries, at the pin
+**Current — 0.2.34, 256,808 B, sha256 `e87d8dda76fa3924f6eb1694ca95f5031c58178954ecde1e229286d0586626cf`, 186 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-35 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `monitor-probe-0.2.34.md` (the
+per-part probe, raw javap in `monitor-probe/`), `red-0.2.34-monitorterm.log`
+(the runtime red run, `380 passed; 11 failed`, `TEST_EXIT:101`),
+`monitorterm-0.2.34-ladder.log` (fmt 0, fmt --check 0, clippy `-D warnings` 0, **392 passed**),
+`monitorterm-0.2.34-build.log` (two lock-free builds `cmp`-identical),
+`monitorterm-0.2.34-check-fits.log` (`check` 0, `fits` 0 with `--build` naming the full
+pin sha), `monitorterm-0.2.34-verify-package.log` (exit 0, 1/1),
+`monitorterm-0.2.34-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.34`), and `e2e-default.log` (phases A–AR, G;
+phase AR printing exactly `3<TAB>1`, `hi`, `hahello`,
+`16<TAB>10|false|2`, the wrapped blocked refusal, `true|1<TAB>1`, `4<TAB>1`,
+`haxello`, `nil`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK/AL/AM/AN/AO/AP/AQ green earlier in the same run) /
+`e2e-selftest-monitorterm.log` (`FAIL` + `EXIT:1` at phase AR, expected
+`ho`, got `hi`) — the same selftest log is copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.34; `check-e2e-logs.py computercraft --strict` counts both copies (62 logs).
+
+**Previous — 0.2.33, 249,554 B, sha256 `1616e4a64b65a8e0976b2c96e43683ab02af36ca5fc87dd260ccadd9d90e6ba3`, 186 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-34 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `term-probe-0.2.33.md` (the
 per-function probe, raw javap in `term-probe/`), `red-0.2.33-term.log`
