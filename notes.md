@@ -3,7 +3,9 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.31` (metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, the math library, floor-modulo `%` and floor division `//`, and the os library surface proven mintable under deterministic replay — `os.version`, `os.pullEventRaw`, `os.queueEvent`, `os.sleep`, the computer label pair, recorded `os.clock` and ingame time/day/epoch reads, `os.shutdown`/`os.reboot`, and the remaining metamethods proven mintable under replay — `__len` with `rawlen`, `__unm`, `__concat`, the comparison metamethods under the shared-metamethod rule, `__tostring` through `tostring`/`print`/`error`, the raw family and `__newindex` in both forms — in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.32` (coroutines and metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, the math library, floor-modulo `%` and floor division `//`, and the os library surface proven mintable under deterministic replay — `os.version`, `os.pullEventRaw`, `os.queueEvent`, `os.sleep`, the computer label pair, recorded `os.clock` and ingame time/day/epoch reads, `os.shutdown`/`os.reboot`, and the remaining metamethods proven mintable under replay — `__len` with `rawlen`, `__unm`, `__concat`, the comparison metamethods under the shared-metamethod rule, `__tostring` through `tostring`/`print`/`error`, the raw family and `__newindex` in both forms, coroutines
+(`create`/`resume`/`yield`/`wrap`/`status`/`running` as a resume-log
+replay) — in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -147,6 +149,14 @@ unblocks `table.sort`'s default order), `__tostring` through
 `__newindex` in both forms — a proxy table stores into the proxy, a
 function's first parameter is adopted back so the canonical rawset
 idiom stores; `runtime.rs` changes again;
+`0.2.32` is **slice 33 — coroutines** (§"Slice 33" below):
+`coroutine.create`/`resume`/`yield`/`wrap`/`status`/`running` as a
+resume-log replay — a later resume restores the thread's first-resume
+snapshot and re-executes its body, prefix yields answering their
+logged arguments, prints suppressed and world effects in a prefix
+segment `blocked(coroutine-prefix-effect)`, a host suspension
+escaping a prefix segment `blocked(coroutine-host-suspend)`;
+`runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -250,6 +260,14 @@ One block, one program, one observable:
    `rawget`/`rawset`/`rawlen`, and `__newindex` in both forms with the
    first-parameter adoption bridge; assignment intermediates stay raw,
    see slice 32),
+   coroutines (0.2.32: `create`/`resume`/`yield`/`wrap`/`status`/
+   `running` as a resume-log replay — later resumes restore the
+   first-resume snapshot and re-execute the body, prefix yields answer
+   logged resume arguments, prints in prefix segments are suppressed,
+   world-mutating calls there are `blocked(coroutine-prefix-effect)`
+   and a host suspension escaping a prefix segment is
+   `blocked(coroutine-host-suspend)`; a thread has no snapshot form,
+   see slice 33),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -478,7 +496,11 @@ recorded above, not by reproducing a broken behaviour.
   the utc/local clock sources stay `blocked(host-clock)` and
   `os.time(table)` stays `blocked(lua-date-table)`),
   `require`/`dofile`,
-  coroutines (the basis of every CC API), `#` on tables,
+  coroutines (0.2.32 done: `create`/`resume`/`yield`/`wrap`/`status`/
+  `running` as a resume-log replay over slices 12/16/20; prefix host
+  suspension `blocked(coroutine-host-suspend)`, prefix world effects
+  `blocked(coroutine-prefix-effect)`, a builtin body
+  `blocked(coroutine-builtin-body)`, see slice 33), `#` on tables,
   `goto`, long strings / hex literals / decimal escapes (0.2.23 done).
 - **Peripherals and the world — the asking half is DONE (slice 3, 0.2.3); the
   monitor answering half is DONE (slice 4, 0.2.4); the disk drive and floppy are
@@ -3536,40 +3558,205 @@ computercraft` exit 0 (1/1; `metamethods2-0.2.31-verify-package.log`).
 > helper-mediated rawset inside a __newindex function is not adopted.
 > Complete CCPL source inside the package.
 
+## Slice 33 (0.2.32) — coroutines
+
+**The gap line it comes from** (slice 32's `## Next slice`): *"coroutines —
+probe first, then implement only the surface the probe proves mintable
+under deterministic replay"* beside the `## Gaps` line *"coroutines (the
+basis of every CC API)"*. The full probe is
+`../_shared/evidence/computercraft/repin-11cd443/coroutines-probe-0.2.32.md`
+(raw outputs in `coroutines-probe/` beside it), recorded before any
+code; the verdicts below are its summary. The probe pinned the first
+element before minting: the first resume of a `yield(42)` body prints
+exactly `true` TAB `42`.
+
+**Probe first (recorded measurement).** Reference semantics were
+measured empirically with lua5.4 and luajit on this box (CC's runtime
+is the Lua 5.2 line; where the two references disagree — the self-resume
+and yield-outside wordings, `running()` in main — the 5.4 reading is
+adopted). Measured: first resume answers `true` plus the yield values;
+later resume arguments become the yield results; a body error answers
+`false` plus its message and the thread is dead; resuming dead answers
+`false, cannot resume dead coroutine`, resuming running answers
+`false` plus `cannot resume non-suspended coroutine`; status is
+`suspended`/`running`/`normal` (a thread waiting on a nested resume)/
+`dead`; `wrap` answers a function whose calls resume and reraise body
+errors, dead included. The model that carries it is a resume log:
+later resumes restore the first-resume snapshot (captured frames, per-pass
+rng, event cursor, id counters) and re-execute the body, prefix yields
+answering their logged arguments.
+
+**Coverage of the coroutines slice**
+
+| family | state | how |
+|---|---|---|
+| `coroutine.create` (+ thread type name/status before first resume) | **tested** | unit: `tostring` answers `thread`, status `suspended` pre-resume; in game phase AP: generator status read back after two resumes |
+| first resume (`yield(42)` answering `true`/`42`) | **tested** | unit; in game phase AP: exactly `true<TAB>42` (the probe-pinned first element) |
+| generator sequence + return + `dead` status | **tested** | unit: `1`, `2`, `3`, `done`, `dead`; in game phase AP: `true<TAB>1`, `true<TAB>2`, `suspended` read at the third yield |
+| resume arguments become yield results (incl. no-value resume binding nil) | **tested** | unit: `7`, `50`, `101` and the nil pad; in game phase AP: exactly `true<TAB>7|true<TAB>50|true<TAB>101` |
+| multiple yield values and multiple returns | **tested** | unit: `true a b` then `true 1 2 3` |
+| body error -> `false` + message, thread dead; dead resume -> `false` + `cannot resume dead coroutine` | **tested** | unit; in game phase AP: `false<TAB>boom|dead` and the dead-resume `false|dead` |
+| self-resume from inside answers `false` and execution continues | **tested** | unit: `false` + `cannot resume non-suspended coroutine`, then the yield still answers |
+| yield outside a coroutine refused | **tested** | unit: `attempt to yield from outside a coroutine` stops the program |
+| `status` running/normal when nested | **tested** | unit: inner sees `normal` for the outer and `running` for itself, outer sees `running` for itself |
+| `coroutine.running()` identity + main form | **tested** | unit: inside, `running() == co` and the flag reads `false`; in main, a thread plus `true` |
+| `coroutine.wrap` yields/returns, body error and dead call reraise | **tested** | unit: `11` then `42`, `pcall` catches `wboom` and `cannot resume dead coroutine`; in game phase AP: `1|2|3` |
+| upvalue counter generator (segment writes an upvalue before each yield) | **tested** | unit: answers `1`, `2`, return `2`, upvalue ends at 2 — snapshot restore, never double-applied |
+| segment prints exactly once (prefix suppression) | **tested** | unit; in game phase AP: exactly `A|B|C` across three resumes |
+| host suspension inside a body (live segment pulls an event) | **tested** | unit: first pass awaits `modem_message` after printing the first yield, replay prints the channel once queued |
+| world effect during prefix replay | **blocked(coroutine-prefix-effect)** | unit: a label set in segment one is refused on replay; the second resume answers `false` plus that message and the thread is dead |
+| host suspension escaping a prefix segment | **blocked(coroutine-host-suspend)** | recorded by the probe design; not reachable when the segment completed in the same pass (same queue, restored cursor) |
+| builtin-value body (`create(table.sort)`) | **blocked(coroutine-builtin-body)** | no body AST to re-execute; refused at create/wrap by that symbol |
+| bad arguments (create/resume/status wordings) | **tested** | unit: the measured lua5.4 wordings byte for byte through `pcall` |
+| resume through a minted builtin value (`local r = coroutine.resume`) | **tested** | unit: write-back carries the log across three `r(co)` calls |
+| thread snapshot (rednet send) | **blocked(function-snapshot)** | unit: a thread message is refused like a function; threads encode as nil in saved events |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) + AE (varargs) + AF (pcall) + AG (literals) + AH (generic for) + AI (metamethods) + AJ (strings) + AK (tables) + AL (math) + AM (operators) + AN (os) + AO (metamethods2) regression | **tested** | same default run, before AP |
+
+**Semantics adopted (each unit-tested):** a thread is an owned value
+carrying its function, every resume's arguments in order, and a
+first-resume snapshot; resume *k* restores that snapshot (captured
+frames — globals ride capture 0 — plus rng, cursor and id counters;
+the step counter is not restored, so prefix re-execution spends from
+the one pass budget) and re-executes the body, prefix yields answering
+their logged arguments, the *k*-th yield ending the resume. Prints in
+prefix segments are suppressed; world-mutating builtins there raise
+`blocked(coroutine-prefix-effect)` as the body error the resume answers;
+a suspension escaping a prefix segment raises
+`blocked(coroutine-host-suspend)` past the resume, while one in a live
+segment suspends the whole pass for whole-pass replay. The updated
+thread writes back to a plain-name resume argument or wrap callee (the
+slice-26 statement-form rule); through any other door it keeps copy
+semantics, recorded. Resume's error answer is the message field with
+no position prefix, following slice 23's `pcall` rule. Recorded
+deviations: writes by other code to captured globals/upvalues between
+resumes are rolled back to first-resume state when the prefix replays
+(coroutine-private state is exact), and a thread stored in a table
+field resumes on a copy.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.32-coroutines.log`).**
+
+```
+test result: FAILED. 349 passed; 17 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+
+Every failure is a new slice-33 test reading the absent surface
+(`attempt to call a nil value (global 'coroutine.create')` and
+siblings). Green: **366 tests** (349 before + 17),
+clippy `-D warnings` 0, `fmt --check` clean
+(`coroutines-0.2.32-ladder.log` is the green run; the intermediate
+attempts — one receiver-box type error, one dead-code lint, then six
+test-program failures against the first implementation — are recorded
+in the slice report). `runtime.rs` sha256
+`78d5013afbb18c0c990fce78f975e6ca7a358a06bba5206bcea4c97829c7b363`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AP, G; the launcher build logged `Compiling computercraft
+(1 of 1)`, `computercraft 0.2.32`):
+
+```
+== AP: coroutines — create/resume/yield/wrap/status under deterministic replay ==
+  the coroutine first-resume print(ok, v): true	42
+  the coroutine generator resumes and status: true	1|true	2|suspended
+  the coroutine resume-argument yields: true	7|true	50|true	101
+  the coroutine.wrap yields and return: 1|2|3
+  the coroutine body-error resume and status: false	boom|dead
+  the dead coroutine resume: false|dead
+  the coroutine segment prints exactly once each: A|B|C
+  the third computer unchanged by the coroutine programs: nil
+PASS: … (+ EXIT:0)
+```
+
+Phases V through AO are green earlier in the same run.
+`SELFTEST=coroutines` expects the first resume to read `false` TAB
+`42` and ends
+`FAIL: the coroutine first-resume print(ok, v): expected [false<TAB>42], got [true<TAB>42] …` +
+`EXIT:1` at phase AP (`e2e-selftest-coroutines.log`, both evidence
+copies; V–AO green before it in that run). No screenshot leg was run
+(`--offscreen` chat/screen readouts only; the claim has no rendered
+output), so no visual check is claimed. The older `SELFTEST` legs were
+not re-run at 0.2.32; their logs remain the earlier runs and are not
+claimed here.
+
+**Delivered package 0.2.32:** **244,113 B**, sha256
+`01f80c74eb864f5a66c15a714f46250f28572a6f995d62b8704aa607a2afb8d0`,
+186 entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`coroutines-0.2.32-build.log`). `check` exit 0 (`computercraft
+0.2.32 (native-mod, format native-1/11cd443…/e59da909…, for 26.3)`),
+`fits` exit 0 (`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin
+channel and `--build` naming the full pin sha)
+(`coroutines-0.2.32-check-fits.log`); `verify-sdk-package.py
+computercraft` exit 0 (1/1; `coroutines-0.2.32-verify-package.log`).
+
+### Changelog for the update (append to the 0.2.31 record)
+
+> Changes in 0.2.32 — **coroutines**. The subset gains thread values:
+> coroutine.create, resume, yield, wrap, status and running ride the
+> whole-pass suspension model as a resume log, so a later resume
+> restores the thread's first-resume snapshot and re-executes its body —
+> prefix yields answer their logged resume arguments, prints in prefix
+> segments are suppressed, world-mutating calls there are refused as
+> blocked(coroutine-prefix-effect), and a host suspension escaping a
+> prefix segment is blocked(coroutine-host-suspend) while one inside a
+> live segment replays whole-pass. A wrapped thread is callable and
+> reraises body errors at the call site; a thread has no snapshot form.
+> Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **coroutines — probe first, then implement only the
-surface the probe proves mintable under deterministic replay.**
-**Gap line:** the `## Gaps` language list's "coroutines (the basis of
-every CC API)" beside the ROM bullet — upstream, `os.pullEvent`,
-`rednet.receive` and the timers are all written against coroutines,
-which this subset replaces with whole-pass suspension. **What the
-probe must decide:** whether `coroutine.create`/`resume`/`yield`/
-`wrap`/`status` can ride the whole-pass suspension model (a yield
-that never crosses a host suspension may re-derive identically; a
-coroutine awaiting a host event inside a resumed coroutine is the
-hard case), and which forms stay `blocked(<symbol>)` — candidate
-`blocked(coroutine-host-suspend)` for yield-across-host-suspension if
-the model cannot carry it. **Why it fits the tier (`deep`):**
-evaluator dispatch behind the existing computer (function values,
-multiple returns and uncatchable suspension already exist), no new
-content or API surface; it is the ROM-basis slice later API slices
-wait on. **In-game assertion:** the probe pins the exact first
-element before minting; candidate shape — load a program
-`local co = coroutine.create(function() coroutine.yield(42) end) local ok, v = coroutine.resume(co) print(ok, v)`,
-screen exactly `true<TAB>42`; a `SELFTEST=coroutines` inverting that
-element to `FAIL`/`EXIT:1` at the new phase, phases V–AO green in the
-same run. (The pattern functions stay `blocked(pattern-engine)`;
+**Family:** **the `term` library — probe first, then implement only
+the surface the probe proves mintable under deterministic replay.**
+**Gap line:** the `## Gaps` block-behaviour bullet's "the terminal's
+cursor, colours and `term.setTextColour`" — upstream programs (and
+the ROM's `term` API) position a cursor, clear and scroll; this
+subset writes whole print lines only. **What the probe must decide:**
+which `term.*` forms (`write`, `clear`, `clearLine`, `setCursorPos`/
+`getCursorPos`, `scroll`, `blit`…) ride the owned 16x10 terminal
+buffer with a cursor held for one pass (deterministic replay
+re-derives it), and which stay `blocked(<symbol>)` — colours and
+window/clip forms are the likely blocked rows. **Why it fits the
+tier (`deep`):** evaluator dispatch behind the existing computer
+(the terminal value and `print` already exist), no new content or
+API surface; it is the next ROM-basis slice after coroutines.
+**In-game assertion:** the probe pins the exact first element
+before minting; candidate shape — load a program
+`term.clear() term.setCursorPos(1, 1) term.write("hi")`, screen
+exactly `hi`; a `SELFTEST=term` inverting that element to
+`FAIL`/`EXIT:1` at the new phase, phases V–AP green in the same
+run. (The pattern functions stay `blocked(pattern-engine)`;
 `require`/`dofile` and the `os.run` family stay
 `blocked(fs-loadfile)`; slice 32's
 `blocked(no-newindex-intermediate-index)` and
-`blocked(newindex-helper-rawset)`, and slice 28's
+`blocked(newindex-helper-rawset)`, slice 28's
 `blocked(pcall-table-writeback)` and
-`blocked(invalid-order-detection)`, stay recorded open.)
+`blocked(invalid-order-detection)`, and slice 33's
+`blocked(coroutine-host-suspend)`,
+`blocked(coroutine-prefix-effect)` and
+`blocked(coroutine-builtin-body)` stay recorded open.)
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.31, 236,255 B, sha256 `6a38bd0bed1241c97f354d73d8251266e8548be4c8c6f2c0e97730a540f41a95`, 186 entries, at the pin
+**Current — 0.2.32, 244,113 B, sha256 `01f80c74eb864f5a66c15a714f46250f28572a6f995d62b8704aa607a2afb8d0`, 186 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-33 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `coroutines-probe-0.2.32.md` (the
+per-form probe, raw outputs in `coroutines-probe/`), `red-0.2.32-coroutines.log`
+(the runtime red run, `349 passed; 17 failed`, `TEST_EXIT:101`),
+`coroutines-0.2.32-ladder.log` (fmt 0, fmt --check 0, clippy `-D warnings` 0, **366 passed**),
+`coroutines-0.2.32-build.log` (two lock-free builds `cmp`-identical),
+`coroutines-0.2.32-check-fits.log` (`check` 0, `fits` 0 with `--build` naming the full
+pin sha), `coroutines-0.2.32-verify-package.log` (exit 0, 1/1),
+`coroutines-0.2.32-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.32`), and `e2e-default.log` (phases A–AP, G;
+phase AP printing exactly `true<TAB>42`, `true<TAB>1|true<TAB>2|suspended`,
+`true<TAB>7|true<TAB>50|true<TAB>101`, `1|2|3`, `false<TAB>boom|dead`, `false|dead`,
+`A|B|C`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK/AL/AM/AN/AO green earlier in the same run) /
+`e2e-selftest-coroutines.log` (`FAIL` + `EXIT:1` at phase AP, expected
+`false`, got `true`) — the same selftest log is copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.32; `check-e2e-logs.py computercraft --strict` counts both copies (58 logs).
+
+**Previous — 0.2.31, 236,255 B, sha256 `6a38bd0bed1241c97f354d73d8251266e8548be4c8c6f2c0e97730a540f41a95`, 186 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-32 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `metamethods2-probe-0.2.31.md` (the
 per-metamethod probe, raw outputs in `metamethods2-probe/`), `red-0.2.31-metamethods2.log`

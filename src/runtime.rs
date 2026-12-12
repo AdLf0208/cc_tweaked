@@ -419,6 +419,8 @@ pub fn run_events_with(
         rng_state: RANDOM_DEFAULT_SEED,
         capture_first_param: false,
         captured_first_param: None,
+        coroutine_stack: Vec::new(),
+        next_thread_id: 1,
     };
     match machine.run(&chunk) {
         Ok(()) => Ok(Outcome::Done),
@@ -431,6 +433,12 @@ pub fn run_events_with(
         // world's recorded power request (folded back by the glue) is what
         // distinguishes it from a plain Done.
         Err(Abort::Halt) => Ok(Outcome::Done),
+        // Unreachable by construction (`coroutine.yield` outside a thread
+        // is refused at the yield), kept total rather than panicking.
+        Err(Abort::Yield(_)) => Err(LuaError::runtime(
+            machine.line,
+            "attempt to yield from outside a coroutine",
+        )),
         Err(Abort::Error(error)) => Err(error),
     }
 }
@@ -1802,6 +1810,11 @@ pub enum LuaValue {
     /// `table.*` field read, callable exactly like a function value, and —
     /// like one — without a snapshot form.
     Builtin(BuiltinFunction),
+    /// A coroutine thread (slice 33): the function to run, the argument
+    /// list of every resume so far, and the first-resume snapshot its
+    /// prefix segments replay from (see [`LuaThread`]). A `wrap` result is
+    /// a thread with `wrapped` set, callable like a function.
+    Thread(Box<LuaThread>),
 }
 
 /// The builtin functions this subset can mint as values. Lua's
@@ -1927,6 +1940,18 @@ pub enum BuiltinFunction {
     MathRandom,
     /// `math.randomseed(n)`: reseeds the per-pass generator.
     MathRandomseed,
+    /// `coroutine.create(f)`: mints a thread value (slice 33).
+    CoroutineCreate,
+    /// `coroutine.resume(co, ...)`: resumes a thread value.
+    CoroutineResume,
+    /// `coroutine.yield(...)`: yields from the innermost thread.
+    CoroutineYield,
+    /// `coroutine.status(co)`: suspended/running/normal/dead.
+    CoroutineStatus,
+    /// `coroutine.wrap(f)`: mints a callable wrapped thread.
+    CoroutineWrap,
+    /// `coroutine.running()`: the innermost thread, or the main thread.
+    CoroutineRunning,
 }
 
 /// A Lua function value: parameters, a body (owned AST), and the captured
@@ -1982,6 +2007,72 @@ impl PartialEq for LuaFunction {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
     }
+}
+
+/// A coroutine thread value (slice 33): the body to run, the argument
+/// list of every resume in order, and where the body stands.
+///
+/// The subset has no saved Rust stack, so a thread is a **resume log**:
+/// resume *k* re-executes the body from its start, prefix yields return
+/// their logged resume arguments at once, and the *k*-th yield ends the
+/// resume (see the probe, `coroutines-probe-0.2.32.md`). `id` is a
+/// per-run creation counter and the thread's `==` identity, as upstream
+/// compares threads by identity; `0` is the main-thread sentinel
+/// `coroutine.running()` answers in the main chunk (no body). A thread
+/// from `coroutine.wrap` carries `wrapped`: it is callable, answers
+/// `type` `"function"`, and reraises a body error at the call site.
+/// Like a function a thread has no snapshot form: saved events encode
+/// it as nil and rednet refuses it (`blocked(function-snapshot)`).
+#[derive(Debug, Clone)]
+pub struct LuaThread {
+    id: u64,
+    function: Option<LuaFunction>,
+    wrapped: bool,
+    dead: bool,
+    /// The arguments of every resume call, in order: entry 0 is the
+    /// first resume (the body's parameters), entry *j* is what the
+    /// *j*-th yield returns when the body is re-executed past it.
+    resume_log: Vec<Vec<Value>>,
+    /// First-resume snapshot the prefix replays from; taken on the
+    /// first resume, `None` before it.
+    start: Option<LuaThreadStart>,
+}
+
+impl PartialEq for LuaThread {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+/// The state a thread's prefix segments replay from (slice 33): the
+/// contents of the body function's captured frames at first-resume
+/// entry (globals ride capture 0, as every chunk-rooted closure's
+/// first capture is the chunk's global frame), plus the per-pass
+/// generator, event cursor and id counters. Restoring it before a
+/// later resume rolls shared-frame writes back to first-resume state
+/// and re-derives the segment writes identically; the step counter
+/// is deliberately not restored, so prefix re-execution spends from
+/// the one pass budget.
+#[derive(Debug, Clone)]
+struct LuaThreadStart {
+    frames: Vec<BTreeMap<String, Value>>,
+    rng_state: u64,
+    cursor: usize,
+    next_function_id: u64,
+    next_thread_id: u64,
+}
+
+/// One live resume execution (slice 33): the thread being resumed,
+/// which yield ends this resume (`target`, 1-based count), how many
+/// yields it has passed (`seen`), and the thread value as it stood at
+/// resume entry (its log included) for `coroutine.running()`.
+/// The innermost entry is the running thread; an entry is in prefix
+/// replay while `seen + 1 < target`.
+struct LuaThreadExec {
+    thread_id: u64,
+    target: usize,
+    seen: usize,
+    thread_value: Value,
 }
 
 /// One [`LuaValue::Table`]: a deterministic map from scalar keys to values,
@@ -2044,6 +2135,9 @@ impl TableKey {
             LuaValue::Function(_) | LuaValue::Builtin(_) => Err(
                 "table index is a function (this subset cannot key a table by a function)"
                     .to_owned(),
+            ),
+            LuaValue::Thread(_) => Err(
+                "table index is a thread (this subset cannot key a table by a thread)".to_owned(),
             ),
         }
     }
@@ -2289,7 +2383,7 @@ impl Value {
     }
 
     /// Lua's name for a value in an error message.
-    fn type_name(&self) -> &'static str {
+    pub(crate) fn type_name(&self) -> &'static str {
         match self {
             Self::Nil => "nil",
             Self::Bool(_) => "boolean",
@@ -2297,6 +2391,15 @@ impl Value {
             Self::Str(_) => "string",
             Self::Table(_) => "table",
             Self::Function(_) | Self::Builtin(_) => "function",
+            // A wrapped thread is a function upstream (its `type` answer);
+            // a plain thread is a thread.
+            Self::Thread(thread) => {
+                if thread.wrapped {
+                    "function"
+                } else {
+                    "thread"
+                }
+            }
         }
     }
 
@@ -2310,6 +2413,13 @@ impl Value {
             Self::Str(text) => text.clone(),
             Self::Table(_) => "table".to_owned(),
             Self::Function(_) | Self::Builtin(_) => "function".to_owned(),
+            Self::Thread(thread) => {
+                if thread.wrapped {
+                    "function".to_owned()
+                } else {
+                    "thread".to_owned()
+                }
+            }
         }
     }
 }
@@ -2322,7 +2432,7 @@ impl Value {
 /// silently loses the metamethod a later read would consult.
 fn contains_function(value: &Value) -> bool {
     match value {
-        Value::Function(_) | Value::Builtin(_) => true,
+        Value::Function(_) | Value::Builtin(_) | Value::Thread(_) => true,
         Value::Table(table) => contains_function_table(table),
         _ => false,
     }
@@ -2480,6 +2590,23 @@ fn math_builtin_of(field: &str) -> Option<BuiltinFunction> {
     })
 }
 
+/// The coroutine-library builtin a `coroutine.<field>` name denotes
+/// (slice 33): the named-call door in `invoke_multi` and the minting
+/// read for `local r = coroutine.resume` share it, so the two spellings
+/// can never disagree. An unknown field is `None` (answers nil on a
+/// read, an attempt-to-call error on a call), as upstream.
+fn coroutine_builtin_of(field: &str) -> Option<BuiltinFunction> {
+    Some(match field {
+        "create" => BuiltinFunction::CoroutineCreate,
+        "resume" => BuiltinFunction::CoroutineResume,
+        "yield" => BuiltinFunction::CoroutineYield,
+        "status" => BuiltinFunction::CoroutineStatus,
+        "wrap" => BuiltinFunction::CoroutineWrap,
+        "running" => BuiltinFunction::CoroutineRunning,
+        _ => return None,
+    })
+}
+
 /// The callee name a math builtin's bad-argument errors carry.
 fn math_callee(builtin: BuiltinFunction) -> &'static str {
     match builtin {
@@ -2598,6 +2725,11 @@ enum Abort {
         timer: Option<i64>,
     },
     Halt,
+    /// A coroutine yield reaching its resume boundary (slice 33): the
+    /// yielded values. Caught only by `coroutine.resume` of the yielded
+    /// thread, never by `pcall`; it cannot reach the top level because
+    /// `coroutine.yield` outside a thread is refused before it raises.
+    Yield(Vec<Value>),
 }
 
 impl From<LuaError> for Abort {
@@ -2671,6 +2803,15 @@ struct Machine<'a> {
     /// Transient like `vararg_stack`: a suspension abandons the pass and
     /// replay re-derives the capture identically.
     capture_first_param: bool,
+    /// Live coroutine resumes, innermost last (slice 33): empty in the
+    /// main chunk. Transient to one pass like `vararg_stack` — a
+    /// suspension abandons the pass whole and replay rebuilds every
+    /// thread and resume from the chunk text.
+    coroutine_stack: Vec<LuaThreadExec>,
+    /// The next thread id `coroutine.create` mints (slice 33); restored
+    /// from a thread's start snapshot on later resumes so replayed
+    /// creations keep their identities.
+    next_thread_id: u64,
     /// The first parameter of the most recently finished call while
     /// `capture_first_param` was set. Nested calls finish first, so when
     /// the dispatched metamethod returns this holds *its* parameter.
@@ -2802,6 +2943,45 @@ impl Machine<'_> {
                     }
                     return Ok(answered);
                 }
+                // Slice 33 intercepts: `coroutine.resume(co, …)` and a
+                // plain-name wrapped-thread call `w(…)` must write the
+                // updated thread back to the plain-name argument (or
+                // callee), because a thread is an owned value and the
+                // resume log lives on it — the statement-form rule
+                // `setmetatable`/`rawset` already use. Any other
+                // argument shape keeps copy semantics (see notes.md).
+                if callee == "coroutine.resume" && self.resolved_callee(callee).is_none() {
+                    let thread = self.thread_argument(callee, &arguments)?;
+                    let (answered, updated) =
+                        self.coroutine_resume(thread, arguments.get(1..).unwrap_or(&[]))?;
+                    if let Some(Expr::Name(name)) = args.first() {
+                        self.assign(name, updated);
+                    }
+                    return Ok(answered);
+                }
+                // The same intercept through a stored builtin value
+                // (`local r = coroutine.resume` then `r(co)`): the
+                // callee resolves to the minted resume builtin.
+                if matches!(
+                    self.resolved_callee(callee),
+                    Some(Value::Builtin(BuiltinFunction::CoroutineResume))
+                ) {
+                    let thread = self.thread_argument("coroutine.resume", &arguments)?;
+                    let (answered, updated) =
+                        self.coroutine_resume(thread, arguments.get(1..).unwrap_or(&[]))?;
+                    if let Some(Expr::Name(name)) = args.first() {
+                        self.assign(name, updated);
+                    }
+                    return Ok(answered);
+                }
+                if !callee.contains('.')
+                    && let Some(Value::Thread(thread)) = self.resolved_callee(callee)
+                    && thread.wrapped
+                {
+                    let (answered, updated) = self.coroutine_wrap_call(thread, &arguments)?;
+                    self.assign(callee, updated);
+                    return Ok(answered);
+                }
                 let answered = self.call_named_multi(callee, &arguments)?;
                 // Slice 26 write-back: tables are values here, so the
                 // `setmetatable` builtin attaches to a copy and answers it;
@@ -2850,6 +3030,30 @@ impl Machine<'_> {
                     }
                     return Ok(answered);
                 }
+                // Slice 33 write-backs, the computed-callee twins of
+                // the named intercepts above: a minted
+                // `coroutine.resume` value called on a plain-name
+                // thread, and a wrapped thread value called by its
+                // plain name, both land the updated thread back.
+                if let Value::Builtin(BuiltinFunction::CoroutineResume) = callee_value {
+                    let thread = self.thread_argument("coroutine.resume", &arguments)?;
+                    let (answered, updated) =
+                        self.coroutine_resume(thread, arguments.get(1..).unwrap_or(&[]))?;
+                    if let Some(Expr::Name(name)) = args.first() {
+                        self.assign(name, updated);
+                    }
+                    return Ok(answered);
+                }
+                if let Value::Thread(thread) = &callee_value
+                    && thread.wrapped
+                {
+                    let (answered, updated) =
+                        self.coroutine_wrap_call(thread.clone(), &arguments)?;
+                    if let Expr::Name(name) = &**callee {
+                        self.assign(name, updated);
+                    }
+                    return Ok(answered);
+                }
                 self.call_value_multi(callee_value, &arguments)
             }
             Expr::Vararg => self.vararg_values(),
@@ -2865,6 +3069,15 @@ impl Machine<'_> {
         match callee {
             Value::Function(function) => self.call_function(&function, arguments),
             Value::Builtin(builtin) => self.call_builtin_multi(builtin, arguments),
+            // A wrapped thread is callable exactly like the function
+            // `coroutine.wrap` answers upstream (slice 33): calling it
+            // resumes, and a body error reraises here. Through this
+            // door (pcall, a metamethod, …) the updated thread value
+            // has no plain-name home to write back to and is dropped,
+            // as a `setmetatable` through pcall keeps copy semantics.
+            Value::Thread(thread) if thread.wrapped => {
+                Ok(self.coroutine_wrap_call(thread.clone(), arguments)?.0)
+            }
             Value::Table(_) => {
                 let metamethod = metamethod_of(&callee, "__call");
                 if metamethod == Value::Nil {
@@ -2951,6 +3164,27 @@ impl Machine<'_> {
             | BuiltinFunction::MathFmod
             | BuiltinFunction::MathRandom
             | BuiltinFunction::MathRandomseed => self.math_builtin_multi(builtin, arguments),
+            // The coroutine library through a minted value (slice 33):
+            // resume's updated thread has no plain-name home on this
+            // door and is dropped, exactly as a table builtin through
+            // pcall drops its write-back. Direct calls are intercepted
+            // in `call_multi` before they reach here.
+            BuiltinFunction::CoroutineCreate => self
+                .coroutine_mint("coroutine.create", arguments, false)
+                .map(|value| vec![value]),
+            BuiltinFunction::CoroutineWrap => self
+                .coroutine_mint("coroutine.wrap", arguments, true)
+                .map(|value| vec![value]),
+            BuiltinFunction::CoroutineResume => {
+                let thread = self.thread_argument("coroutine.resume", arguments)?;
+                self.coroutine_resume(thread, arguments.get(1..).unwrap_or(&[]))
+                    .map(|(answered, _updated)| answered)
+            }
+            BuiltinFunction::CoroutineYield => self.coroutine_yield_value(arguments),
+            BuiltinFunction::CoroutineStatus => {
+                self.coroutine_status_value("coroutine.status", arguments)
+            }
+            BuiltinFunction::CoroutineRunning => Ok(self.coroutine_running_value()),
         }
     }
 
@@ -3472,6 +3706,9 @@ impl Machine<'_> {
                     {
                         Some(value.clone())
                     }
+                    // A wrapped thread is a function upstream, so it
+                    // can drive the sort as a comparator (slice 33).
+                    Some(value @ Value::Thread(thread)) if thread.wrapped => Some(value.clone()),
                     Some(other) => {
                         return Err(self.bad_table_argument(
                             callee,
@@ -4867,6 +5104,10 @@ impl Machine<'_> {
                 // exactly when its `__call` metamethod makes it so (slice
                 // 26), through the same door as a computed callee.
                 Value::Table(_) => self.call_value_multi(value.clone(), arguments),
+                // A thread reached by name is callable exactly when
+                // `coroutine.wrap` made it so (slice 33), through the
+                // same door as a computed callee.
+                Value::Thread(_) => self.call_value_multi(value.clone(), arguments),
                 // A dotted callee that resolved to nil may have an absent
                 // intermediate field an `__index` metamethod answers
                 // (`t.m(...)`): walk the path again, this time consulting
@@ -5093,7 +5334,11 @@ impl Machine<'_> {
             if line.len() > MAX_STRING_BYTES {
                 return Err(self.string_too_long().into());
             }
-            self.terminal.write_line(&line);
+            // Slice 33: a print in a prefix segment already reached the
+            // terminal when the segment ran live; replay suppresses it.
+            if !self.coroutine_prefix_active() {
+                self.terminal.write_line(&line);
+            }
             return Ok(vec![Value::Nil]);
         }
         if callee == "tostring" {
@@ -5202,11 +5447,31 @@ impl Machine<'_> {
             // before it is reached (see `call_named_multi`).
             return self.call_builtin_multi(builtin, arguments);
         }
+        if callee == "coroutine.resume" {
+            // The named fallback (slice 33): direct calls are intercepted
+            // in `call_multi` for their write-back before they reach
+            // here; this door keeps the same answers without one. A
+            // program-defined `coroutine` shadows this before it is
+            // reached (see `call_named_multi`).
+            let thread = self.thread_argument(callee, arguments)?;
+            return self
+                .coroutine_resume(thread, arguments.get(1..).unwrap_or(&[]))
+                .map(|(answered, _updated)| answered);
+        }
+        if let Some(field) = callee.strip_prefix("coroutine.")
+            && let Some(builtin) = coroutine_builtin_of(field)
+        {
+            // The coroutine library by name (slice 33): the same door a
+            // minted builtin value takes, so the named call and the
+            // value call can never disagree.
+            return self.call_builtin_multi(builtin, arguments);
+        }
         if callee == "os.sleep" || callee == "sleep" {
             // `os.sleep(t?)` and the bios global `sleep` (slice 31): bios
             // starts a timer and pulls `timer` until its id answers. The
             // timed-wait door answers from the queue here and suspends with
             // the wake timer otherwise, so replay re-derives the same sleep.
+            self.forbid_coroutine_prefix_effect(callee)?;
             let seconds = self
                 .optional_number_argument(callee, arguments, 0)?
                 .unwrap_or(0.0);
@@ -5232,10 +5497,12 @@ impl Machine<'_> {
             };
         }
         if callee == "os.shutdown" {
+            self.forbid_coroutine_prefix_effect(callee)?;
             self.world.shutdown_computer();
             return Err(Abort::Halt);
         }
         if callee == "os.reboot" {
+            self.forbid_coroutine_prefix_effect(callee)?;
             self.world.reboot_computer();
             return Err(Abort::Halt);
         }
@@ -5303,6 +5570,7 @@ impl Machine<'_> {
                     }),
                 };
             };
+            self.forbid_coroutine_prefix_effect(callee)?;
             let timer_id = self
                 .world
                 .start_timer(timeout)
@@ -5350,6 +5618,7 @@ impl Machine<'_> {
             if !ids.is_empty() || timeout.is_none() {
                 return Ok(vec![answer(ids)]);
             }
+            self.forbid_coroutine_prefix_effect(callee)?;
             let timer_id = self
                 .world
                 .start_timer(timeout.expect("a timed lookup"))
@@ -5407,6 +5676,10 @@ impl Machine<'_> {
             Some(value @ (Value::Function(_) | Value::Builtin(_) | Value::Table(_))) => {
                 value.clone()
             }
+            // A wrapped thread is the function `coroutine.wrap` answers
+            // upstream (slice 33), so pcall calls it like one; a plain
+            // thread falls to the attempt-to-call answer below.
+            Some(value @ Value::Thread(thread)) if thread.wrapped => value.clone(),
             _ => {
                 let other = arguments.first().cloned().unwrap_or(Value::Nil);
                 return Ok(vec![
@@ -5425,7 +5698,331 @@ impl Machine<'_> {
                 Value::Bool(false),
                 Value::Str(error.message().to_owned()),
             ]),
-            Err(aborted @ Abort::Suspend { .. } | aborted @ Abort::Halt) => Err(aborted),
+            Err(
+                aborted @ Abort::Suspend { .. } | aborted @ Abort::Halt | aborted @ Abort::Yield(_),
+            ) => Err(aborted),
+        }
+    }
+
+    // ---------------------------------------------------------- coroutines
+    //
+    // A thread is a resume log replayed inside one pass (slice 33, see
+    // the probe): resume *k* restores the first-resume snapshot, then
+    // re-executes the body — prefix yields answer their logged resume
+    // arguments at once (prints suppressed, world effects refused),
+    // the *k*-th yield ends the resume through [`Abort::Yield`], and a
+    // body error answers `false` plus its message, as upstream.
+
+    /// Whether any live resume is replaying a prefix segment: segment
+    /// writes are being re-derived from the snapshot, so effects that
+    /// would repeat against the world (or the terminal) must not run.
+    fn coroutine_prefix_active(&self) -> bool {
+        self.coroutine_stack
+            .iter()
+            .any(|exec| exec.seen + 1 < exec.target)
+    }
+
+    /// Refuses a world-mutating builtin while a prefix segment replays
+    /// (`blocked(coroutine-prefix-effect)`): the segment already ran
+    /// live once in this pass, and running it against the world again
+    /// would double timers, sends and labels.
+    fn forbid_coroutine_prefix_effect(&self, callee: &str) -> Result<(), LuaError> {
+        if self.coroutine_prefix_active() {
+            return Err(LuaError::runtime(
+                self.line,
+                format!("{callee} is blocked(coroutine-prefix-effect)"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The main-thread sentinel `coroutine.running()` answers in the
+    /// main chunk: id 0, no body, never dead.
+    fn main_thread_value() -> Value {
+        Value::Thread(Box::new(LuaThread {
+            id: 0,
+            function: None,
+            wrapped: false,
+            dead: false,
+            resume_log: Vec::new(),
+            start: None,
+        }))
+    }
+
+    /// The thread argument of `coroutine.resume`/`status`, with the
+    /// measured bad-argument wording: a wrapped thread reads as the
+    /// function it is upstream (`got function`).
+    fn thread_argument(&self, callee: &str, arguments: &[Value]) -> FlowResult<Box<LuaThread>> {
+        match arguments.first() {
+            Some(Value::Thread(thread)) if !thread.wrapped => Ok(thread.clone()),
+            Some(other) => Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "bad argument #1 to '{callee}' (thread expected, got {})",
+                    other.type_name()
+                ),
+            )
+            .into()),
+            None => Err(LuaError::runtime(
+                self.line,
+                format!("bad argument #1 to '{callee}' (thread expected, got no value)"),
+            )
+            .into()),
+        }
+    }
+
+    /// The body argument of `coroutine.create`/`wrap`: a function value,
+    /// with the measured bad-argument wording. A builtin value has no
+    /// body AST to re-execute and is refused by its own symbol.
+    fn coroutine_body_argument(
+        &self,
+        callee: &str,
+        arguments: &[Value],
+    ) -> FlowResult<LuaFunction> {
+        match arguments.first() {
+            Some(Value::Function(function)) => Ok((**function).clone()),
+            Some(Value::Builtin(_)) => Err(LuaError::runtime(
+                self.line,
+                format!("{callee} of a builtin function is blocked(coroutine-builtin-body)"),
+            )
+            .into()),
+            Some(other) => Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "bad argument #1 to '{callee}' (function expected, got {})",
+                    other.type_name()
+                ),
+            )
+            .into()),
+            None => Err(LuaError::runtime(
+                self.line,
+                format!("bad argument #1 to '{callee}' (function expected, got no value)"),
+            )
+            .into()),
+        }
+    }
+
+    /// Mints a thread value (`coroutine.create`, or `wrap` when
+    /// `wrapped`): suspended, empty log, no snapshot yet.
+    fn coroutine_mint(
+        &mut self,
+        callee: &str,
+        arguments: &[Value],
+        wrapped: bool,
+    ) -> FlowResult<Value> {
+        let function = self.coroutine_body_argument(callee, arguments)?;
+        let id = self.next_thread_id;
+        self.next_thread_id = self.next_thread_id.saturating_add(1);
+        Ok(Value::Thread(Box::new(LuaThread {
+            id,
+            function: Some(function),
+            wrapped,
+            dead: false,
+            resume_log: Vec::new(),
+            start: None,
+        })))
+    }
+
+    /// The first-resume snapshot: captured-frame contents plus the
+    /// per-pass generator, cursor and id counters.
+    fn coroutine_snapshot(&self, function: &LuaFunction) -> LuaThreadStart {
+        LuaThreadStart {
+            frames: function
+                .captured
+                .iter()
+                .map(|frame| frame.borrow().clone())
+                .collect(),
+            rng_state: self.rng_state,
+            cursor: self.cursor,
+            next_function_id: self.next_function_id,
+            next_thread_id: self.next_thread_id,
+        }
+    }
+
+    /// Rolls the captured frames and per-pass counters back to a
+    /// thread's first-resume snapshot, so its prefix segments
+    /// re-derive identically.
+    fn coroutine_restore(&mut self, function: &LuaFunction, start: &LuaThreadStart) {
+        for (frame, contents) in function.captured.iter().zip(&start.frames) {
+            *frame.borrow_mut() = contents.clone();
+        }
+        self.rng_state = start.rng_state;
+        self.cursor = start.cursor;
+        self.next_function_id = start.next_function_id;
+        self.next_thread_id = start.next_thread_id;
+    }
+
+    /// `coroutine.resume(thread, ...)`: answers `(true, yields...)`,
+    /// `(true, returns...)` at the body's end, or `(false, message)`
+    /// for a dead/running thread or a body error — plus the updated
+    /// thread value, which the direct doors write back to a plain-name
+    /// argument so the log survives to the next resume. A host
+    /// suspension in the live segment propagates for whole-pass replay;
+    /// one escaping a prefix segment is refused
+    /// (`blocked(coroutine-host-suspend)`).
+    fn coroutine_resume(
+        &mut self,
+        mut thread: Box<LuaThread>,
+        arguments: &[Value],
+    ) -> FlowResult<(Vec<Value>, Value)> {
+        let refused = |thread: Box<LuaThread>, message: &str| {
+            (
+                vec![Value::Bool(false), Value::Str(message.to_owned())],
+                Value::Thread(thread),
+            )
+        };
+        // The main sentinel and a dead or running thread answer false
+        // without running, as upstream.
+        if thread.id == 0 {
+            return Ok(refused(thread, "cannot resume non-suspended coroutine"));
+        }
+        if thread.dead {
+            return Ok(refused(thread, "cannot resume dead coroutine"));
+        }
+        if self
+            .coroutine_stack
+            .iter()
+            .any(|exec| exec.thread_id == thread.id)
+        {
+            return Ok(refused(thread, "cannot resume non-suspended coroutine"));
+        }
+        thread.resume_log.push(arguments.to_vec());
+        let target = thread.resume_log.len();
+        let function = thread
+            .function
+            .clone()
+            .expect("a non-main thread carries its body");
+        if target == 1 {
+            thread.start = Some(self.coroutine_snapshot(&function));
+        } else if let Some(start) = &thread.start {
+            self.coroutine_restore(&function, start);
+        }
+        let params = thread.resume_log[0].clone();
+        self.coroutine_stack.push(LuaThreadExec {
+            thread_id: thread.id,
+            target,
+            seen: 0,
+            thread_value: Value::Thread(thread.clone()),
+        });
+        let result = self.call_function(&function, &params);
+        let exec = self
+            .coroutine_stack
+            .pop()
+            .expect("the exec entry pushed above");
+        let was_prefix = exec.seen + 1 < exec.target;
+        match result {
+            Ok(values) => {
+                thread.dead = true;
+                let mut answered = vec![Value::Bool(true)];
+                answered.extend(values);
+                Ok((answered, Value::Thread(thread)))
+            }
+            Err(Abort::Yield(values)) => {
+                let mut answered = vec![Value::Bool(true)];
+                answered.extend(values);
+                Ok((answered, Value::Thread(thread)))
+            }
+            Err(Abort::Error(error)) => {
+                thread.dead = true;
+                Ok((
+                    vec![Value::Bool(false), Value::Str(error.message().to_owned())],
+                    Value::Thread(thread),
+                ))
+            }
+            Err(aborted @ Abort::Suspend { .. } | aborted @ Abort::Halt) => {
+                if was_prefix {
+                    Err(LuaError::runtime(
+                        self.line,
+                        "coroutine prefix replay cannot suspend \
+                         (blocked(coroutine-host-suspend))",
+                    )
+                    .into())
+                } else {
+                    Err(aborted)
+                }
+            }
+        }
+    }
+
+    /// A wrapped thread's call: resumes exactly like
+    /// `coroutine.resume`, but a body error (or a dead call) reraises
+    /// at the call site instead of answering `false`, as upstream.
+    fn coroutine_wrap_call(
+        &mut self,
+        thread: Box<LuaThread>,
+        arguments: &[Value],
+    ) -> FlowResult<(Vec<Value>, Value)> {
+        let (answers, updated) = self.coroutine_resume(thread, arguments)?;
+        match answers.first() {
+            Some(Value::Bool(true)) => Ok((answers.into_iter().skip(1).collect(), updated)),
+            _ => {
+                let message = match answers.get(1) {
+                    Some(Value::Str(message)) => message.clone(),
+                    _ => "cannot resume dead coroutine".to_owned(),
+                };
+                Err(LuaError::runtime(self.line, message).into())
+            }
+        }
+    }
+
+    /// `coroutine.yield(...)`: inside a thread, a prefix yield answers
+    /// its logged resume arguments and the target yield ends the
+    /// resume (`Abort::Yield`); outside any thread it is refused with
+    /// upstream's wording.
+    fn coroutine_yield_value(&mut self, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        let Some(exec) = self.coroutine_stack.last_mut() else {
+            return Err(
+                LuaError::runtime(self.line, "attempt to yield from outside a coroutine").into(),
+            );
+        };
+        exec.seen += 1;
+        if exec.seen < exec.target {
+            let Value::Thread(thread) = &exec.thread_value else {
+                unreachable!("exec entries carry their thread value");
+            };
+            return Ok(thread
+                .resume_log
+                .get(exec.seen)
+                .cloned()
+                .unwrap_or_default());
+        }
+        Err(Abort::Yield(arguments.to_vec()))
+    }
+
+    /// `coroutine.status(thread)`: running for the innermost exec,
+    /// normal for a thread waiting on a nested resume, dead after the
+    /// body ended, suspended otherwise; the main thread is running
+    /// from main and normal while a thread runs.
+    fn coroutine_status_value(&self, callee: &str, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        let thread = self.thread_argument(callee, arguments)?;
+        let name = if thread.id == 0 {
+            if self.coroutine_stack.is_empty() {
+                "running"
+            } else {
+                "normal"
+            }
+        } else if matches!(self.coroutine_stack.last(), Some(exec) if exec.thread_id == thread.id) {
+            "running"
+        } else if self
+            .coroutine_stack
+            .iter()
+            .any(|exec| exec.thread_id == thread.id)
+        {
+            "normal"
+        } else if thread.dead {
+            "dead"
+        } else {
+            "suspended"
+        };
+        Ok(vec![Value::Str(name.to_owned())])
+    }
+
+    /// `coroutine.running()`: the innermost thread plus `false`, or
+    /// the main-thread sentinel plus `true` in the main chunk.
+    fn coroutine_running_value(&self) -> Vec<Value> {
+        match self.coroutine_stack.last() {
+            Some(exec) => vec![exec.thread_value.clone(), Value::Bool(false)],
+            None => vec![Self::main_thread_value(), Value::Bool(true)],
         }
     }
 
@@ -5468,10 +6065,15 @@ impl Machine<'_> {
                         .map_or(Value::Nil, |names| {
                             Value::array(names.into_iter().map(Value::Str).collect())
                         })),
-                    _ => self
-                        .world
-                        .peripheral_call(&side, &method, arguments.get(2..).unwrap_or(&[]))
-                        .map_err(|message| LuaError::runtime(self.line, message)),
+                    _ => {
+                        // Slice 33: a peripheral method call is a world
+                        // effect; the wrapper's own getType/getNames
+                        // reads above stay pure in a prefix replay.
+                        self.forbid_coroutine_prefix_effect(callee)?;
+                        self.world
+                            .peripheral_call(&side, &method, arguments.get(2..).unwrap_or(&[]))
+                            .map_err(|message| LuaError::runtime(self.line, message))
+                    }
                 }
             }
             "os.version" => Ok(Value::Str("CraftOS 1.9".to_owned())),
@@ -5482,6 +6084,7 @@ impl Machine<'_> {
                 Ok(self.world.computer_label().map_or(Value::Nil, Value::Str))
             }
             "os.setComputerLabel" => {
+                self.forbid_coroutine_prefix_effect(callee)?;
                 let label = self.optional_text_argument(callee, arguments, 0)?;
                 self.world.set_computer_label(label);
                 Ok(Value::Nil)
@@ -5500,6 +6103,7 @@ impl Machine<'_> {
                 }))
             }
             "os.queueEvent" => {
+                self.forbid_coroutine_prefix_effect(callee)?;
                 let name = self.text_argument(callee, arguments, 0)?;
                 let args: Vec<Value> = arguments.get(1..).unwrap_or(&[]).to_vec();
                 if args.iter().any(contains_function) {
@@ -5514,6 +6118,7 @@ impl Machine<'_> {
                 Ok(Value::Nil)
             }
             "os.startTimer" => {
+                self.forbid_coroutine_prefix_effect(callee)?;
                 let seconds = self.number_argument(callee, arguments, 0)?;
                 let id = self
                     .world
@@ -5522,11 +6127,13 @@ impl Machine<'_> {
                 Ok(Value::Number(id as f64))
             }
             "os.cancelTimer" => {
+                self.forbid_coroutine_prefix_effect(callee)?;
                 let id = self.number_argument(callee, arguments, 0)?;
                 #[allow(clippy::cast_possible_truncation)]
                 Ok(Value::Bool(self.world.cancel_timer(id as i64)))
             }
             "os.setAlarm" => {
+                self.forbid_coroutine_prefix_effect(callee)?;
                 let time = self.number_argument(callee, arguments, 0)?;
                 let id = self
                     .world
@@ -5535,11 +6142,13 @@ impl Machine<'_> {
                 Ok(Value::Number(id as f64))
             }
             "os.cancelAlarm" => {
+                self.forbid_coroutine_prefix_effect(callee)?;
                 let id = self.number_argument(callee, arguments, 0)?;
                 #[allow(clippy::cast_possible_truncation)]
                 Ok(Value::Bool(self.world.cancel_alarm(id as i64)))
             }
             "rednet.open" => {
+                self.forbid_coroutine_prefix_effect(callee)?;
                 let side = self.text_argument(callee, arguments, 0)?;
                 self.world
                     .rednet_open(&side)
@@ -5547,6 +6156,7 @@ impl Machine<'_> {
                 Ok(Value::Nil)
             }
             "rednet.close" => {
+                self.forbid_coroutine_prefix_effect(callee)?;
                 let side = self.optional_text_argument(callee, arguments, 0)?;
                 self.world
                     .rednet_close(side.as_deref())
@@ -5558,6 +6168,7 @@ impl Machine<'_> {
                 Ok(Value::Bool(self.world.rednet_is_open(side.as_deref())))
             }
             "rednet.send" => {
+                self.forbid_coroutine_prefix_effect(callee)?;
                 let recipient = self.number_argument(callee, arguments, 0)?;
                 let message = arguments.get(1).cloned().unwrap_or(Value::Nil);
                 if contains_function(&message) {
@@ -5574,6 +6185,7 @@ impl Machine<'_> {
                 )))
             }
             "rednet.broadcast" => {
+                self.forbid_coroutine_prefix_effect(callee)?;
                 let message = arguments.first().cloned().unwrap_or(Value::Nil);
                 if contains_function(&message) {
                     return Err(LuaError::runtime(
@@ -5590,6 +6202,7 @@ impl Machine<'_> {
                 Ok(Value::Nil)
             }
             "rednet.host" => {
+                self.forbid_coroutine_prefix_effect(callee)?;
                 let protocol = self.text_argument(callee, arguments, 0)?;
                 let hostname = self.text_argument(callee, arguments, 1)?;
                 self.world
@@ -5598,6 +6211,7 @@ impl Machine<'_> {
                 Ok(Value::Nil)
             }
             "rednet.unhost" => {
+                self.forbid_coroutine_prefix_effect(callee)?;
                 let protocol = self.text_argument(callee, arguments, 0)?;
                 self.world.rednet_unhost(&protocol);
                 Ok(Value::Nil)
@@ -5906,6 +6520,22 @@ impl Machine<'_> {
                                     _ => Value::Nil,
                                 }
                             }
+                        }
+                        _ => Value::Nil,
+                    });
+                }
+                // The same minting read for the undefined global
+                // `coroutine` (slice 33): a known field mints its
+                // builtin value, an unknown field answers nil, and a
+                // defined `coroutine` shadows the library exactly as
+                // `string`/`table`/`math` do. The bare name stays nil.
+                if let Expr::Name(root) = &**base
+                    && root == "coroutine"
+                    && !self.is_defined("coroutine")
+                {
+                    return Ok(match &key {
+                        Value::Str(field) => {
+                            coroutine_builtin_of(field).map_or(Value::Nil, Value::Builtin)
                         }
                         _ => Value::Nil,
                     });
@@ -6243,6 +6873,8 @@ fn equal(left: &Value, right: &Value) -> bool {
         // Identity, as upstream: a copy of one closure compares equal.
         (Value::Function(left), Value::Function(right)) => left == right,
         (Value::Builtin(left), Value::Builtin(right)) => left == right,
+        // Identity likewise: a copy of one thread compares equal.
+        (Value::Thread(left), Value::Thread(right)) => left == right,
         _ => false,
     }
 }
@@ -10183,6 +10815,261 @@ mod tests {
         let error = err("local math = nil print(math.floor(3.7))");
         assert!(
             matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to call a nil value")),
+            "unexpected error: {error}"
+        );
+    }
+
+    // ------------------------------------------------------------- coroutines
+
+    #[test]
+    fn coroutine_first_resume_answers_true_plus_the_yielded_value() {
+        // The probe-pinned first element: resume prints exactly true<TAB>42.
+        assert_eq!(
+            out(
+                "local co = coroutine.create(function() coroutine.yield(42) end) local ok, v = coroutine.resume(co) print(ok, v) print(coroutine.status(co))"
+            ),
+            ["true\t42", "suspended"]
+        );
+        assert_eq!(
+            out(
+                "print(tostring(coroutine.create(function() end))) print(coroutine.status(coroutine.create(function() end)))"
+            ),
+            ["thread", "suspended"]
+        );
+    }
+
+    #[test]
+    fn coroutine_generator_yields_in_sequence_then_returns() {
+        assert_eq!(
+            out(
+                "local co = coroutine.create(function() for i = 1, 3 do coroutine.yield(i) end return \"done\" end) print(coroutine.resume(co)) print(coroutine.resume(co)) print(coroutine.resume(co)) print(coroutine.resume(co)) print(coroutine.status(co))"
+            ),
+            ["true\t1", "true\t2", "true\t3", "true\tdone", "dead"]
+        );
+    }
+
+    #[test]
+    fn coroutine_resume_arguments_become_yield_results() {
+        assert_eq!(
+            out(
+                "local co = coroutine.create(function(a, b) local x = coroutine.yield(a + b) local y = coroutine.yield(x * 10) return y + 1 end) print(coroutine.resume(co, 3, 4)) print(coroutine.resume(co, 5)) print(coroutine.resume(co, 100))"
+            ),
+            ["true\t7", "true\t50", "true\t101"]
+        );
+        // A resume with no values binds the yield result to nil.
+        assert_eq!(
+            out(
+                "local co = coroutine.create(function() local v = coroutine.yield(\"ready\") return v end) print(coroutine.resume(co)) print(coroutine.resume(co))"
+            ),
+            ["true\tready", "true\tnil"]
+        );
+    }
+
+    #[test]
+    fn coroutine_multiple_yield_and_return_values_expand() {
+        assert_eq!(
+            out(
+                "local co = coroutine.create(function() coroutine.yield(\"a\", \"b\") return 1, 2, 3 end) print(coroutine.resume(co)) print(coroutine.resume(co))"
+            ),
+            ["true\ta\tb", "true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn coroutine_body_error_answers_false_plus_message_and_dies() {
+        assert_eq!(
+            out(
+                "local co = coroutine.create(function() error(\"boom\") end) print(coroutine.resume(co)) print(coroutine.status(co)) print(coroutine.resume(co))"
+            ),
+            ["false\tboom", "dead", "false\tcannot resume dead coroutine"]
+        );
+    }
+
+    #[test]
+    fn coroutine_self_resume_answers_false_and_execution_continues() {
+        assert_eq!(
+            out(
+                "local co = coroutine.create(function() local ok, m = coroutine.resume(co) print(ok, m) coroutine.yield(\"after\") end) print(coroutine.resume(co))"
+            ),
+            [
+                "false\tcannot resume non-suspended coroutine",
+                "true\tafter"
+            ]
+        );
+    }
+
+    #[test]
+    fn coroutine_yield_outside_a_coroutine_is_refused() {
+        let mut terminal = Terminal::new(51, 19);
+        let error = run("coroutine.yield(42)", &mut terminal)
+            .expect_err("a yield in the main chunk is refused");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "attempt to yield from outside a coroutine"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn coroutine_status_names_running_and_normal_when_nested() {
+        assert_eq!(
+            out(
+                "local outer, inner inner = coroutine.create(function() print(coroutine.status(outer), coroutine.status(inner)) coroutine.yield(\"iy\") end) outer = coroutine.create(function() local ok, v = coroutine.resume(inner) print(ok, v) print(coroutine.status(inner)) end) print(coroutine.resume(outer))"
+            ),
+            ["normal\trunning", "true\tiy", "suspended", "true"]
+        );
+        assert_eq!(
+            out(
+                "local co = coroutine.create(function() print(coroutine.status(co)) end) print(coroutine.resume(co))"
+            ),
+            ["running", "true"]
+        );
+    }
+
+    #[test]
+    fn coroutine_wrap_yields_returns_and_reraises_errors() {
+        assert_eq!(
+            out(
+                "local w = coroutine.wrap(function(a) local x = coroutine.yield(a + 1) return x * 2 end) print(w(10)) print(w(21))"
+            ),
+            ["11", "42"]
+        );
+        // A body error reraises at the wrap call site.
+        assert_eq!(
+            out(
+                "local w = coroutine.wrap(function() error(\"wboom\") end) local ok, e = pcall(w) print(ok, e)"
+            ),
+            ["false\twboom"]
+        );
+        // A dead wrap raises cannot resume dead coroutine at the call site.
+        assert_eq!(
+            out(
+                "local w = coroutine.wrap(function() return 9 end) print(w()) local ok, e = pcall(w) print(ok, e)"
+            ),
+            ["9", "false\tcannot resume dead coroutine"]
+        );
+        assert_eq!(
+            out("print(tostring(coroutine.wrap(function() end)))"),
+            ["function"]
+        );
+    }
+
+    #[test]
+    fn coroutine_upvalue_counter_generator_replays_exactly() {
+        assert_eq!(
+            out(
+                "local n = 0 local co = coroutine.create(function() n = n + 1 coroutine.yield(n) n = n + 1 coroutine.yield(n) return n end) print(coroutine.resume(co)) print(coroutine.resume(co)) print(coroutine.resume(co)) print(n)"
+            ),
+            ["true\t1", "true\t2", "true\t2", "2"]
+        );
+    }
+
+    #[test]
+    fn coroutine_prefix_prints_never_repeat() {
+        assert_eq!(
+            out(
+                "local co = coroutine.create(function() print(\"A\") coroutine.yield(1) print(\"B\") coroutine.yield(2) print(\"C\") end) coroutine.resume(co) coroutine.resume(co) coroutine.resume(co)"
+            ),
+            ["A", "B", "C"]
+        );
+    }
+
+    #[test]
+    fn coroutine_body_suspends_on_pull_event_and_replays() {
+        let program = "local co = coroutine.create(function() coroutine.yield(\"ready\") local e, c = os.pullEvent(\"modem_message\") return c end) print(coroutine.resume(co)) print(coroutine.resume(co))";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert_eq!(lines, ["true\tready"]);
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\tready", "true\t65536"]);
+    }
+
+    #[test]
+    fn coroutine_prefix_world_effect_is_blocked() {
+        // The label set runs live in the first segment; replaying it
+        // as a prefix refuses, and the refusal is the body error the
+        // second resume answers (the thread dies).
+        let mut terminal = Terminal::new(200, 19);
+        run(
+            "local co = coroutine.create(function() os.setComputerLabel(\"x\") coroutine.yield(1) coroutine.yield(2) end) print(coroutine.resume(co)) print(coroutine.resume(co)) print(coroutine.status(co))",
+            &mut terminal,
+        )
+        .expect("the blocked effect is answered, not raised past resume");
+        assert_eq!(
+            terminal.lines(),
+            [
+                "true\t1",
+                "false\tos.setComputerLabel is blocked(coroutine-prefix-effect)",
+                "dead"
+            ]
+        );
+    }
+
+    #[test]
+    fn coroutine_bad_arguments_use_the_measured_wordings() {
+        // Wide terminal: the measured wordings exceed 51 columns.
+        let mut terminal = Terminal::new(200, 19);
+        run(
+            "local ok, e = pcall(function() return coroutine.create(42) end) print(ok, e) local ok2, e2 = pcall(function() return coroutine.resume(42) end) print(ok2, e2) local ok3, e3 = pcall(function() return coroutine.status() end) print(ok3, e3) local ok4, e4 = pcall(function() return coroutine.create() end) print(ok4, e4)",
+            &mut terminal,
+        )
+        .expect("the bad arguments are caught by pcall");
+        assert_eq!(
+            terminal.lines(),
+            [
+                "false\tbad argument #1 to 'coroutine.create' (function expected, got number)",
+                "false\tbad argument #1 to 'coroutine.resume' (thread expected, got number)",
+                "false\tbad argument #1 to 'coroutine.status' (thread expected, got no value)",
+                "false\tbad argument #1 to 'coroutine.create' (function expected, got no value)"
+            ]
+        );
+    }
+
+    #[test]
+    fn coroutine_running_names_itself_and_the_main_thread() {
+        assert_eq!(
+            out("local t, m = coroutine.running() print(tostring(t), m)"),
+            ["thread\ttrue"]
+        );
+        assert_eq!(
+            out(
+                "local co = coroutine.create(function() local t, m = coroutine.running() print(t == co, m) end) coroutine.resume(co)"
+            ),
+            ["true\tfalse"]
+        );
+    }
+
+    #[test]
+    fn coroutine_resume_through_a_builtin_value_writes_back() {
+        assert_eq!(
+            out(
+                "local r = coroutine.resume local co = coroutine.create(function() for i = 1, 2 do coroutine.yield(i) end end) print(r(co)) print(r(co)) print(r(co))"
+            ),
+            ["true\t1", "true\t2", "true"]
+        );
+    }
+
+    #[test]
+    fn a_coroutine_cannot_be_sent_over_rednet() {
+        let mut terminal = Terminal::new(51, 19);
+        let error = run_with(
+            "rednet.send(9, coroutine.create(function() end))",
+            &mut terminal,
+            &mut RednetStub::default(),
+        )
+        .expect_err("a thread cannot cross the snapshot boundary");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("function")),
             "unexpected error: {error}"
         );
     }

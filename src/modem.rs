@@ -179,14 +179,7 @@ fn channel_argument(method: &str, arguments: &[LuaValue]) -> Result<f64, String>
         Some(LuaValue::Number(number)) => Ok(*number),
         Some(other) => Err(format!(
             "bad argument #1 to '{method}' (number expected, got {})",
-            match other {
-                LuaValue::Nil => "nil",
-                LuaValue::Bool(_) => "boolean",
-                LuaValue::Str(_) => "string",
-                LuaValue::Number(_) => "number",
-                LuaValue::Table(_) => "table",
-                LuaValue::Function(_) | LuaValue::Builtin(_) => "function",
-            }
+            other.type_name()
         )),
         None => Err(format!(
             "bad argument #1 to '{method}' (number expected, got no value)"

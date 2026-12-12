@@ -508,7 +508,9 @@ fn encode_value(value: &runtime::LuaValue) -> Compound {
         // A minted builtin iterator value (`pairs`/`ipairs`) is a
         // function for this purpose and encodes the same way; it is
         // re-minted by replay, never carried in a snapshot.
-        runtime::LuaValue::Function(_) | runtime::LuaValue::Builtin(_) => {
+        runtime::LuaValue::Function(_)
+        | runtime::LuaValue::Builtin(_)
+        | runtime::LuaValue::Thread(_) => {
             arg.insert("t".into(), Tag::String("z".into()));
         }
         runtime::LuaValue::Table(_) => {

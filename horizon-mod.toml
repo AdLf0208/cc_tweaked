@@ -123,8 +123,17 @@ name = "CC: Tweaked"
 # (blocked(no-newindex-intermediate-index)) and a helper-mediated
 # rawset inside a __newindex function is not adopted
 # (blocked(newindex-helper-rawset)).
+# 0.2.32 is coroutines proven mintable under deterministic replay:
+# coroutine.create/resume/yield/wrap/status (and running) ride a
+# resume-log replay — later resumes restore the first-resume snapshot
+# and re-execute the body, prefix yields answering their logged
+# arguments, prints suppressed and world effects during prefix replay
+# blocked(coroutine-prefix-effect); a host suspension escaping a
+# prefix segment is blocked(coroutine-host-suspend), while one inside
+# a live segment replays whole-pass like every other suspension.
+# Patterns stay blocked(pattern-engine).
 # The registry entry, the file name and the release must agree.
-version = "0.2.31"
+version = "0.2.32"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -329,7 +338,14 @@ assignment consults __newindex — a table proxy stores into the proxy,
 a function receives the receiver and its first parameter is adopted
 back so the canonical rawset idiom stores, while a present key always
 stores raw. Assignment intermediates stay raw, and a helper-mediated
-rawset inside a __newindex function is not adopted. Complete CCPL source
+rawset inside a __newindex function is not adopted. At 0.2.32 the Lua subset has coroutines:
+coroutine.create, coroutine.resume, coroutine.yield, coroutine.wrap, coroutine.status and
+coroutine.running ride the whole-pass suspension model as a resume log — a later resume
+restores the thread's first-resume snapshot and re-executes its body, prefix yields answering
+their logged resume arguments while prints stay suppressed and world-mutating calls in a
+prefix segment are blocked(coroutine-prefix-effect); a suspension escaping a prefix segment
+is blocked(coroutine-host-suspend), and the pattern functions stay blocked(pattern-engine).
+Complete CCPL source
 inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as
