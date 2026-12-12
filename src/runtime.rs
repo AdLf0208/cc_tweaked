@@ -291,6 +291,55 @@ impl LuaError {
 /// method list names: upstream's `getType`/`getNames` are the wrapper's.
 pub const PERIPHERAL_BUILTIN: [&str; 2] = ["getType", "getNames"];
 
+/// The six sides `peripheral.find` walks, in upstream's enumeration order:
+/// `ComputerSide`'s ordinal order (bottom, top, back, front, right, left),
+/// the list `rs.getSides()` answers and the ROM `peripheral` library
+/// iterates (slice 37 probe, from the jar's `ComputerSide.class` ordinals
+/// and `RedstoneAPI.getSides()` returning `ComputerSide.NAMES`).
+pub const PERIPHERAL_SIDE_ORDER: [&str; 6] = ["bottom", "top", "back", "front", "right", "left"];
+
+/// Whether a requested peripheral type matches the type a side answers
+/// (slice 37): exact, or equal once either spelling's namespace prefix is
+/// dropped. Upstream types are bare (`"monitor"`); this port namespaces its
+/// answers (`computercraft:monitor`), so both spellings find the same
+/// peripheral while `peripheral.getType` keeps the port's spelling.
+fn peripheral_type_matches(stored: &str, requested: &str) -> bool {
+    stored == requested
+        || stored
+            .split_once(':')
+            .is_some_and(|(_, bare)| bare == requested)
+        || requested
+            .split_once(':')
+            .is_some_and(|(_, bare)| bare == stored)
+}
+
+/// The identity parts of a wrapped peripheral table (slice 37): its
+/// metatable's `name` (when a string), its `types` list in array order and
+/// the `types` table itself — `None` when the value is no wrapped
+/// peripheral, which upstream's table forms refuse with
+/// `bad argument #1 (table is not a peripheral)`.
+fn wrapped_peripheral_parts(value: &Value) -> Option<(Option<String>, Vec<String>, Value)> {
+    let metatable = value.metatable()?;
+    if metatable.get(&Value::Str("__name".to_owned())) != Value::Str("peripheral".to_owned()) {
+        return None;
+    }
+    let types = metatable.get(&Value::Str("types".to_owned()));
+    if !matches!(types, Value::Table(_)) {
+        return None;
+    }
+    let name = match metatable.get(&Value::Str("name".to_owned())) {
+        Value::Str(text) => Some(text),
+        _ => None,
+    };
+    let mut listed = Vec::new();
+    let mut index = 1.0;
+    while let Value::Str(text) = types.get(&Value::Number(index)) {
+        listed.push(text);
+        index += 1.0;
+    }
+    Some((name, listed, types))
+}
+
 /// What a program may reach outside itself: the peripherals of the blocks beside the computer.
 ///
 /// The interpreter is pure — it has no world — so the glue answers these three questions for it,
@@ -5945,6 +5994,170 @@ impl Machine<'_> {
         Err(LuaError::runtime(self.line, "'__index' chain too long; possible loop").into())
     }
 
+    /// The bad-table error the ROM's wrapped-table forms raise (slice 37):
+    /// upstream `error("bad argument #1 (table is not a peripheral)", 2)`.
+    fn bad_peripheral_table(&self) -> LuaError {
+        LuaError::runtime(self.line, "bad argument #1 (table is not a peripheral)")
+    }
+
+    /// `peripheral.getType(string|wrapped)` (slice 37): every type the
+    /// argument answers — one value for this port's single-type
+    /// peripherals (`blocked(peripheral-multi-type)` for more), nil for an
+    /// absent side, the wrapped table's `types` list for a wrapped table.
+    fn peripheral_get_type_values(
+        &mut self,
+        callee: &str,
+        arguments: &[Value],
+    ) -> Result<Vec<Value>, LuaError> {
+        match arguments.first() {
+            Some(Value::Str(side)) => Ok(vec![
+                self.world
+                    .peripheral_type(side)
+                    .map_or(Value::Nil, Value::Str),
+            ]),
+            Some(value @ Value::Table(_)) => {
+                let Some((_, types, _)) = wrapped_peripheral_parts(value) else {
+                    return Err(self.bad_peripheral_table());
+                };
+                Ok(types.into_iter().map(Value::Str).collect())
+            }
+            Some(other) => Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "bad argument #1 to '{callee}' (string or table expected, got {})",
+                    other.type_name()
+                ),
+            )),
+            None => Err(LuaError::runtime(
+                self.line,
+                format!("bad argument #1 to '{callee}' (string or table expected, got no value)"),
+            )),
+        }
+    }
+
+    /// `peripheral.hasType(string|wrapped, type)` (slice 37): a boolean for
+    /// a present side or a wrapped table, nil for an absent side — upstream
+    /// answers nil there, never false.
+    fn peripheral_has_type(
+        &mut self,
+        callee: &str,
+        arguments: &[Value],
+    ) -> Result<Value, LuaError> {
+        match arguments.first() {
+            Some(Value::Str(_) | Value::Table(_)) => {}
+            Some(other) => {
+                return Err(LuaError::runtime(
+                    self.line,
+                    format!(
+                        "bad argument #1 to '{callee}' (string or table expected, got {})",
+                        other.type_name()
+                    ),
+                ));
+            }
+            None => {
+                return Err(LuaError::runtime(
+                    self.line,
+                    format!(
+                        "bad argument #1 to '{callee}' (string or table expected, got no value)"
+                    ),
+                ));
+            }
+        }
+        let wanted = self.text_argument(callee, arguments, 1)?;
+        match arguments.first() {
+            Some(Value::Str(side)) => Ok(match self.world.peripheral_type(side) {
+                Some(stored) => Value::Bool(peripheral_type_matches(&stored, &wanted)),
+                None => Value::Nil,
+            }),
+            Some(value @ Value::Table(_)) => {
+                let Some((_, types, table)) = wrapped_peripheral_parts(value) else {
+                    return Err(self.bad_peripheral_table());
+                };
+                let looked_up = table.get(&Value::Str(wanted.clone())) != Value::Nil;
+                Ok(Value::Bool(
+                    looked_up
+                        || types
+                            .iter()
+                            .any(|stored| peripheral_type_matches(stored, &wanted)),
+                ))
+            }
+            _ => unreachable!("the argument category was checked above"),
+        }
+    }
+
+    /// `peripheral.getName(wrapped)` (slice 37): the side name the wrapped
+    /// table's metatable carries.
+    fn peripheral_get_name(&self, callee: &str, arguments: &[Value]) -> Result<Value, LuaError> {
+        match arguments.first() {
+            Some(value @ Value::Table(_)) => {
+                let Some((Some(name), _, _)) = wrapped_peripheral_parts(value) else {
+                    return Err(self.bad_peripheral_table());
+                };
+                Ok(Value::Str(name))
+            }
+            Some(other) => Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "bad argument #1 to '{callee}' (table expected, got {})",
+                    other.type_name()
+                ),
+            )),
+            None => Err(LuaError::runtime(
+                self.line,
+                format!("bad argument #1 to '{callee}' (table expected, got no value)"),
+            )),
+        }
+    }
+
+    /// `peripheral.find(type [, filter])` (slice 37): every wrapped
+    /// peripheral of the type over the six sides, in
+    /// [`PERIPHERAL_SIDE_ORDER`], keeping only the filter's truthy answers.
+    /// The filter runs through the ordinary call machinery, so a suspension
+    /// inside it replays the whole find identically and its error
+    /// propagates to the caller (a `pcall` there catches it).
+    fn peripheral_find(&mut self, callee: &str, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        let wanted = self.text_argument(callee, arguments, 0)?;
+        let filter = match arguments.get(1) {
+            None | Some(Value::Nil) => None,
+            Some(value @ (Value::Function(_) | Value::Builtin(_))) => Some(value.clone()),
+            Some(value @ Value::Thread(thread)) if thread.wrapped => Some(value.clone()),
+            Some(other) => {
+                return Err(LuaError::runtime(
+                    self.line,
+                    format!(
+                        "bad argument #2 to '{callee}' (function or nil expected, got {})",
+                        other.type_name()
+                    ),
+                )
+                .into());
+            }
+        };
+        let mut results = Vec::new();
+        for side in PERIPHERAL_SIDE_ORDER {
+            let Some(stored) = self.world.peripheral_type(side) else {
+                continue;
+            };
+            if !peripheral_type_matches(&stored, &wanted) {
+                continue;
+            }
+            let wrapped = self.wrap_peripheral(side);
+            if matches!(wrapped, Value::Nil) {
+                continue;
+            }
+            if let Some(filter) = &filter {
+                let answered = self.call_value_multi(
+                    filter.clone(),
+                    &[Value::Str(side.to_owned()), wrapped.clone()],
+                )?;
+                if !answered.first().is_some_and(Value::truthy) {
+                    continue;
+                }
+            }
+            results.push(wrapped);
+        }
+        Ok(results)
+    }
+
     /// `peripheral.wrap(side)` (slice 36): the upstream table of vararg
     /// closures forwarding to `peripheral.call(side, method, ...)`, with
     /// the upstream metatable, or nil when no peripheral is present at
@@ -5986,6 +6199,16 @@ impl Machine<'_> {
                 types.entries.insert(key, Value::Str(text.clone()));
             }
             if let Ok(key) = TableKey::of(&Value::Str(text.clone())) {
+                types.entries.insert(key, Value::Bool(true));
+            }
+            // Slice 37: the bare suffix answers `hasType(wrapped, "monitor")`
+            // beside the port's namespaced spelling, without changing
+            // types[1] (the matching rule the probe pins).
+            if let Some((_, bare)) = text.split_once(':')
+                && !bare.is_empty()
+                && bare != text
+                && let Ok(key) = TableKey::of(&Value::Str(bare.to_owned()))
+            {
                 types.entries.insert(key, Value::Bool(true));
             }
         }
@@ -6457,6 +6680,21 @@ impl Machine<'_> {
                 }),
             };
         }
+        if callee == "peripheral.getType" {
+            // Slice 37: string and wrapped-table forms, every type kept.
+            return Ok(self.peripheral_get_type_values(callee, arguments)?);
+        }
+        if callee == "peripheral.hasType" {
+            return Ok(vec![self.peripheral_has_type(callee, arguments)?]);
+        }
+        if callee == "peripheral.getName" {
+            return Ok(vec![self.peripheral_get_name(callee, arguments)?]);
+        }
+        if callee == "peripheral.find" {
+            // Slice 37: zero or more wrapped tables, expanding in the
+            // last explist slot like upstream's table.unpack.
+            return self.peripheral_find(callee, arguments);
+        }
         if callee == "peripheral.wrap" {
             // Slice 36: the wrapped-peripheral table (or nil absent).
             let side = self.text_argument(callee, arguments, 0)?;
@@ -6478,7 +6716,7 @@ impl Machine<'_> {
                         .peripheral_type(&side)
                         .map_or(Value::Nil, Value::Str),
                 ]),
-                "getNames" => Ok(vec![
+                "getNames" | "getMethods" => Ok(vec![
                     self.world
                         .peripheral_methods(&side)
                         .map_or(Value::Nil, |names| {
@@ -6884,12 +7122,25 @@ impl Machine<'_> {
             // `print` is intercepted in `invoke_multi` (slice 32), where
             // a `__tostring` metamethod can suspend for replay; it never
             // reaches this single-value door.
-            "peripheral.getType" => {
+            "peripheral.getType" => Ok(self
+                .peripheral_get_type_values(callee, arguments)?
+                .into_iter()
+                .next()
+                .unwrap_or(Value::Nil)),
+            "peripheral.hasType" => Ok(self.peripheral_has_type(callee, arguments)?),
+            "peripheral.getName" => self.peripheral_get_name(callee, arguments),
+            "peripheral.isPresent" => {
+                let side = self.text_argument(callee, arguments, 0)?;
+                Ok(Value::Bool(self.world.peripheral_type(&side).is_some()))
+            }
+            "peripheral.getMethods" => {
                 let side = self.text_argument(callee, arguments, 0)?;
                 Ok(self
                     .world
-                    .peripheral_type(&side)
-                    .map_or(Value::Nil, Value::Str))
+                    .peripheral_methods(&side)
+                    .map_or(Value::Nil, |names| {
+                        Value::array(names.into_iter().map(Value::Str).collect())
+                    }))
             }
             "peripheral.getNames" => {
                 let side = self.text_argument(callee, arguments, 0)?;
@@ -6914,7 +7165,7 @@ impl Machine<'_> {
                         .world
                         .peripheral_type(&side)
                         .map_or(Value::Nil, Value::Str)),
-                    "getNames" => Ok(self
+                    "getNames" | "getMethods" => Ok(self
                         .world
                         .peripheral_methods(&side)
                         .map_or(Value::Nil, |names| {
@@ -8896,7 +9147,7 @@ mod tests {
         let error = run_with("peripheral.getType(1)", &mut terminal, &mut Stub::default())
             .expect_err("a number is not a side");
         assert!(
-            matches!(&error, LuaError::Runtime { message, .. } if message.contains("string expected")),
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("string or table expected")),
             "unexpected error: {error}"
         );
     }
@@ -10089,7 +10340,9 @@ mod tests {
         .expect("the program catches the builtin's error");
         assert_eq!(
             terminal.lines(),
-            ["false\tbad argument #1 to 'peripheral.getType' (string expected, got number)"]
+            [
+                "false\tbad argument #1 to 'peripheral.getType' (string or table expected, got number)"
+            ]
         );
     }
 
@@ -12555,6 +12808,202 @@ mod tests {
                 "dead"
             ]
         );
+    }
+
+    /// A world shaped like the phase-AR/AS receiver rig (slice 37): an
+    /// advanced monitor at back, a normal monitor at right and the probe
+    /// harness at left, each monitor over its own slice-35 state.
+    struct TwoMonitorStub {
+        back: crate::monitor::MonitorState,
+        right: crate::monitor::MonitorState,
+    }
+
+    impl TwoMonitorStub {
+        fn fresh() -> Self {
+            Self {
+                back: crate::monitor::MonitorState::new(true),
+                right: crate::monitor::MonitorState::new(false),
+            }
+        }
+    }
+
+    impl World for TwoMonitorStub {
+        fn peripheral_type(&mut self, side: &str) -> Option<String> {
+            match side {
+                "back" | "right" => Some("computercraft:monitor".to_owned()),
+                "left" => Some("computercraft:harness".to_owned()),
+                _ => None,
+            }
+        }
+
+        fn peripheral_methods(&mut self, side: &str) -> Option<Vec<String>> {
+            match side {
+                "back" | "right" => Some(crate::monitor::Monitor::new(false).methods()),
+                "left" => Some(vec!["add".to_owned(), "echo".to_owned()]),
+                _ => None,
+            }
+        }
+
+        fn peripheral_call(
+            &mut self,
+            side: &str,
+            method: &str,
+            arguments: &[LuaValue],
+        ) -> Result<LuaValue, String> {
+            Ok(self
+                .peripheral_call_multi(side, method, arguments)?
+                .into_iter()
+                .next()
+                .unwrap_or(LuaValue::Nil))
+        }
+
+        fn peripheral_call_multi(
+            &mut self,
+            side: &str,
+            method: &str,
+            arguments: &[LuaValue],
+        ) -> Result<Vec<LuaValue>, String> {
+            let state = match side {
+                "back" => Some(&mut self.back),
+                "right" => Some(&mut self.right),
+                _ => None,
+            };
+            if let Some(state) = state {
+                return match state.apply(method, arguments) {
+                    Some(Ok(values)) => Ok(values),
+                    Some(Err(message)) => Err(message),
+                    None => Err(format!(
+                        "attempt to call a nil value (method '{method}' of computercraft:monitor)"
+                    )),
+                };
+            }
+            match (side, method) {
+                ("left", "echo") => Ok(vec![arguments.first().cloned().unwrap_or(LuaValue::Nil)]),
+                ("left", "add") => match (arguments.first(), arguments.get(1)) {
+                    (Some(LuaValue::Number(left)), Some(LuaValue::Number(right))) => {
+                        Ok(vec![LuaValue::Number(left + right)])
+                    }
+                    _ => Err("add expects two numbers".to_owned()),
+                },
+                _ => Ok(vec![LuaValue::Nil]),
+            }
+        }
+    }
+
+    /// Runs `program` on a 200-column terminal, so a refusal keeps its
+    /// exact wording on one line (the slice-33/36 wide-terminal pattern).
+    fn out_wide_with(program: &str, world: &mut dyn World) -> Vec<String> {
+        let mut terminal = Terminal::new(200, 19);
+        let result = run_with(program, &mut terminal, world);
+        assert_eq!(result, Ok(()), "program failed: {program}");
+        terminal.lines().to_vec()
+    }
+
+    #[test]
+    fn peripheral_find_answers_wrapped_monitors_in_side_order() {
+        // Slice 37's pinned first element (the probe): over the six sides
+        // in upstream NAMES order (bottom, top, back, front, right, left)
+        // the back monitor wraps first and the right one second; t[1]
+        // writes to the back monitor. The bare upstream spelling matches
+        // the port's namespaced type, and a find for the harness type
+        // answers the left probe.
+        let mut world = TwoMonitorStub::fresh();
+        let lines = out_with(
+            "local t = {peripheral.find(\"computercraft:monitor\")} print(#t, peripheral.getName(t[1]), peripheral.getName(t[2])) t[1].clear() t[1].setCursorPos(1, 1) t[1].write(\"hi\") print(peripheral.getType(t[1])) local b = {peripheral.find(\"monitor\")} print(#b) local h = {peripheral.find(\"computercraft:harness\")} print(#h, peripheral.getName(h[1]), h[1].echo(\"x\"))",
+            &mut world,
+        );
+        assert_eq!(
+            lines,
+            ["2\tback\tright", "computercraft:monitor", "2", "1\tleft\tx"]
+        );
+        assert_eq!(world.back.lines(), ["hi"]);
+        assert!(
+            world.right.lines().is_empty(),
+            "the right monitor is untouched"
+        );
+    }
+
+    #[test]
+    fn peripheral_find_filter_selects_by_name_and_truthiness() {
+        let mut world = TwoMonitorStub::fresh();
+        let lines = out_with(
+            "local m = peripheral.find(\"computercraft:monitor\", function(name, w) return name == \"right\" end) m.clear() m.setCursorPos(1, 1) m.write(\"hi\") print(peripheral.getType(m)) local z = {peripheral.find(\"computercraft:monitor\", function() return false end)} print(#z)",
+            &mut world,
+        );
+        assert_eq!(lines, ["computercraft:monitor", "0"]);
+        assert_eq!(world.right.lines(), ["hi"]);
+        assert!(
+            world.back.lines().is_empty(),
+            "the filtered-out monitor is untouched"
+        );
+    }
+
+    #[test]
+    fn peripheral_library_side_and_table_forms() {
+        let mut world = TwoMonitorStub::fresh();
+        let lines = out_wide_with(
+            "print(peripheral.isPresent(\"right\"), peripheral.isPresent(\"top\")) local ms = peripheral.getMethods(\"right\") print(#ms, ms[1]) print(peripheral.getMethods(\"top\")) print(peripheral.hasType(\"right\", \"monitor\"), peripheral.hasType(\"right\", \"computercraft:monitor\"), peripheral.hasType(\"top\", \"monitor\")) local w = peripheral.wrap(\"right\") print(peripheral.getType(w), peripheral.hasType(w, \"monitor\"), peripheral.hasType(w, \"speaker\"), peripheral.getName(w)) print(peripheral.call(\"right\", \"getMethods\")[1])",
+            &mut world,
+        );
+        assert_eq!(
+            lines,
+            [
+                "true\tfalse",
+                "17\twrite",
+                "nil",
+                "true\ttrue\tnil",
+                "computercraft:monitor\ttrue\tfalse\tright",
+                "write",
+            ]
+        );
+    }
+
+    #[test]
+    fn peripheral_library_bad_arguments_use_the_shared_wordings() {
+        let cases = [
+            (
+                "peripheral.getMethods(1)",
+                "bad argument #1 to 'peripheral.getMethods' (string expected, got number)",
+            ),
+            (
+                "peripheral.isPresent(1)",
+                "bad argument #1 to 'peripheral.isPresent' (string expected, got number)",
+            ),
+            (
+                "peripheral.hasType(\"right\", 1)",
+                "bad argument #2 to 'peripheral.hasType' (string expected, got number)",
+            ),
+            (
+                "peripheral.hasType(1, \"monitor\")",
+                "bad argument #1 to 'peripheral.hasType' (string or table expected, got number)",
+            ),
+            (
+                "peripheral.getType({})",
+                "bad argument #1 (table is not a peripheral)",
+            ),
+            (
+                "peripheral.getName({})",
+                "bad argument #1 (table is not a peripheral)",
+            ),
+            (
+                "peripheral.getName(\"right\")",
+                "bad argument #1 to 'peripheral.getName' (table expected, got string)",
+            ),
+            (
+                "peripheral.find(1)",
+                "bad argument #1 to 'peripheral.find' (string expected, got number)",
+            ),
+            (
+                "peripheral.find(\"monitor\", 1)",
+                "bad argument #2 to 'peripheral.find' (function or nil expected, got number)",
+            ),
+        ];
+        for (call, message) in cases {
+            let mut world = TwoMonitorStub::fresh();
+            let program = format!("local ok, e = pcall(function() return {call} end) print(ok, e)");
+            let lines = out_wide_with(&program, &mut world);
+            assert_eq!(lines, [format!("false\t{message}")], "{call}");
+        }
     }
 
     #[test]

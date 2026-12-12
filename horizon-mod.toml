@@ -164,8 +164,19 @@ name = "CC: Tweaked"
 # routed print runs bios's write over the target methods. Route state
 # is transient per pass and monitor writes replay exactly once through
 # slice 35's snapshot. term.native stays blocked(term-redirect).
+# 0.2.36 is the rest of the peripheral library: peripheral.find walks
+# the six sides in upstream order and answers wrapped tables (an
+# optional filter function selects by name and wrapped table),
+# peripheral.getMethods answers a side's method list or nil,
+# peripheral.isPresent answers presence, peripheral.hasType answers a
+# side or wrapped table (nil for an absent side), peripheral.getName
+# answers a wrapped table's side, and peripheral.getType reads a
+# wrapped table's types. Both the bare upstream type spelling and this
+# port's namespaced spelling match. Hub remote names stay
+# blocked(peripheral-hub-remote) and multiple types per peripheral
+# stay blocked(peripheral-multi-type).
 # The registry entry, the file name and the release must agree.
-version = "0.2.35"
+version = "0.2.36"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a

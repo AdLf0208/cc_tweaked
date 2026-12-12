@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.35` (coroutines and metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, the math library, floor-modulo `%` and floor division `//`, and the os library surface proven mintable under deterministic replay — `os.version`, `os.pullEventRaw`, `os.queueEvent`, `os.sleep`, the computer label pair, recorded `os.clock` and ingame time/day/epoch reads, `os.shutdown`/`os.reboot`, and the remaining metamethods proven mintable under replay — `__len` with `rawlen`, `__unm`, `__concat`, the comparison metamethods under the shared-metamethod rule, `__tostring` through `tostring`/`print`/`error`, the raw family and `__newindex` in both forms, coroutines
+**Format: the flat SDK package (mod API `0.2`), version `0.2.36` (coroutines and metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, the math library, floor-modulo `%` and floor division `//`, and the os library surface proven mintable under deterministic replay — `os.version`, `os.pullEventRaw`, `os.queueEvent`, `os.sleep`, the computer label pair, recorded `os.clock` and ingame time/day/epoch reads, `os.shutdown`/`os.reboot`, and the remaining metamethods proven mintable under replay — `__len` with `rawlen`, `__unm`, `__concat`, the comparison metamethods under the shared-metamethod rule, `__tostring` through `tostring`/`print`/`error`, the raw family and `__newindex` in both forms, coroutines
 (`create`/`resume`/`yield`/`wrap`/`status`/`running` as a resume-log
 replay), the term library's screen-observable surface (`write` at
 an unclamped cursor, `clear`, `clearLine`, `setCursorPos`/
@@ -11,8 +11,10 @@ an unclamped cursor, `clear`, `clearLine`, `setCursorPos`/
 term surface over per-monitor state (`peripheral.call` `write`,
 `clear`, `clearLine`, `setCursorPos`/`getCursorPos`, `getSize`,
 `scroll`, `isColor`, and the stored text-scale pair, and wrapped
-monitors with `term.redirect`/`term.current` over that state) — in the
-Lua subset).** The retired
+monitors with `term.redirect`/`term.current` over that state, and
+the rest of the peripheral library — `peripheral.find`/
+`getMethods`/`isPresent`/`hasType`/`getName` plus the wrapped-table
+form of `getType` — over the six sides) — in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -189,6 +191,15 @@ bios's write over the target's methods — all transient per pass, so
 monitor writes replay exactly once through slice 35's snapshot;
 `term.native` stays `blocked(term-redirect)`; `runtime.rs` changes
 again;
+`0.2.36` is **slice 37 — the peripheral library remainder** (§"Slice 37"
+below): `peripheral.find` walks the six sides in upstream order answering
+wrapped tables (an optional filter selects by name and wrapped table),
+`peripheral.getMethods` answers a side's method list or nil,
+`peripheral.isPresent` answers presence, `peripheral.hasType` answers a
+side or wrapped table (nil for an absent side), `peripheral.getName`
+answers a wrapped table's side, and `peripheral.getType` reads a wrapped
+table's types; both the bare upstream type spelling and this port's
+namespaced spelling match; `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -316,7 +327,13 @@ One block, one program, one observable:
    `term.redirect` retargeting print and the term functions and
    returning the previous target, `term.current` answering the
    target; `term.native` stays `blocked(term-redirect)`; see
-   slice 36),
+   slice 36), the rest of the peripheral library (0.2.36:
+   `peripheral.find` over the six sides in upstream order with an
+   optional filter, `peripheral.getMethods`/`isPresent`/`hasType` over
+   a side, the wrapped-table forms of `getType`/`hasType`/`getName`,
+   both type spellings matching; hub remotes stay
+   `blocked(peripheral-hub-remote)` and multi-type peripherals stay
+   `blocked(peripheral-multi-type)`, see slice 37),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -499,6 +516,7 @@ tick and in all four commands. The two screenshots are the proof.
 | `print` against the `term` cursor (slice 34) | `print` keeps the append-and-wrap line model and neither reads nor moves the cursor; `term.write` splices at the cursor row of the shared buffer, and the colour/blink/redirect kin are blocked by symbol | bios `print` is Lua driving the real cursor; the terminal carries colour cells and can be redirected |
 | Monitor terminals (slice 35) | each monitor block is its own fixed 16 by 10 terminal at any text scale (the scale is stored and validated but resizes and clears nothing), groups of edge-connected monitors do not merge, and the terminal and scale persist in the saved compound across a reload; two computers writing one monitor interleave by whole-pass commits (last commit wins) | upstream groups connected monitors into one terminal sized by the multiblock-and-scale formula, a scale change resizes and clears it, nothing of it is saved, and writers share the one live terminal |
 | Redirect routing (slice 36) | `term.native` stays `blocked(term-redirect)` (no native-table value exists; `term.current`'s native sentinel fields route like `term.*` while redirected); a missing term method on a redirect target answers the stub wording at dispatch time instead of being installed on the caller's table; a wrapped monitor has no `getTextScale` field (the port's method list omits it, though `peripheral.call` answers it); routed `print` counts chars where bios counts bytes; a wrapped closure calls the program-visible `peripheral.call`, so defining a global `peripheral` shadows it (upstream's closure holds the module table) | upstream installs missing-method stubs on the target at redirect time, `term.native()` answers the Java table at any redirect state, wrap fields include `getTextScale`, and bios `write` measures words in bytes |
+| Peripheral library (slice 37) | `peripheral.getNames(side)` keeps this port's method-list spelling (the ROM no-argument side list stays unminted, `blocked(peripheral-hub-remote)`); a requested type matches by exact spelling or by bare suffix either way, `getType` keeps answering the port's namespaced spelling, and a wrapped table's `types` gains the bare suffix as a lookup key beside `types[1]` | upstream answers bare types, a types list per peripheral (multi-type stays `blocked(peripheral-multi-type)` here), and `getNames()` with no argument lists the present sides |
 | The command computer's recipe | gold ingots around `minecraft:command_block` (26.3 has no `c:` tags) | the same shape with the `c:ingots/gold` tag |
 | Loot | self-drop with `survives_explosion` | the jar's table is gated on `computercraft:block_named` / `has_id` / `player_creative`, three custom conditions 26.3 does not have (recorded gap: a named/ID'd computer keeps its label upstream) |
 | Recipe | stone ×7 + `minecraft:redstone` + `minecraft:glass_pane` | the same shape with `c:dusts/redstone` and `c:glass_panes` (26.3 ships no `c:` tags) |
@@ -580,8 +598,14 @@ recorded above, not by reproducing a broken behaviour.
   `blocked(term-cursor-blink)`, `monitor_touch`/`monitor_resize` have no
   source, and since 0.2.35 `peripheral.wrap` and `term.redirect`/
   `term.current` run over that state while `term.native` stays
-  `blocked(term-redirect)`), and the drive answers
-  the same key with its one type and eleven method names, reading its presence
+  `blocked(term-redirect)`), and since 0.2.36 the asking half is
+  complete over the six sides — `peripheral.find` with its optional
+  filter, `peripheral.getMethods`, `peripheral.isPresent`,
+  `peripheral.hasType`, `peripheral.getName` and the wrapped-table
+  `getType` — with hub remotes `blocked(peripheral-hub-remote)` and
+  multi-type peripherals `blocked(peripheral-multi-type)`), and the
+  drive answers the same key with its one type and eleven method
+  names, reading its presence
   from the jar's `state` property. Each remaining block is its own family.
 - **A shared peripheral `[api]` crate — `blocked(peripheral-api-crate)`.** The pin
   refuses one capability name answered with two handler types, so a second native
@@ -4243,52 +4267,225 @@ the fresh count is the ladder log's 400).
 > term.native stays blocked(term-redirect). Complete CCPL source
 > inside the package.
 
+## Slice 37 (0.2.36) — the rest of the peripheral library
+
+**The gap line it comes from** (slice 36's `## Next slice`): *"the rest
+of the peripheral library — probe first, then implement only what the
+probe proves mintable of `peripheral.find`, `peripheral.getMethods`,
+`peripheral.isPresent`, `peripheral.hasType` and `peripheral.getName`
+(plus `peripheral.getType` on a wrapped table) over the six sides"*
+beside the asking half this port already had (`getType`/`getNames`/
+`call` on a side, and `wrap` since slice 36). The full probe is
+`../_shared/evidence/computercraft/repin-11cd443/peripherallibrary-probe-0.2.36.md`
+(ROM sources in `monitorredirect-probe/peripheral.lua` beside the
+slice-35/36 probes), recorded before any code; the verdicts below are
+its summary. The probe pinned the first element before minting: over
+the unchanged phase-AS rig (back advanced monitor, right normal
+monitor, left modem, stone floor below, air above and in front),
+`{peripheral.find("computercraft:monitor")}` answers two wrapped
+tables in upstream NAMES order — back first, right second — and
+`t[1].write("hi")` lands on the back monitor.
+
+**Probe first (recorded measurement).** The jar's ROM reconciles
+(jar sha256 `bf8dd119701560ea60085cf8c1076d32ffc99a1be5f8b99f6f3b174a88a208f8`):
+enumeration walks `rs.getSides()`, which is `ComputerSide.NAMES` in
+ordinal order (bottom, top, back, front, right, left); `find(ty [, filter])`
+wraps each `hasType` hit through `getNames` order and answers
+`table.unpack(results)`, keeping a hit only when the filter answers
+truthy for `(name, wrapped)`; the table forms of `getType`/`hasType`/
+`getName` read the wrapped metatable (`__name`, `name`, `type`,
+`types`) and refuse a plain table with
+`bad argument #1 (table is not a peripheral)`; absent-side answers are
+nil (`getMethods`, string-form `hasType`, `getType`) or false
+(`isPresent`). Upstream types are bare (`"monitor"`) while this port
+namespaces its answers (`computercraft:monitor`), so the probe pinned
+the matching rule before minting: a requested type matches a stored
+type when they are equal, or when either side's bare suffix after `:`
+equals the other — `getType` keeps answering the namespaced spelling.
+No block in this port answers `peripheral_hub`, so remote enumeration
+stays blocked; the `Peripheral` trait answers one type per block, so
+multi-type peripherals stay blocked.
+
+**Coverage of the peripheral-library slice**
+
+| family | state | how |
+|---|---|---|
+| first element (`{find}` count 2, names back/right, `t[1].write("hi")` on the back monitor) | **tested** | unit (`runtime::tests::peripheral_find_answers_wrapped_monitors_in_side_order`, incl. the bare-spelling find and the harness find); in game phase AT: `2<TAB>back<TAB>right`, back monitor exactly `hi`, right monitor still `haonce` |
+| filtered find by name == "right" + wrapped `getType` | **tested** | unit (`peripheral_find_filter_selects_by_name_and_truthiness`); in game phase AT: right monitor exactly `hi`, receiver `computercraft:mo\|nitor` |
+| `isPresent` / `hasType` side forms | **tested** | unit (`peripheral_library_side_and_table_forms`); in game phase AT: `true<TAB>false`, `true<TAB>true<TAB>nil` (both spellings, absent nil) |
+| `getMethods` present/absent and through `peripheral.call` | **tested** | unit (same test: `17<TAB>write`, `nil`, `write`); in game phase AT: `17<TAB>write\|nil\|write` |
+| `getName` / `getType` / `hasType` wrapped-table forms | **tested** | unit (same test); in game phase AT: modem find `1<TAB>left` with wrapped getType `computercraft:modem`, bad-table `getName({})` refused (`false<TAB>true` for the exact wording comparison) |
+| bad-argument wordings (all five functions, both positions) | **tested** | unit (`peripheral_library_bad_arguments_use_the_shared_wordings`: nine cases through `pcall`, byte-exact) |
+| multiple types per peripheral | **blocked(peripheral-multi-type)** | the trait answers one type; the wrapped `types` table keeps its one-entry shape plus the bare lookup key |
+| hub/remote names, ROM no-argument `getNames()` | **blocked(peripheral-hub-remote)** | no `peripheral_hub` surface exists; this port's pinned `getNames(side)` method-list spelling is kept byte-identical |
+| coroutine-prefix segment | **mint (reads)** | the five functions are reads over the World door; a `peripheral.call` effect inside a filter in a prefix segment refuses `blocked(coroutine-prefix-effect)` at that call (slice 33's door, unchanged) |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) + AE (varargs) + AF (pcall) + AG (literals) + AH (generic for) + AI (metamethods) + AJ (strings) + AK (tables) + AL (math) + AM (operators) + AN (os) + AO (metamethods2) + AP (coroutines) + AQ (term) + AR (monitor term) + AS (redirect) regression | **tested** | same default run, before AT |
+
+**Semantics adopted (each unit-tested):** `peripheral.find` enumerates
+`PERIPHERAL_SIDE_ORDER` through the World door, wraps each matching
+hit with slice 36's `wrap_peripheral` and answers all values as a
+multi-return, so a trailing call in a constructor or explist expands
+(`{peripheral.find(...)}` counts 2). The filter runs through the
+ordinary call machinery with `(name, wrapped)`, so a suspension inside
+it replays the whole find identically and an error propagates to a
+`pcall` there. `getMethods(side)` answers the same table the port's
+`getNames(side)` spelling answers (nil absent), and
+`peripheral.call(side, "getMethods")` answers through the same door as
+`getType`. `isPresent` is presence through `peripheral_type`.
+`hasType` answers a boolean for a present side or wrapped table and
+nil for an absent side; the wrapped `types` table gains the bare
+suffix as a lookup key beside the namespaced key, `types[1]`
+unchanged. `getType(wrapped)` answers the `types` list (one value for
+this port's single-type peripherals); `getName(wrapped)` answers the
+metatable's `name`. Snapshot rule, stated: find results are wrapped
+tables holding function values, so the rednet/queue doors already
+refuse them and the saved-event encoding carries them as nil (slice 36
+rule); replay re-mints them per pass in fixed NAMES order.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.36-peripherallibrary.log`).**
+
+```
+test result: FAILED. 400 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+
+Every failure is a new slice-37 test on the absent surface
+(`attempt to call a nil value (global 'peripheral.find')`,
+`attempt to call a nil value (global 'peripheral.isPresent')` and
+siblings). Green: **404 tests** (400 before + 4), clippy `-D warnings`
+0, `fmt --check` clean (`peripherallibrary-0.2.36-ladder.log` is the
+green run, kept whole: fmt, fmt --check, clippy, then the test run).
+`runtime.rs` sha256
+`f9499b6242c772b553087632939ad12d61d39418e1efe17fae15d0c2fc28e106`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AT, G; the launcher build logged `Compiling computercraft
+(1 of 1)`, `computercraft 0.2.36`):
+```
+== AT: the peripheral library — find/getMethods/isPresent/hasType/getName over the six sides ==
+  the find count and side names: 2<TAB>back<TAB>right
+  the back monitor after t[1].write: hi
+  the right monitor unchanged by t[1].write: haonce
+  the wrapped getType answer: computercraft:mo|nitor
+  the right monitor after the filtered find write: hi
+  the isPresent and hasType answers: true<TAB>false|true<TAB>true<TAB>nil
+  the getMethods answers: 17<TAB>write|nil|write
+  the modem find, getName and wrapped getType: 1<TAB>left<TAB>computerc|raft:modem
+  the bad-table getName wording: false<TAB>true
+  the third computer unchanged by the peripheral-library programs: nil
+PASS: … (+ EXIT:0)
+```
+
+Phases V through AS are green earlier in the same run.
+`SELFTEST=peripheral-find` expects `ho` and ends
+`FAIL: the back monitor after t[1].write: expected [ho], got [hi] …` +
+`EXIT:1` at phase AT (`e2e-selftest-peripherallibrary.log`, both
+evidence copies, sha256
+`ba797287d644580f62ac6d40b808e2eaf44bbe77b2f96a797f48dfb9d889f509`;
+V–AS green before it in that run). No screenshot leg was run
+(`--offscreen` chat/screen readouts only; the claim has no rendered
+output and no visual check is claimed). The older `SELFTEST` legs were
+not re-run at 0.2.36; their logs remain the earlier runs and are not
+claimed here.
+
+**Delivered package 0.2.36:** **266,775 B**, sha256
+`47096ef8f05087ab34e36563114c8d3cf7e15659549b89de06f18b0e85865927`,
+186 entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`peripherallibrary-0.2.36-build.log`). `check` exit 0
+(`computercraft 0.2.36 (native-mod, format native-1/11cd443…/e59da909…, for 26.3)`),
+`fits` exit 0 (`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin
+channel and `--build` naming the full pin sha) (same log);
+`verify-sdk-package.py computercraft` exit 0 (1/1; in
+`peripherallibrary-0.2.36-launcher-build.log`, its tests line reads the
+stale evidence `sdk-test.log` (95), the same reading as slices 28-36 —
+the fresh count is the ladder log's 404).
+
+### Changelog for the update (append to the 0.2.35 record)
+
+> Changes in 0.2.36 — **the rest of the peripheral library**. Programs
+> can now locate peripherals without knowing their side:
+> peripheral.find walks the six sides in upstream order and answers
+> one wrapped table per matching peripheral (an optional filter
+> function selects by name and wrapped table), peripheral.getMethods
+> answers a side method list or nil, peripheral.isPresent answers
+> presence, peripheral.hasType answers a side or wrapped table (nil
+> for an absent side), peripheral.getName answers a wrapped table
+> side, and peripheral.getType reads a wrapped table types. Both the
+> bare upstream spelling (monitor) and this port namespaced spelling
+> (computercraft:monitor) match, while getType keeps answering the
+> namespaced spelling. Hub remote names stay
+> blocked(peripheral-hub-remote) and multiple types per peripheral
+> stay blocked(peripheral-multi-type). Complete CCPL source inside
+> the package.
+
 ## Next slice
 
-**Family:** **the rest of the peripheral library — probe first, then
-implement only what the probe proves mintable of `peripheral.find`,
-`peripheral.getMethods`, `peripheral.isPresent`, `peripheral.hasType`
-and `peripheral.getName` (plus `peripheral.getType` on a wrapped
-table) over the six sides.**
-**Gap line:** `rom/apis/peripheral.lua`'s remaining surface beside the
-asking half this port now has (`getType`/`getNames`/`call` on a side,
-and `wrap` since slice 36). Slice 36's probe recorded the wrapped
-table's identity metatable (`__name`, `name`, `type`, `types`) that
-upstream's table forms of `getType`/`hasType`/`getName` read back.
-**What the probe must decide:** the side enumeration (`rs.getSides`
-names and order), how `find` answers (zero or more wrapped tables,
-the optional filter function, multiple-return expansion into a
-constructor), the absent-side answers (`getMethods` nil, `isPresent`
-false), and the type-string question — upstream types are bare
-(`"monitor"`) while this port namespaces its answers
-(`computercraft:monitor`), so `find`'s matching rule must be pinned
-by the probe before minting.
-**Why it fits the tier (`deep`):** slice 36 landed the wrapped table
-`find` returns; the remaining library is the same asking half over
-the same `World` door, and it is what ROM programs use to locate a
-peripheral without knowing its side.
+**Family:** **the string pattern functions — probe first, then
+implement only what the probe proves mintable of `string.find`,
+`string.match`, `string.gmatch` and `string.gsub` in the Lua subset.**
+**Gap line:** slice 27 recorded the pattern functions
+`blocked(pattern-engine)` when it minted the rest of the string
+library; every other string builtin this subset has is now proven in
+game, and patterns are the one remaining pure-language surface with
+no world door at all.
+**What the probe must decide:** Lua 5.2 pattern semantics the subset
+can state exactly — character classes (`%a`, `%d`, `%s`, `%w`, `%l`,
+`%u`, `%p`, `%x`, `%c`, `%z`, `%.`), sets and ranges, quantifiers
+(`*`, `+`, `-`, `?`, `%f` frontier included or excluded), captures
+and back-references, anchors (`^`, `$`), `string.find`'s start/end
+answers with init, `string.gmatch`'s iterator form over replay (a
+suspension inside its consumption replays identically), and
+`string.gsub`'s replacement forms (string with `%1`, table, function)
+— each either minted with a unit test or kept `blocked` by symbol
+with the reason named. The probe pins the exact first element before
+minting.
+**Why it fits the tier (`deep`):** patterns are pure `runtime.rs`
+logic under deterministic replay, the same shape as slices 26–31;
+ROM programs use `string.match`/`gsub` pervasively, and no new
+Horizon API is needed.
 **In-game assertion:** the probe pins the exact first element before
-minting; candidate shape — `local t = {peripheral.find("computercraft:monitor")}
-print(#t)` with the receiver printing the count and `t[1].write("hi")`
-landing on the right monitor, and a `SELFTEST=peripheral-find`
+minting; candidate shape — `print(string.match("hello 42", "%d+"))`
+with the receiver printing exactly `42`, and a `SELFTEST=patterns`
 inverting that element to `FAIL`/`EXIT:1` at the new phase, phases
-V–AS green in the same run. (The pattern functions stay
-`blocked(pattern-engine)`; `require`/`dofile` and the `os.run` family
-stay `blocked(fs-loadfile)`; slice 32's
+V–AT green in the same run. (`require`/`dofile` and the `os.run`
+family stay `blocked(fs-loadfile)`; slices 34/35/36's
+`blocked(term-colour-screen)`, `blocked(term-cursor-blink)` and
+`blocked(term-redirect)` for `term.native`, slice 37's
+`blocked(peripheral-multi-type)` and
+`blocked(peripheral-hub-remote)`, slice 33's
+`blocked(coroutine-host-suspend)`, `blocked(coroutine-prefix-effect)`
+and `blocked(coroutine-builtin-body)`, slice 32's
 `blocked(no-newindex-intermediate-index)` and
-`blocked(newindex-helper-rawset)`, slice 28's
+`blocked(newindex-helper-rawset)`, and slice 28's
 `blocked(pcall-table-writeback)` and
-`blocked(invalid-order-detection)`, slice 33's
-`blocked(coroutine-host-suspend)`,
-`blocked(coroutine-prefix-effect)` and
-`blocked(coroutine-builtin-body)`, slices 34/35's
-`blocked(term-colour-screen)` and `blocked(term-cursor-blink)`, and
-slice 36's remaining `blocked(term-redirect)` for `term.native` stay
-recorded open.)
+`blocked(invalid-order-detection)` stay recorded open.)
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.35, 262,976 B, sha256 `6d5d099f30098c5aad6f2d1a4e9f0ef722c83cae59176b7307e2b5b935ffcd2c`, 186 entries, at the pin
+**Current — 0.2.36, 266,775 B, sha256 `47096ef8f05087ab34e36563114c8d3cf7e15659549b89de06f18b0e85865927`, 186 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-37 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `peripherallibrary-probe-0.2.36.md` (the
+per-part probe, ROM sources in `monitorredirect-probe/`), `red-0.2.36-peripherallibrary.log`
+(the runtime red run, `400 passed; 4 failed`, `TEST_EXIT:101`),
+`peripherallibrary-0.2.36-ladder.log` (fmt 0, fmt --check 0, clippy `-D warnings` 0, **404 passed**;
+a fresh re-run in the finishing session, `peripherallibrary-0.2.36-ladder-fresh.log`, repeats
+fmt --check 0, clippy 0, **404 passed**),
+`peripherallibrary-0.2.36-build.log` (two lock-free builds `cmp`-identical; `check` 0 and
+`fits` 0 in the same log, `--build` naming the full pin sha),
+`peripherallibrary-0.2.36-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.36`, `verify-sdk-package.py` exit 0, 1/1 in the same log),
+and `e2e-default.log` (phases A–AT, G;
+phase AT printing exactly `2<TAB>back<TAB>right`, `hi`, `haonce`,
+`computercraft:mo|nitor`, `hi`, `true<TAB>false|true<TAB>true<TAB>nil`,
+`17<TAB>write|nil|write`, `1<TAB>left<TAB>computerc|raft:modem`,
+`false<TAB>true`, `nil`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK/AL/AM/AN/AO/AP/AQ/AR/AS green earlier in the same run) /
+`e2e-selftest-peripherallibrary.log` (`FAIL` + `EXIT:1` at phase AT, expected
+`ho`, got `hi`) — the same selftest log is copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.36; `check-e2e-logs.py computercraft --strict` counts both copies (66 logs).
+
+**Previous — 0.2.35, 262,976 B, sha256 `6d5d099f30098c5aad6f2d1a4e9f0ef722c83cae59176b7307e2b5b935ffcd2c`, 186 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-36 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `monitorredirect-probe-0.2.35.md` (the
 per-part probe, ROM sources in `monitorredirect-probe/`), `red-0.2.35-monitorredirect.log`
