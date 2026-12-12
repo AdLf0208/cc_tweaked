@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.30` (metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, the math library, floor-modulo `%` and floor division `//`, and the os library surface proven mintable under deterministic replay — `os.version`, `os.pullEventRaw`, `os.queueEvent`, `os.sleep`, the computer label pair, recorded `os.clock` and ingame time/day/epoch reads, `os.shutdown`/`os.reboot` — in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.31` (metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, the math library, floor-modulo `%` and floor division `//`, and the os library surface proven mintable under deterministic replay — `os.version`, `os.pullEventRaw`, `os.queueEvent`, `os.sleep`, the computer label pair, recorded `os.clock` and ingame time/day/epoch reads, `os.shutdown`/`os.reboot`, and the remaining metamethods proven mintable under replay — `__len` with `rawlen`, `__unm`, `__concat`, the comparison metamethods under the shared-metamethod rule, `__tostring` through `tostring`/`print`/`error`, the raw family and `__newindex` in both forms — in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -139,6 +139,14 @@ pullEventRaw, queueEvent recorded by call order, sleep over the timer
 queue, the label pair, recorded clock and ingame time/day/epoch reads,
 shutdown/reboot halting the pass — and records the rest blocked by
 symbol; `runtime.rs` changes again;
+`0.2.31` is **slice 32 — the remaining metamethods**
+(§"Slice 32" below): `__len` with `rawlen`, `__unm`, `__concat`, the
+comparison metamethods under Lua 5.2's shared-metamethod rule (which
+unblocks `table.sort`'s default order), `__tostring` through
+`tostring`/`print`/`error`/`string.format`, the raw family, and
+`__newindex` in both forms — a proxy table stores into the proxy, a
+function's first parameter is adopted back so the canonical rawset
+idiom stores; `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -236,6 +244,12 @@ One block, one program, one observable:
    computer, recorded `os.clock` and ingame `os.time`/`os.day`/`os.epoch`
    reads, and `os.shutdown`/`os.reboot` halting the pass; the remaining
    forms stay blocked by symbol, see slice 31),
+   the remaining metamethods (0.2.31: `__len` beside `rawlen`, `__unm`,
+   `__concat`, comparisons under the shared-metamethod rule,
+   `__tostring` through `tostring`/`print`/`error`/`string.format`,
+   `rawget`/`rawset`/`rawlen`, and `__newindex` in both forms with the
+   first-parameter adoption bridge; assignment intermediates stay raw,
+   see slice 32),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -439,9 +453,13 @@ recorded above, not by reproducing a broken behaviour.
   `repeat`/`until` (0.2.18 done), multiple assignment (0.2.19 done),
   multiple returns (0.2.20 done), varargs (0.2.21 done),
   `in`/generic `for` (0.2.24 done), metamethods (0.2.25 done: `__index`,
-  `__add` and siblings, `__call`, protected metatables; `__newindex`, `__len`,
-  `__concat`, comparisons, `__unm`, `__tostring` and `rawget`/`rawset`/`rawlen`
-  stay open, see slice 26),
+  `__add` and siblings, `__call`, protected metatables; 0.2.31 done: `__len`,
+  `__unm`, `__concat`, comparisons under the shared-metamethod rule (which
+  also unblocked slice 28's `blocked(metamethod-lt)`), `__tostring`,
+  `rawget`/`rawset`/`rawlen` and `__newindex` in both forms; assignment
+  intermediates stay raw `blocked(no-newindex-intermediate-index)` and a
+  helper-mediated rawset inside a `__newindex` function is not adopted
+  `blocked(newindex-helper-rawset)`, see slice 32),
   `pcall`/`error` (0.2.22 done), string library (0.2.26 done:
   `upper`/`lower`/`len`/`sub`/`rep`/`reverse`/`byte`/`char` and a `format`
   subset; `find`/`match`/`gmatch`/`gsub` `blocked(pattern-engine)`, see
@@ -3366,36 +3384,211 @@ leg (`oslib-0.2.30-launcher-build.log`, `Compiling computercraft (1 of
 > and the filesystem loaders stay recorded blocked gaps.
 > Complete CCPL source inside the package.
 
+## Slice 32 (0.2.31) — the remaining metamethods
+
+**The gap line it comes from** (slice 31's `## Next slice`): *"the
+remaining metamethods — probe first, then implement only the pieces
+slice 26 left open that the probe proves mintable"* — with slice 28's
+`blocked(metamethod-lt)` beside it. The full probe is
+`../_shared/evidence/computercraft/repin-11cd443/metamethods2-probe-0.2.31.md`
+(raw outputs in `metamethods2-probe/` beside it), recorded before any
+code; the verdicts below are its summary. The probe pinned the first
+element before minting: `__len` answering 42.
+
+**Probe first (recorded measurement).** Reference semantics were
+measured empirically with lua5.4 and luajit on this box (CC's runtime
+is the Lua 5.2 line; luajit is 5.1-lineage, so its table-`__len` and
+`rawlen` absences read as 5.2 data points, not refusals). Measured:
+`__len`/`__concat`/`__unm` answers pass through as-is (string, float
+and nil answers included); comparisons under 5.2 consult a metamethod
+only when both operands share the same metamethod value, with `<=`
+falling back to not-(b<a) through `__lt` and `>`/`>=` swapping
+operands; `__tostring` is consulted by `tostring`, `print`, `error()`
+and `string.format` `%s` and must answer a string or a number;
+`__newindex` never fires for a present key, fires for a nil assignment
+to an absent key, and the canonical rawset idiom stores through the
+receiver reference upstream — which the subset's value tables do not
+have, hence the adoption bridge below. Every piece rides slice 26's
+`call_value_multi` door, so a suspension inside any of them abandons
+the pass whole and deterministic replay re-derives the answer.
+
+**Coverage of the metamethods2 slice**
+
+| family | state | how |
+|---|---|---|
+| `__len` (`#t`) | **tested** | unit: answers 42 before an empty border, string/float/nil answers pass through as-is, the raw border stands without `__len`, a non-callable `__len` is refused through the call door; in game phase AO: exactly `42` |
+| `rawlen` | **tested** | unit: the border ignoring a `__len` of 42 (answers 3), string byte count, the measured bad-argument wording; in game phase AO: `3<TAB>42` beside `#t` |
+| `__unm` | **tested** | unit: answers 7, number negation unchanged, the typed arithmetic error without a metamethod; in game phase AO: exactly `7` |
+| `__concat` | **tested** | unit: the left metamethod wins over the right, a right-only metamethod is consulted, number and nil answers pass through, the typed error stands without one, the string/number fast path is unchanged; in game phase AO: exactly `L<TAB>R` |
+| comparisons (`__lt`/`__le`/`__eq`) | **tested** | unit: all six operators over one shared metatable, the `<=`/`>=` fallback through swapped `__lt`, truthiness judging of a string answer, different-metatable refusal, a one-sided `__eq` not consulted (the structural reading pinned); in game phase AO: `true<TAB>true|false<TAB>false` and `true<TAB>false` |
+| `table.sort` via `__lt` | **tested** | unit: ordering through a shared `__lt`, mixed metatables still refused with the table unchanged; in game phase AO: exactly `1<TAB>2<TAB>3`. Closes slice 28's `blocked(metamethod-lt)` |
+| `__tostring` (`tostring`/`print`/`error`/`string.format`) | **tested** | unit: plain conversions unchanged (a table still prints `table`), the metamethod answers through all four conversion sites, a number answer formats, a nil answer refuses with upstream's wording, `tostring()` with no argument refuses `(value expected)`; in game phase AO: `TS|TS` |
+| `rawget`/`rawset` | **tested** | unit: rawget bypasses `__index`, rawset's statement-form write-back onto a plain name and its nil-removal, the measured bad-argument wordings for missing key/value and a nil key; in game phase AO: `30<TAB>30` |
+| `__newindex` table form | **tested** | unit: the proxy stores and reads back through `__index`, `rawget` of the receiver stays nil, a present key stores raw without consulting; in game phase AO: exactly `9<TAB>nil` |
+| `__newindex` function form | **tested** | unit: the canonical rawset idiom stores through the adoption bridge, a non-storing function leaves the key absent, an upvalue-proxy function stores through its frame, a nil assignment consults; in game phase AO: exactly `9` |
+| helper-mediated rawset inside `__newindex` | **blocked(newindex-helper-rawset)** | the helper rawsets its own parameter copy; the bridge adopts only the dispatched function's first parameter (pinned by unit test: the key stays absent) |
+| assignment intermediates through `__index` | **blocked(no-newindex-intermediate-index)** | unchanged raw walk: a missing intermediate still refuses `attempt to index a nil value` (the existing nested-assignment tests); the final-level `__newindex` is minted |
+| suspension inside `__newindex` | **tested** | unit: the first pass awaits `modem_message` silent, the replayed rawset stores and prints `65536` |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) + AE (varargs) + AF (pcall) + AG (literals) + AH (generic for) + AI (metamethods) + AJ (strings) + AK (tables) + AL (math) + AM (operators) + AN (os) regression | **tested** | same default run, before AO |
+
+**Semantics adopted (each unit-tested):** comparison metamethods
+follow the 5.2 shared-metamethod rule — both operands must carry the
+same metamethod value (functions by identity, tables structurally: the
+owned-value proxy for 5.2's same-metatable test, consistent with slice
+14's structural `==`); `__len`, `__concat` and `__unm` answers pass
+through as-is, so arithmetic on a non-number answer then errors typed;
+`__tostring` has the one conversion helper `tostring`, `print`,
+`error()` and `string.format` `%s` now share, and `..` never consults
+it (measured). Indexed assignment was restructured to clone the root
+value out of its frame, write through the clone, and write it back —
+the whole assignment is atomic (an error or suspension mid-set leaves
+the stored table untouched) and a `__newindex` call can run under
+`&mut self`. The table form stores into a proxy clone written back
+into every metatable entry equal to the pre-store proxy (the
+owned-value stand-in for upstream's one shared
+`{__index = p, __newindex = p}` table). The function form calls the
+metamethod with the receiver copy and adopts its first parameter back
+when that is a differing table — the bridge that makes upstream's
+canonical rawset idiom store — with the helper-mediated shape recorded
+blocked above. `rawset` inherits slice 26's statement-form write-back
+rule (a plain-name first argument; through `pcall` the copy answer is
+dropped). The `table.*` functions keep the raw border: only the `#`
+operator consults `__len` (slice 26/28's recorded reading, unchanged).
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.31-metamethods2.log`).**
+
+```
+test result: FAILED. 339 passed; 10 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+
+Every failure is a new slice-32 test reading the absent surface
+(`attempt to call a nil value (global 'rawget')` and siblings, `#t`
+reading the raw border 0). Green: **349 tests** (339 before + 10),
+clippy `-D warnings` 0, `fmt --check` clean
+(`metamethods2-0.2.31-ladder.log` is the green run; the intermediate
+attempts — two receiver-box type errors, then three clippy lints and
+one proxy-store failure against the first implementation — are
+recorded in the slice report). `runtime.rs` sha256
+`d8831f704d77eb23673913f30cbba55b7934eff2fd20158d925a391aab08cb96`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AO, G; the launcher build logged `Compiling computercraft
+(1 of 1)`, `computercraft 0.2.31`):
+
+```
+== AO: the remaining metamethods — __len, __unm, __concat, comparisons, __tostring, the raw family and __newindex ==
+  the receiver powered back on for phase AO: awake
+  the __len program's print(#t): 42
+  the __unm program's print(-t): 7
+  the __concat program's print: L<TAB>R
+  the __lt/__le-fallback program's prints: true<TAB>true|false<TAB>false
+  the __eq program's print: true<TAB>false
+  the __tostring program's prints: TS|TS
+  the rawget/rawset/rawlen program's prints: 30<TAB>30|3<TAB>42
+  the __newindex table-form program's print: 9<TAB>nil
+  the __newindex function-form program's print(t.x): 9
+  the table.sort __lt program's print: 1<TAB>2<TAB>3
+  the third computer unchanged by the metamethods2 programs: nil
+PASS: … (+ EXIT:0)
+```
+
+Phases V through AN are green earlier in the same run. Two failed
+default attempts precede the kept log (recorded in the slice report):
+the first combined six-comparison program truncated at Minecraft's
+256-character chat limit (`expected RParen, found end of chunk`), so
+the comparisons run as two shorter programs; the second expected a
+rawlen of 2 after `rawset(t, 3, 30)`, where the border is 3.
+`SELFTEST=metamethods2` expects `43` and ends
+`FAIL: the __len program's print(#t): expected [43], got [42] …` +
+`EXIT:1` at phase AO (`e2e-selftest-metamethods2.log`, both evidence
+copies; V–AN green before it in that run). No screenshot leg was run
+(`--offscreen` chat/screen readouts only; the claim has no rendered
+output), so no visual check is claimed. The older `SELFTEST` legs were
+not re-run at 0.2.31; their logs remain the earlier runs and are not
+claimed here.
+
+**Delivered package 0.2.31:** **236,255 B**, sha256
+`6a38bd0bed1241c97f354d73d8251266e8548be4c8c6f2c0e97730a540f41a95`,
+186 entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`metamethods2-0.2.31-build.log`). `check` exit 0 (`computercraft
+0.2.31 (native-mod, format native-1/11cd443…/e59da909…, for 26.3)`),
+`fits` exit 0 (`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin
+channel and `--build` naming the full pin sha)
+(`metamethods2-0.2.31-check-fits.log`); `verify-sdk-package.py
+computercraft` exit 0 (1/1; `metamethods2-0.2.31-verify-package.log`).
+
+### Changelog for the update (append to the 0.2.30 record)
+
+> Changes in 0.2.31 — **the remaining metamethods**. The length
+> operator consults __len (rawlen reads the raw border or string
+> bytes), unary minus consults __unm, concatenation consults __concat
+> left then right, and the comparison operators consult __lt, __le
+> and __eq when both operands share the metamethod (Lua 5.2's rule;
+> <= and >= fall back through __lt with swapped operands), which also
+> lets table.sort order tables through __lt. __tostring answers
+> through tostring, print, error and string.format, rawget and rawset
+> read and store without metamethods, and indexed assignment consults
+> __newindex: a proxy table stores into the proxy, a function
+> receives the receiver and its first parameter is adopted back so
+> the canonical rawset idiom stores, while a present key always
+> stores raw. Assignment intermediates stay raw and a
+> helper-mediated rawset inside a __newindex function is not adopted.
+> Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **the remaining metamethods — probe first, then implement
-only the pieces slice 26 left open that the probe proves mintable.**
-**Gap line:** the `## Gaps` language list's slice-26 parenthetical —
-"`__newindex`, `__len`, `__concat`, comparisons, `__unm`, `__tostring`
-and `rawget`/`rawset`/`rawlen` stay open, see slice 26" — with slice
-28's `blocked(metamethod-lt)` beside it (a `table.sort` comparator over
-tables never consults `__lt` today). **What the probe must decide:**
-which of those dispatches compose with the subset's one-value tables
-and deterministic replay (metamethod calls already suspend and replay
-identically since slice 26), and which stay `blocked(<symbol>)` — above
-all `__newindex` against the subset's value-copy table assignment, and
-comparisons against number/string ordering. **Why it fits the tier
-(`deep`):** evaluator dispatch behind the existing computer, no new
-content or API surface; slice 26's metatable machinery is the existing
-pattern. **In-game assertion:** the probe pins the exact first element
-before minting; candidate shape — load a program
-`local t = setmetatable({}, {__len = function() return 42 end}) print(#t)`,
-screen exactly `42`; a `SELFTEST=metamethods2` inverting that element
-to `FAIL`/`EXIT:1` at the new phase, phases V–AN green in the same run.
-(The pattern functions stay `blocked(pattern-engine)` — a Lua pattern
-engine is its own slice — `require`/`dofile` and the `os.run` family
-stay `blocked(fs-loadfile)`, coroutines stay the ROM-basis slice of
-their own, and slice 28's `blocked(pcall-table-writeback)` and
-`blocked(invalid-order-detection)` stay recorded open.)
+**Family:** **coroutines — probe first, then implement only the
+surface the probe proves mintable under deterministic replay.**
+**Gap line:** the `## Gaps` language list's "coroutines (the basis of
+every CC API)" beside the ROM bullet — upstream, `os.pullEvent`,
+`rednet.receive` and the timers are all written against coroutines,
+which this subset replaces with whole-pass suspension. **What the
+probe must decide:** whether `coroutine.create`/`resume`/`yield`/
+`wrap`/`status` can ride the whole-pass suspension model (a yield
+that never crosses a host suspension may re-derive identically; a
+coroutine awaiting a host event inside a resumed coroutine is the
+hard case), and which forms stay `blocked(<symbol>)` — candidate
+`blocked(coroutine-host-suspend)` for yield-across-host-suspension if
+the model cannot carry it. **Why it fits the tier (`deep`):**
+evaluator dispatch behind the existing computer (function values,
+multiple returns and uncatchable suspension already exist), no new
+content or API surface; it is the ROM-basis slice later API slices
+wait on. **In-game assertion:** the probe pins the exact first
+element before minting; candidate shape — load a program
+`local co = coroutine.create(function() coroutine.yield(42) end) local ok, v = coroutine.resume(co) print(ok, v)`,
+screen exactly `true<TAB>42`; a `SELFTEST=coroutines` inverting that
+element to `FAIL`/`EXIT:1` at the new phase, phases V–AO green in the
+same run. (The pattern functions stay `blocked(pattern-engine)`;
+`require`/`dofile` and the `os.run` family stay
+`blocked(fs-loadfile)`; slice 32's
+`blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's
+`blocked(pcall-table-writeback)` and
+`blocked(invalid-order-detection)`, stay recorded open.)
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.30, 229,855 B, sha256 `b34d249da21646762c9cc416b226d08b0ee6d911944ea64edaf04d4614bcdd82`, 186 entries, at the pin
+**Current — 0.2.31, 236,255 B, sha256 `6a38bd0bed1241c97f354d73d8251266e8548be4c8c6f2c0e97730a540f41a95`, 186 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-32 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `metamethods2-probe-0.2.31.md` (the
+per-metamethod probe, raw outputs in `metamethods2-probe/`), `red-0.2.31-metamethods2.log`
+(the runtime red run, `339 passed; 10 failed`, `TEST_EXIT:101`),
+`metamethods2-0.2.31-ladder.log` (fmt 0, clippy `-D warnings` 0, **349 passed**),
+`metamethods2-0.2.31-build.log` (two lock-free builds `cmp`-identical),
+`metamethods2-0.2.31-check-fits.log` (`check` 0, `fits` 0 with `--build` naming the full
+pin sha), `metamethods2-0.2.31-verify-package.log` (exit 0, 1/1),
+`metamethods2-0.2.31-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.31`), and `e2e-default.log` (phases A–AO, G;
+phase AO printing exactly `42`, `7`, `L<TAB>R`, `true<TAB>true|false<TAB>false`,
+`true<TAB>false`, `TS|TS`, `30<TAB>30|3<TAB>42`, `9<TAB>nil`, `9`, `1<TAB>2<TAB>3`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK/AL/AM/AN green earlier in the same run) /
+`e2e-selftest-metamethods2.log` (`FAIL` + `EXIT:1` at phase AO, expected
+`43`, got `42`) — the same selftest log is copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.31; `check-e2e-logs.py computercraft --strict` counts both copies (56 logs).
+
+**Previous — 0.2.30, 229,855 B, sha256 `b34d249da21646762c9cc416b226d08b0ee6d911944ea64edaf04d4614bcdd82`, 186 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-31 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `oslib-probe-0.2.30.md` (the per-function
 probe and the adopted readings), `red-0.2.30-oslib.log` (the runtime red run,

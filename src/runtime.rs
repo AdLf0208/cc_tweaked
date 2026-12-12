@@ -417,6 +417,8 @@ pub fn run_events_with(
         next_function_id: 1,
         vararg_stack: Vec::new(),
         rng_state: RANDOM_DEFAULT_SEED,
+        capture_first_param: false,
+        captured_first_param: None,
     };
     match machine.run(&chunk) {
         Ok(()) => Ok(Outcome::Done),
@@ -2660,6 +2662,19 @@ struct Machine<'a> {
     /// `math.randomseed` reseeds from its argument alone, so deterministic
     /// replay re-derives the identical draw sequence in program order.
     rng_state: u64,
+    /// The `__newindex` adoption bridge (slice 32): while an assignment
+    /// dispatches a `__newindex` function, this flag asks
+    /// [`Self::call_function`] to record the call's first parameter as it
+    /// stands at return. Tables here are owned values, so the metamethod
+    /// receives a copy; adopting its first parameter back is what makes
+    /// the canonical `rawset(s, k, v)` idiom store (the probe's decision).
+    /// Transient like `vararg_stack`: a suspension abandons the pass and
+    /// replay re-derives the capture identically.
+    capture_first_param: bool,
+    /// The first parameter of the most recently finished call while
+    /// `capture_first_param` was set. Nested calls finish first, so when
+    /// the dispatched metamethod returns this holds *its* parameter.
+    captured_first_param: Option<Value>,
 }
 
 impl Machine<'_> {
@@ -2797,6 +2812,18 @@ impl Machine<'_> {
                 // does. Any other argument shape keeps the copy semantics
                 // (use the returned value), recorded in `notes.md`.
                 if callee == "setmetatable"
+                    && let Some(Expr::Name(name)) = args.first()
+                    && let Some(value) = answered.first()
+                {
+                    self.assign(name, value.clone());
+                }
+                // Slice 32's rawset twin: `rawset` mutates its copy and
+                // answers it, so the statement form `rawset(t, k, v)`
+                // writes the answered table back to a plain-name `t`,
+                // exactly as `setmetatable` above. This is also the door
+                // a `__newindex` function's `rawset(s, k, v)` takes onto
+                // its parameter frame (see the adoption bridge there).
+                if callee == "rawset"
                     && let Some(Expr::Name(name)) = args.first()
                     && let Some(value) = answered.first()
                 {
@@ -3014,7 +3041,7 @@ impl Machine<'_> {
     /// allocation that would cross it where the size is known up front
     /// (`rep`, padded `format`).
     fn string_builtin_multi(
-        &self,
+        &mut self,
         builtin: BuiltinFunction,
         arguments: &[Value],
     ) -> FlowResult<Vec<Value>> {
@@ -3831,6 +3858,17 @@ impl Machine<'_> {
     ) -> FlowResult<bool> {
         match comparator {
             None => {
+                // Slice 32: with no comparator, a shared `__lt`
+                // metamethod orders the pair (closing slice 28's
+                // blocked(metamethod-lt)); numbers and strings keep the
+                // default order, and anything else keeps the refusal.
+                // The metamethod call ticks for itself, like a
+                // comparator's; the default order ticks once here. A
+                // suspension discards the working copy and replay
+                // re-sorts from the original order (slice 28).
+                if let Some(metamethod) = self.shared_metamethod(left, right, "__lt") {
+                    return self.call_metamethod_bool(metamethod, &[left.clone(), right.clone()]);
+                }
                 self.tick()?;
                 match compare(left, right) {
                     Some(ordering) => Ok(ordering.is_lt()),
@@ -3915,7 +3953,7 @@ impl Machine<'_> {
     /// readings, pinned in the tests. Anything else is Lua's invalid
     /// option error, and a result past the byte budget refuses before the
     /// padding that would cross it is built.
-    fn string_format(&self, arguments: &[Value]) -> FlowResult<String> {
+    fn string_format(&mut self, arguments: &[Value]) -> FlowResult<String> {
         let callee = "string.format";
         let format = self.string_argument(callee, arguments, 0)?;
         let spec: Vec<char> = format.chars().collect();
@@ -4022,7 +4060,7 @@ impl Machine<'_> {
     /// `prefix` (a number's sign and `0x`-style prefix) sit before the
     /// zero padding, as C's printf puts it.
     fn format_conversion(
-        &self,
+        &mut self,
         conversion: char,
         value: &Value,
         argument: usize,
@@ -4036,7 +4074,9 @@ impl Machine<'_> {
         }
         match conversion {
             's' => {
-                let mut text = value.to_text();
+                // Slice 32: `%s` converts through `tostring`, its
+                // `__tostring` consulted, like print and error().
+                let mut text = self.tostring_text(value)?;
                 if let Some(precision) = precision {
                     text = text.chars().take(precision).collect();
                 }
@@ -4503,10 +4543,13 @@ impl Machine<'_> {
     }
 
     /// Assigns to a name or an indexed name. For `t[k]… = value` the keys are
-    /// evaluated root-to-leaf, then the nearest scope's `t` is walked in place
-    /// (tables are values, so the walk must reach the stored table itself);
-    /// an undefined or non-table root, and a missing intermediate table, are
-    /// Lua's `attempt to index …` errors — indexed assignment never creates
+    /// evaluated root-to-leaf, then the nearest scope's `t` is cloned out,
+    /// written by [`Self::set_index_value`] (which may call a `__newindex`
+    /// metamethod, needing `&mut self`), and written back — so the whole
+    /// assignment is atomic: an error or a suspension mid-set leaves the
+    /// stored table untouched and replay re-derives it. An undefined or
+    /// non-table root, and a missing intermediate table, are Lua's
+    /// `attempt to index …` errors — indexed assignment never creates
     /// the root or an intermediate table.
     fn assign_target(&mut self, target: &Expr, value: Value) -> FlowResult<()> {
         let Expr::Index { .. } = target else {
@@ -4538,7 +4581,8 @@ impl Machine<'_> {
             .scopes
             .iter()
             .rev()
-            .find(|scope| scope.borrow().contains_key(&root));
+            .find(|scope| scope.borrow().contains_key(&root))
+            .cloned();
         let Some(frame) = frame else {
             return Err(LuaError::runtime(
                 self.line,
@@ -4546,6 +4590,18 @@ impl Machine<'_> {
             )
             .into());
         };
+        let mut root_value = {
+            let scope = frame.borrow();
+            let Some(slot) = scope.get(&root) else {
+                return Err(LuaError::runtime(
+                    self.line,
+                    format!("attempt to index a nil value (global '{root}')"),
+                )
+                .into());
+            };
+            slot.clone()
+        };
+        self.set_index_value(&mut root_value, &keys, value)?;
         let mut scope = frame.borrow_mut();
         let Some(slot) = scope.get_mut(&root) else {
             return Err(LuaError::runtime(
@@ -4554,8 +4610,116 @@ impl Machine<'_> {
             )
             .into());
         };
-        set_nested(slot, &keys, value)
-            .map_err(|message| LuaError::runtime(self.line, message).into())
+        *slot = root_value;
+        Ok(())
+    }
+
+    /// Writes `value` at the last of `keys` below `root_value`, walking
+    /// intermediates raw as the subset's assignment always has (a missing
+    /// or non-table intermediate is Lua's index error; no `__index` read
+    /// happens on assignment paths —
+    /// `blocked(no-newindex-intermediate-index)`, recorded). At the
+    /// final table (slice 32): a present key stores raw and never
+    /// consults `__newindex`; an absent key with a table `__newindex`
+    /// stores into that proxy (written back into every metatable entry
+    /// equal to the pre-store proxy, the owned-value proxy for
+    /// upstream's shared `{__index = p, __newindex = p}` table; raw —
+    /// no chained `__newindex`); an absent key with any other
+    /// `__newindex` calls it with `(table, key, value)`, its answers
+    /// ignored as upstream ignores them, and its first parameter — when
+    /// a table differing from the receiver passed — is adopted as the
+    /// receiver (the adoption bridge the probe adopted: the canonical
+    /// `rawset(s, k, v)` idiom lands on the parameter frame and stores;
+    /// a helper-mediated rawset on the helper's own parameter copy is
+    /// not adopted, the recorded boundary). With no `__newindex` the
+    /// raw store stands; assigning nil to an absent key consults the
+    /// metamethod first, as upstream does.
+    fn set_index_value(
+        &mut self,
+        root_value: &mut Value,
+        keys: &[Value],
+        value: Value,
+    ) -> FlowResult<()> {
+        let mut current = root_value;
+        for key in &keys[..keys.len() - 1] {
+            current = match current {
+                Value::Table(table) => table
+                    .entry_mut(key)
+                    .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?,
+                other => {
+                    let type_name = other.type_name();
+                    return Err(LuaError::runtime(
+                        self.line,
+                        format!("attempt to index a {type_name} value"),
+                    )
+                    .into());
+                }
+            };
+        }
+        let key = keys
+            .last()
+            .expect("an index target survives the parser with at least one key");
+        let type_name = current.type_name();
+        let Value::Table(table) = current else {
+            return Err(LuaError::runtime(
+                self.line,
+                format!("attempt to index a {type_name} value"),
+            )
+            .into());
+        };
+        let present = table
+            .get(key)
+            .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
+        if present != Value::Nil {
+            return table
+                .set(key.clone(), value)
+                .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)));
+        }
+        match table.metamethod("__newindex") {
+            Value::Nil => table
+                .set(key.clone(), value)
+                .map_err(|message| Abort::Error(LuaError::runtime(self.line, message))),
+            before @ Value::Table(_) => {
+                let Value::Table(mut proxy) = before.clone() else {
+                    unreachable!("checked by the arm pattern")
+                };
+                proxy
+                    .set(key.clone(), value)
+                    .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
+                // Tables are values here, so the canonical
+                // `{__index = p, __newindex = p}` holds two copies of
+                // one upstream proxy. Storing into every metatable
+                // entry equal to the pre-store proxy (the owned-value
+                // proxy for upstream's shared table) keeps the pair
+                // reading back what was stored.
+                let updated = Value::Table(proxy);
+                if let Some(metatable) = table.metatable.as_mut() {
+                    for entry in metatable.entries.values_mut() {
+                        if *entry == before {
+                            *entry = updated.clone();
+                        }
+                    }
+                }
+                Ok(())
+            }
+            metamethod => {
+                let receiver_table = (**table).clone();
+                let receiver = Value::Table(Box::new(receiver_table.clone()));
+                let was_capturing = self.capture_first_param;
+                self.capture_first_param = true;
+                self.captured_first_param = None;
+                let called = self.call_value_multi(metamethod, &[receiver, key.clone(), value]);
+                self.capture_first_param = was_capturing;
+                let adopted = self.captured_first_param.take();
+                called?;
+                if let Some(Value::Table(adopted_table)) = adopted
+                    && *adopted_table != receiver_table
+                {
+                    **table = *adopted_table;
+                }
+                Ok(())
+            }
+        }
     }
 
     fn assign(&mut self, name: &str, value: Value) {
@@ -4663,6 +4827,17 @@ impl Machine<'_> {
         let result = self.exec_block(&function.body);
         self.call_depth -= 1;
         self.vararg_stack.pop();
+        // Slice 32's __newindex bridge: while a dispatch capture is armed,
+        // record this call's first parameter (the scopes' top frame is
+        // still the parameter frame here). The outermost dispatched call
+        // finishes last, so its parameter is what remains recorded.
+        if self.capture_first_param
+            && let Some(first) = function.params.first()
+            && let Some(frame) = self.scopes.last()
+            && let Some(value) = frame.borrow().get(first)
+        {
+            self.captured_first_param = Some(value.clone());
+        }
         self.scopes = saved;
         match result? {
             // A `break` raised inside the function body but outside any loop
@@ -4808,9 +4983,12 @@ impl Machine<'_> {
             // subset's rule for a non-string (or missing) argument is its
             // `tostring` text — `print`'s formatting, so `error(42)` says
             // `42` and `error()` says `nil`; extra arguments are ignored.
-            let message = arguments
-                .first()
-                .map_or_else(|| Value::Nil.to_text(), Value::to_text);
+            // Slice 32: the conversion is `tostring`'s, so a table
+            // argument's `__tostring` answers the message, as upstream.
+            let message = match arguments.first() {
+                Some(value) => self.tostring_text(value)?,
+                None => Value::Nil.to_text(),
+            };
             return Err(LuaError::runtime(self.line, message).into());
         }
         if callee == "pcall" {
@@ -4901,6 +5079,102 @@ impl Machine<'_> {
                 }
             }
             return Ok(vec![table.metatable().unwrap_or(Value::Nil)]);
+        }
+        if callee == "print" {
+            // Slice 32: `print` converts each argument through
+            // `tostring` (its `__tostring` consulted), joined and
+            // budgeted exactly as `invoke`'s print always was; the
+            // conversion lives here because a metamethod can suspend.
+            let mut parts = Vec::with_capacity(arguments.len());
+            for value in arguments {
+                parts.push(self.tostring_text(value)?);
+            }
+            let line = parts.join("\t");
+            if line.len() > MAX_STRING_BYTES {
+                return Err(self.string_too_long().into());
+            }
+            self.terminal.write_line(&line);
+            return Ok(vec![Value::Nil]);
+        }
+        if callee == "tostring" {
+            // Slice 32: the global `tostring` (absent until now). A
+            // missing argument is upstream's `(value expected)` refusal,
+            // measured by the probe; `error()` keeps its slice-23
+            // missing-reads-nil rule above.
+            let Some(value) = arguments.first() else {
+                return Err(LuaError::runtime(
+                    self.line,
+                    "bad argument #1 to 'tostring' (value expected)",
+                )
+                .into());
+            };
+            return Ok(vec![Value::Str(self.tostring_text(value)?)]);
+        }
+        if callee == "rawget" {
+            // Slice 32: the raw read — `__index` is never consulted.
+            let table = self.table_argument(callee, arguments)?;
+            let Some(key) = arguments.get(1) else {
+                return Err(LuaError::runtime(
+                    self.line,
+                    "bad argument #2 to 'rawget' (value expected)",
+                )
+                .into());
+            };
+            let Value::Table(table) = &table else {
+                unreachable!("table_argument only answers a table")
+            };
+            return Ok(vec![table.get(key).map_err(|message| {
+                Abort::Error(LuaError::runtime(self.line, message))
+            })?]);
+        }
+        if callee == "rawset" {
+            // Slice 32: the raw store. It mutates a copy and answers it;
+            // the statement-form write-back in `call_multi` lands it on a
+            // plain-name table, like `setmetatable`. Missing key/value
+            // are upstream's `(value expected)` refusals (measured).
+            let mut table = self.table_argument(callee, arguments)?;
+            let Some(key) = arguments.get(1).cloned() else {
+                return Err(LuaError::runtime(
+                    self.line,
+                    "bad argument #2 to 'rawset' (value expected)",
+                )
+                .into());
+            };
+            let Some(value) = arguments.get(2).cloned() else {
+                return Err(LuaError::runtime(
+                    self.line,
+                    "bad argument #3 to 'rawset' (value expected)",
+                )
+                .into());
+            };
+            let Value::Table(inner) = &mut table else {
+                unreachable!("table_argument only answers a table")
+            };
+            inner
+                .set(key, value)
+                .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
+            return Ok(vec![table]);
+        }
+        if callee == "rawlen" {
+            // Slice 32: `#` without `__len` — the border for a table,
+            // the byte count for a string, upstream's refusal otherwise.
+            return match arguments.first() {
+                Some(Value::Str(text)) => Ok(vec![Value::Number(text.len() as f64)]),
+                Some(Value::Table(table)) => Ok(vec![Value::Number(table.border_len() as f64)]),
+                Some(other) => Err(LuaError::runtime(
+                    self.line,
+                    format!(
+                        "bad argument #1 to 'rawlen' (table or string expected, got {})",
+                        other.type_name()
+                    ),
+                )
+                .into()),
+                None => Err(LuaError::runtime(
+                    self.line,
+                    "bad argument #1 to 'rawlen' (table or string expected, got no value)",
+                )
+                .into()),
+            };
         }
         if let Some(field) = callee.strip_prefix("string.")
             && let Some(builtin) = string_builtin_of(field)
@@ -5159,23 +5433,9 @@ impl Machine<'_> {
     /// These globals are the only callables; a computed callee is [`Expr::CallValue`].
     fn invoke(&mut self, callee: &str, arguments: &[Value]) -> Result<Value, LuaError> {
         match callee {
-            "print" => {
-                let line = arguments
-                    .iter()
-                    .map(Value::to_text)
-                    .collect::<Vec<_>>()
-                    .join("\t");
-                if line.len() > MAX_STRING_BYTES {
-                    return Err(LuaError::runtime(
-                        self.line,
-                        format!(
-                            "string is too long (the subset stops at {MAX_STRING_BYTES} bytes)"
-                        ),
-                    ));
-                }
-                self.terminal.write_line(&line);
-                Ok(Value::Nil)
-            }
+            // `print` is intercepted in `invoke_multi` (slice 32), where
+            // a `__tostring` metamethod can suspend for replay; it never
+            // reaches this single-value door.
             "peripheral.getType" => {
                 let side = self.text_argument(callee, arguments, 0)?;
                 Ok(self
@@ -5507,12 +5767,43 @@ impl Machine<'_> {
             Expr::Name(name) => Ok(self.lookup(name)),
             Expr::Not(inner) => Ok(Value::Bool(!self.evaluate(inner)?.truthy())),
             Expr::Negate(inner) => {
+                // Slice 32: a number negates as before; any other value
+                // consults its `__unm` metamethod (called with the value,
+                // first answer as-is), and without one the typed error
+                // stands verbatim.
                 let value = self.evaluate(inner)?;
+                if let Value::Number(number) = value {
+                    return Ok(Value::Number(-number));
+                }
+                let metamethod = metamethod_of(&value, "__unm");
+                if metamethod != Value::Nil {
+                    return Ok(self
+                        .call_value_multi(metamethod, &[value])?
+                        .into_iter()
+                        .next()
+                        .unwrap_or(Value::Nil));
+                }
                 Ok(Value::Number(-self.number(value)?))
             }
             Expr::Length(inner) => match self.evaluate(inner)? {
                 Value::Str(text) => Ok(Value::Number(text.len() as f64)),
-                Value::Table(table) => Ok(Value::Number(table.border_len() as f64)),
+                value @ Value::Table(_) => {
+                    // Slice 32: a present `__len` answers `#t` (called with
+                    // the table, first answer as-is); without one the raw
+                    // border stands, exactly as before.
+                    let metamethod = metamethod_of(&value, "__len");
+                    if metamethod != Value::Nil {
+                        return Ok(self
+                            .call_value_multi(metamethod, &[value])?
+                            .into_iter()
+                            .next()
+                            .unwrap_or(Value::Nil));
+                    }
+                    match value {
+                        Value::Table(table) => Ok(Value::Number(table.border_len() as f64)),
+                        _ => unreachable!("checked by the arm pattern"),
+                    }
+                }
                 other => Err(LuaError::runtime(
                     self.line,
                     format!("attempt to get length of a {} value", other.type_name()),
@@ -5723,6 +6014,139 @@ impl Machine<'_> {
         }))
     }
 
+    /// `value` as text through `__tostring` (slice 32): a present
+    /// metamethod is called with the value and its first answer must be
+    /// a string or a number (a number formats, as measured); any other
+    /// answer refuses with Lua's own wording. Without a metamethod this
+    /// is [`Value::to_text`] exactly as before. The one conversion
+    /// `print`, `error()`, `tostring()` and `string.format`'s `%s`
+    /// share, so they can never disagree; a suspension inside the
+    /// metamethod propagates for replay like every other call.
+    fn tostring_text(&mut self, value: &Value) -> FlowResult<String> {
+        let metamethod = metamethod_of(value, "__tostring");
+        if metamethod == Value::Nil {
+            return Ok(value.to_text());
+        }
+        let answered = self
+            .call_value_multi(metamethod, core::slice::from_ref(value))?
+            .into_iter()
+            .next()
+            .unwrap_or(Value::Nil);
+        match answered {
+            Value::Str(text) => Ok(text),
+            Value::Number(number) => Ok(format_number(number)),
+            _ => Err(LuaError::runtime(self.line, "'__tostring' must return a string").into()),
+        }
+    }
+
+    /// The metamethod both operands share for `name`, slice 32's
+    /// comparison selection rule: Lua 5.2 (the CC runtime) consults
+    /// `__eq`/`__lt`/`__le` only when both operands carry the same
+    /// metamethod value (5.4's left-then-right relaxation is a 5.3
+    /// change, measured by the probe and not adopted). Here equality of
+    /// the metamethod values is the owned-value proxy for 5.2's
+    /// same-metatable test — functions compare by identity, tables
+    /// structurally, exactly as `==` already does for whole values.
+    fn shared_metamethod(&self, left: &Value, right: &Value, name: &str) -> Option<Value> {
+        let metamethod = metamethod_of(left, name);
+        if metamethod != Value::Nil && equal(&metamethod, &metamethod_of(right, name)) {
+            Some(metamethod)
+        } else {
+            None
+        }
+    }
+
+    /// Calls a metamethod and judges its first answer by truthiness, as
+    /// every relational metamethod's answer is judged.
+    fn call_metamethod_bool(&mut self, metamethod: Value, arguments: &[Value]) -> FlowResult<bool> {
+        Ok(self
+            .call_value_multi(metamethod, arguments)?
+            .into_iter()
+            .next()
+            .unwrap_or(Value::Nil)
+            .truthy())
+    }
+
+    /// `==` (and its negation): a shared `__eq` answers; anything else
+    /// keeps the subset's structural equality, unchanged (slice 14).
+    fn equal_values(&mut self, left: &Value, right: &Value) -> FlowResult<bool> {
+        match self.shared_metamethod(left, right, "__eq") {
+            Some(metamethod) => {
+                self.call_metamethod_bool(metamethod, &[left.clone(), right.clone()])
+            }
+            None => Ok(equal(left, right)),
+        }
+    }
+
+    /// One relational comparison (slice 32): numbers and strings compare
+    /// as before through [`compare`]; otherwise a shared `__lt`/`__le`
+    /// answers, with `>` and `>=` swapping the operands and a missing
+    /// `__le` falling back to the negation of the swapped `__lt`, as
+    /// Lua does. With neither, the typed compare error stands verbatim
+    /// (a NaN pair reaches it exactly as before).
+    fn compare_values(
+        &mut self,
+        operator: Operator,
+        left: &Value,
+        right: &Value,
+    ) -> FlowResult<bool> {
+        if let Some(ordering) = compare(left, right) {
+            return Ok(match operator {
+                Operator::Less => ordering.is_lt(),
+                Operator::LessEqual => ordering.is_le(),
+                Operator::Greater => ordering.is_gt(),
+                _ => ordering.is_ge(),
+            });
+        }
+        let result = match operator {
+            Operator::Less => match self.shared_metamethod(left, right, "__lt") {
+                Some(metamethod) => {
+                    Some(self.call_metamethod_bool(metamethod, &[left.clone(), right.clone()])?)
+                }
+                None => None,
+            },
+            Operator::Greater => match self.shared_metamethod(left, right, "__lt") {
+                Some(metamethod) => {
+                    Some(self.call_metamethod_bool(metamethod, &[right.clone(), left.clone()])?)
+                }
+                None => None,
+            },
+            Operator::LessEqual => match self.shared_metamethod(left, right, "__le") {
+                Some(metamethod) => {
+                    Some(self.call_metamethod_bool(metamethod, &[left.clone(), right.clone()])?)
+                }
+                None => match self.shared_metamethod(left, right, "__lt") {
+                    Some(metamethod) => Some(
+                        !self.call_metamethod_bool(metamethod, &[right.clone(), left.clone()])?,
+                    ),
+                    None => None,
+                },
+            },
+            _ => match self.shared_metamethod(left, right, "__le") {
+                Some(metamethod) => {
+                    Some(self.call_metamethod_bool(metamethod, &[right.clone(), left.clone()])?)
+                }
+                None => match self.shared_metamethod(left, right, "__lt") {
+                    Some(metamethod) => Some(
+                        !self.call_metamethod_bool(metamethod, &[left.clone(), right.clone()])?,
+                    ),
+                    None => None,
+                },
+            },
+        };
+        result.ok_or_else(|| {
+            LuaError::runtime(
+                self.line,
+                format!(
+                    "attempt to compare {} with {}",
+                    left.type_name(),
+                    right.type_name()
+                ),
+            )
+            .into()
+        })
+    }
+
     fn binary(&mut self, operator: Operator, left: &Expr, right: &Expr) -> FlowResult<Value> {
         if operator == Operator::And {
             let value = self.evaluate(left)?;
@@ -5774,6 +6198,21 @@ impl Machine<'_> {
                         Ok(Value::Str(left + &right))
                     }
                     _ => {
+                        // Slice 32: with a non-string/non-number operand,
+                        // `__concat` is consulted on the left operand
+                        // first, then the right, called with both; its
+                        // first answer passes through as-is. Without one,
+                        // today's typed error stands verbatim.
+                        for operand in [&left, &right] {
+                            let metamethod = metamethod_of(operand, "__concat");
+                            if metamethod != Value::Nil {
+                                return Ok(self
+                                    .call_value_multi(metamethod, &[left.clone(), right.clone()])?
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or(Value::Nil));
+                            }
+                        }
                         let bad = if text(&left).is_none() { &left } else { &right };
                         Err(LuaError::runtime(
                             self.line,
@@ -5783,45 +6222,14 @@ impl Machine<'_> {
                     }
                 }
             }
-            Operator::Equal => Ok(Value::Bool(equal(&left, &right))),
-            Operator::NotEqual => Ok(Value::Bool(!equal(&left, &right))),
+            Operator::Equal => Ok(Value::Bool(self.equal_values(&left, &right)?)),
+            Operator::NotEqual => Ok(Value::Bool(!self.equal_values(&left, &right)?)),
             Operator::Less | Operator::LessEqual | Operator::Greater | Operator::GreaterEqual => {
-                let ordering = compare(&left, &right).ok_or_else(|| {
-                    LuaError::runtime(
-                        self.line,
-                        format!(
-                            "attempt to compare {} with {}",
-                            left.type_name(),
-                            right.type_name()
-                        ),
-                    )
-                })?;
-                let result = match operator {
-                    Operator::Less => ordering.is_lt(),
-                    Operator::LessEqual => ordering.is_le(),
-                    Operator::Greater => ordering.is_gt(),
-                    _ => ordering.is_ge(),
-                };
-                Ok(Value::Bool(result))
+                Ok(Value::Bool(self.compare_values(operator, &left, &right)?))
             }
             Operator::And | Operator::Or => unreachable!("handled above"),
         }
     }
-}
-
-/// Stores `value` at the last of `keys` below `root`, walking the stored tables
-/// in place: `t[1][2] = value` reaches the table held at `t[1]`. A missing
-/// intermediate is nil and refuses, as in Lua (no autovivification).
-fn set_nested(root: &mut Value, keys: &[Value], value: Value) -> Result<(), String> {
-    let type_name = root.type_name();
-    let Value::Table(table) = root else {
-        return Err(format!("attempt to index a {type_name} value"));
-    };
-    if keys.len() == 1 {
-        return table.set(keys[0].clone(), value);
-    }
-    let next = table.entry_mut(&keys[0])?;
-    set_nested(next, &keys[1..], value)
 }
 
 fn equal(left: &Value, right: &Value) -> bool {
@@ -8511,6 +8919,336 @@ mod tests {
             matches!(&error, LuaError::Runtime { message, .. } if message.contains("function")),
             "unexpected error: {error}"
         );
+    }
+
+    // ---------------------------------------------- remaining metamethods (slice 32)
+
+    #[test]
+    fn len_metamethod_answers_before_the_border() {
+        // The probe-pinned first element: __len's answer replaces #t.
+        assert_eq!(
+            out("local t = setmetatable({}, {__len = function() return 42 end}) print(#t)"),
+            ["42"]
+        );
+        // Without __len the raw border stands, metatable or not.
+        assert_eq!(out("print(#{1, 2, 3})"), ["3"]);
+        assert_eq!(
+            out("local t = setmetatable({1, 2}, {__index = function() return 9 end}) print(#t)"),
+            ["2"]
+        );
+        // The answer passes through as-is (Lua 5.2/5.4 reading, probe-pinned).
+        assert_eq!(
+            out("local t = setmetatable({}, {__len = function() return \"x\" end}) print(#t)"),
+            ["x"]
+        );
+        assert_eq!(
+            out("local t = setmetatable({}, {__len = function() return 4.5 end}) print(#t)"),
+            ["4.5"]
+        );
+        assert_eq!(
+            out("local t = setmetatable({}, {__len = function() return nil end}) print(#t)"),
+            ["nil"]
+        );
+        // A non-callable __len is called and refused through the one door.
+        let error = err("local t = setmetatable({}, {__len = {}}) print(#t)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to call a table value")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn unm_metamethod_consulted_for_non_numbers() {
+        assert_eq!(
+            out("local t = setmetatable({}, {__unm = function() return 7 end}) print(-t)"),
+            ["7"]
+        );
+        assert_eq!(out("print(-5)"), ["-5"]);
+        let error = err("local t = setmetatable({}, {}) print(-t)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to perform arithmetic on a table value")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn concat_metamethod_consults_left_then_right_and_answers_as_is() {
+        // Both operands carry __concat: the left one's answer wins.
+        assert_eq!(
+            out(
+                "local a = setmetatable({}, {__concat = function() return \"A\" end}) local b = setmetatable({}, {__concat = function() return \"B\" end}) print(a .. b)"
+            ),
+            ["A"]
+        );
+        assert_eq!(
+            out(
+                "local t = setmetatable({}, {__concat = function() return \"R\" end}) print(\"x\" .. t)"
+            ),
+            ["R"]
+        );
+        // The answer passes through as-is, number or nil (probe-pinned).
+        assert_eq!(
+            out(
+                "local t = setmetatable({}, {__concat = function() return 42 end}) print(t .. \"x\")"
+            ),
+            ["42"]
+        );
+        assert_eq!(
+            out(
+                "local t = setmetatable({}, {__concat = function() return nil end}) print(t .. \"x\")"
+            ),
+            ["nil"]
+        );
+        // No metamethod: today's typed error, verbatim.
+        let error = err("local t = setmetatable({}, {}) print(t .. \"x\")");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to concatenate a table value")),
+            "unexpected error: {error}"
+        );
+        assert_eq!(out("print(\"a\" .. 1)"), ["a1"]);
+    }
+
+    #[test]
+    fn comparison_metamethods_require_a_shared_metamethod() {
+        // One metatable variable, two attached copies: the shared
+        // __lt/__le/__eq answers all six operators (>, >= swap operands).
+        assert_eq!(
+            out(
+                "local mt = {__lt = function(a, b) return a.v < b.v end, __le = function(a, b) return a.v <= b.v end, __eq = function(a, b) return a.v == b.v end} local a = setmetatable({v = 1}, mt) local b = setmetatable({v = 2}, mt) print(a < b, a > b, a <= b, a >= b, a == b, a ~= b)"
+            ),
+            ["true\tfalse\ttrue\tfalse\tfalse\ttrue"]
+        );
+        // With only __lt, <= is not (b < a) and >= is not (a < b).
+        assert_eq!(
+            out(
+                "local mt = {__lt = function(a, b) return a.v < b.v end} local a = setmetatable({v = 1}, mt) local b = setmetatable({v = 2}, mt) print(a <= b, b <= a, a >= b, b >= a)"
+            ),
+            ["true\tfalse\tfalse\ttrue"]
+        );
+        // Answers are judged by truthiness, not by boolean type.
+        assert_eq!(
+            out(
+                "local mt = {__eq = function() return \"yes\" end} local a = setmetatable({v = 1}, mt) local b = setmetatable({v = 2}, mt) print(a == b, a ~= b)"
+            ),
+            ["true\tfalse"]
+        );
+        // Different metatables: no __lt is consulted (the 5.2 rule) and
+        // today's compare error stands.
+        let error = err(
+            "local a = setmetatable({v = 1}, {__lt = function(x, y) return true end}) local b = setmetatable({v = 2}, {__lt = function(x, y) return true end}) print(a < b)",
+        );
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to compare")),
+            "unexpected error: {error}"
+        );
+        // One-sided __eq is not consulted either: equality stays the
+        // subset's structural reading (metatable included), pinned here.
+        assert_eq!(
+            out(
+                "local a = setmetatable({v = 1}, {__eq = function() return false end}) local b = {v = 1} print(a == b)"
+            ),
+            ["false"]
+        );
+    }
+
+    #[test]
+    fn sort_consults_the_shared_lt_metamethod() {
+        assert_eq!(
+            out(
+                "local mt = {__lt = function(a, b) return a.v < b.v end} local t = {setmetatable({v = 3}, mt), setmetatable({v = 1}, mt), setmetatable({v = 2}, mt)} table.sort(t) print(t[1].v, t[2].v, t[3].v)"
+            ),
+            ["1\t2\t3"]
+        );
+        // Mixed metatables sort exactly as before: refused, table unchanged.
+        let error = err(
+            "local a = setmetatable({v = 3}, {__lt = function(x, y) return true end}) local b = setmetatable({v = 1}, {__lt = function(x, y) return true end}) local t = {a, b} table.sort(t) print(t[1].v)",
+        );
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to compare")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn tostring_print_error_and_format_consult_tostring_metamethod() {
+        assert_eq!(
+            out(
+                "print(tostring(42), tostring(\"x\"), tostring({}), tostring(nil), tostring(true))"
+            ),
+            ["42\tx\ttable\tnil\ttrue"]
+        );
+        assert_eq!(
+            out(
+                "local t = setmetatable({}, {__tostring = function() return \"TS\" end}) print(tostring(t)) print(t)"
+            ),
+            ["TS", "TS"]
+        );
+        assert_eq!(
+            out(
+                "local t = setmetatable({}, {__tostring = function() return 42 end}) print(tostring(t))"
+            ),
+            ["42"]
+        );
+        assert_eq!(
+            out(
+                "local ok, e = pcall(function() error(setmetatable({}, {__tostring = function() return \"ERRTS\" end})) end) print(ok, e)"
+            ),
+            ["false\tERRTS"]
+        );
+        assert_eq!(
+            out(
+                "print(string.format(\"%s\", setmetatable({}, {__tostring = function() return \"FM\" end})))"
+            ),
+            ["FM"]
+        );
+        let error = err(
+            "local t = setmetatable({}, {__tostring = function() return nil end}) print(tostring(t))",
+        );
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("'__tostring' must return a string")),
+            "unexpected error: {error}"
+        );
+        let error = err("print(tostring())");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("bad argument #1 to 'tostring' (value expected)")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn rawget_rawset_rawlen_bypass_metamethods() {
+        assert_eq!(
+            out(
+                "local t = setmetatable({}, {__index = function() return 99 end}) print(rawget(t, \"x\"), t.x)"
+            ),
+            ["nil\t99"]
+        );
+        assert_eq!(
+            out(
+                "local t = setmetatable({1, 2, 3}, {__len = function() return 42 end}) print(rawlen(t), #t) print(rawlen(\"hello\"))"
+            ),
+            ["3\t42", "5"]
+        );
+        // rawset statement form writes back to a plain-name table, exactly
+        // like setmetatable (slice 26's rule); a nil value removes.
+        assert_eq!(
+            out(
+                "local t = setmetatable({}, {__newindex = function() end}) rawset(t, \"x\", 3) print(t.x, rawget(t, \"x\")) local u = {x = 1} rawset(u, \"x\", nil) print(u.x)"
+            ),
+            ["3\t3", "nil"]
+        );
+        assert_eq!(out("local u = rawset({}, \"x\", 3) print(u.x)"), ["3"]);
+        let error = err("print(rawget(5, \"x\"))");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("bad argument #1 to 'rawget' (table expected, got number)")),
+            "unexpected error: {error}"
+        );
+        let error = err("print(rawlen(5))");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("bad argument #1 to 'rawlen' (table or string expected, got number)")),
+            "unexpected error: {error}"
+        );
+        let error = err("local t = {} print(rawget(t))");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("bad argument #2 to 'rawget' (value expected)")),
+            "unexpected error: {error}"
+        );
+        let error = err("local t = {} rawset(t, 1)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("bad argument #3 to 'rawset' (value expected)")),
+            "unexpected error: {error}"
+        );
+        let error = err("local t = {} rawset(t, nil, 1)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("table index is nil")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn newindex_table_form_stores_into_the_proxy() {
+        assert_eq!(
+            out(
+                "local p = {} local t = setmetatable({}, {__newindex = p, __index = p}) t.x = 9 print(t.x, rawget(t, \"x\"))"
+            ),
+            ["9\tnil"]
+        );
+        // A present key stores raw and never consults __newindex (the
+        // function would error if it were called).
+        assert_eq!(
+            out(
+                "local t = setmetatable({x = 1}, {__newindex = function() error(\"called\") end}) t.x = 2 print(t.x)"
+            ),
+            ["2"]
+        );
+    }
+
+    #[test]
+    fn newindex_function_form_rawset_idiom_stores() {
+        // The canonical idiom: rawset on the metamethod's first parameter
+        // is adopted back into the receiver (the slice-32 bridge, probe).
+        assert_eq!(
+            out(
+                "local t = setmetatable({}, {__newindex = function(s, k, v) rawset(s, k, v) end}) t.x = 9 print(t.x)"
+            ),
+            ["9"]
+        );
+        // A function that does not store leaves the key absent, as upstream.
+        assert_eq!(
+            out(
+                "local t = setmetatable({}, {__newindex = function(s, k, v) end}) t.x = 9 print(rawget(t, \"x\"))"
+            ),
+            ["nil"]
+        );
+        // Storing into a captured proxy table works through the frame.
+        assert_eq!(
+            out(
+                "local p = {} local t = setmetatable({}, {__newindex = function(s, k, v) p[k] = v end, __index = function(s, k) return p[k] end}) t.x = 9 print(t.x)"
+            ),
+            ["9"]
+        );
+        // Assigning nil to an absent key still consults __newindex.
+        assert_eq!(
+            out(
+                "local n = 0 local t = setmetatable({}, {__newindex = function(s, k, v) n = n + 1 end}) t.x = nil print(n)"
+            ),
+            ["1"]
+        );
+        // The bridge's recorded boundary: a helper-mediated rawset works
+        // on the helper's own parameter copy and is not adopted
+        // (blocked(newindex-helper-rawset)); the key stays absent.
+        assert_eq!(
+            out(
+                "local function store(s, k, v) rawset(s, k, v) end local t = setmetatable({}, {__newindex = function(s, k, v) store(s, k, v) end}) t.x = 9 print(rawget(t, \"x\"))"
+            ),
+            ["nil"]
+        );
+        // No metatable: the raw store is unchanged.
+        assert_eq!(out("local t = {} t.x = 1 print(t.x)"), ["1"]);
+    }
+
+    #[test]
+    fn suspension_inside_a_newindex_metamethod_replays_identically() {
+        let program = "local t = setmetatable({}, {__newindex = function(s, k, v) local e, c = os.pullEvent('modem_message') rawset(s, k, c) end}) t.x = 1 print(t.x)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["65536"]);
     }
 
     // ------------------------------------------------------------- string library

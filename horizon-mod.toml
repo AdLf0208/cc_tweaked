@@ -111,8 +111,20 @@ name = "CC: Tweaked"
 # blocked(lua-date-format), the host-clock sources stay
 # blocked(host-clock) and os.time's date-table form stays
 # blocked(lua-date-table).
+# 0.2.31 is the remaining metamethods proven mintable under
+# deterministic replay: __len beside rawlen, __unm, __concat, the
+# comparison metamethods (__lt/__le/__eq under Lua 5.2's shared-
+# metamethod rule, which also unblocks table.sort's default order),
+# __tostring through tostring/print/error/string.format, the rawget/
+# rawset/rawlen family, and __newindex in both forms (a table proxy
+# stores into the proxy; a function receives the receiver copy and its
+# first parameter is adopted back, so the canonical rawset idiom
+# stores). Assignment intermediates stay raw
+# (blocked(no-newindex-intermediate-index)) and a helper-mediated
+# rawset inside a __newindex function is not adopted
+# (blocked(newindex-helper-rawset)).
 # The registry entry, the file name and the release must agree.
-version = "0.2.30"
+version = "0.2.31"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -305,7 +317,19 @@ os.epoch reads over recorded level day-time samples (so a pre-suspension
 read replays byte-identical), the computerID alias, and os.shutdown and
 os.reboot halting the pass to power the computer off or restart it. The
 host-clock sources, os.date, the os.time date-table form and the
-filesystem loaders stay recorded blocked gaps. Complete CCPL source
+filesystem loaders stay recorded blocked gaps. At 0.2.31 the
+remaining metamethods join the subset: the length operator consults
+__len (rawlen reads the raw border), unary minus consults __unm,
+concatenation consults __concat left then right, and the comparison
+operators consult __lt, __le and __eq under Lua 5.2's shared-metamethod
+rule (which also lets table.sort order tables through __lt);
+__tostring answers through tostring, print, error and string.format;
+rawget and rawset read and store without metamethods; and indexed
+assignment consults __newindex — a table proxy stores into the proxy,
+a function receives the receiver and its first parameter is adopted
+back so the canonical rawset idiom stores, while a present key always
+stores raw. Assignment intermediates stay raw, and a helper-mediated
+rawset inside a __newindex function is not adopted. Complete CCPL source
 inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as
