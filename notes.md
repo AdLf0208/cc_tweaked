@@ -3,14 +3,16 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.34` (coroutines and metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, the math library, floor-modulo `%` and floor division `//`, and the os library surface proven mintable under deterministic replay — `os.version`, `os.pullEventRaw`, `os.queueEvent`, `os.sleep`, the computer label pair, recorded `os.clock` and ingame time/day/epoch reads, `os.shutdown`/`os.reboot`, and the remaining metamethods proven mintable under replay — `__len` with `rawlen`, `__unm`, `__concat`, the comparison metamethods under the shared-metamethod rule, `__tostring` through `tostring`/`print`/`error`, the raw family and `__newindex` in both forms, coroutines
+**Format: the flat SDK package (mod API `0.2`), version `0.2.35` (coroutines and metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, the math library, floor-modulo `%` and floor division `//`, and the os library surface proven mintable under deterministic replay — `os.version`, `os.pullEventRaw`, `os.queueEvent`, `os.sleep`, the computer label pair, recorded `os.clock` and ingame time/day/epoch reads, `os.shutdown`/`os.reboot`, and the remaining metamethods proven mintable under replay — `__len` with `rawlen`, `__unm`, `__concat`, the comparison metamethods under the shared-metamethod rule, `__tostring` through `tostring`/`print`/`error`, the raw family and `__newindex` in both forms, coroutines
 (`create`/`resume`/`yield`/`wrap`/`status`/`running` as a resume-log
 replay), the term library's screen-observable surface (`write` at
 an unclamped cursor, `clear`, `clearLine`, `setCursorPos`/
 `getCursorPos`, `scroll`, `getSize`, `isColor`), and the monitors
 term surface over per-monitor state (`peripheral.call` `write`,
 `clear`, `clearLine`, `setCursorPos`/`getCursorPos`, `getSize`,
-`scroll`, `isColor`, and the stored text-scale pair) — in the Lua subset).** The retired
+`scroll`, `isColor`, and the stored text-scale pair, and wrapped
+monitors with `term.redirect`/`term.current` over that state) — in the
+Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -177,6 +179,16 @@ the advanced flag behind `isColor`, and the stored text-scale pair in
 half steps; the colour family stays `blocked(term-colour-screen)` and
 cursor blink stays `blocked(term-cursor-blink)`;
 `runtime.rs` changes again;
+`0.2.35` is **slice 36 — wrapped monitors + term redirect** (§"Slice 36"
+below): `peripheral.wrap` builds the upstream closure table over
+`peripheral.call` (nil where nothing answers), `term.redirect`
+retargets `print` and the `term.*` functions at a wrapped monitor or
+any terminal table and returns the previous target,
+`term.current` answers the current target, and a routed `print` runs
+bios's write over the target's methods — all transient per pass, so
+monitor writes replay exactly once through slice 35's snapshot;
+`term.native` stays `blocked(term-redirect)`; `runtime.rs` changes
+again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -299,7 +311,12 @@ One block, one program, one observable:
    (0.2.34: the same cursor model per monitor behind
    `peripheral.call`, multi-value reads expanding, `isColor` answering
    the block's advanced flag and the text-scale pair storing halves;
-   see slice 35),
+   see slice 35), wrapped monitors and term redirect (0.2.35:
+   `peripheral.wrap` closure tables over `peripheral.call`,
+   `term.redirect` retargeting print and the term functions and
+   returning the previous target, `term.current` answering the
+   target; `term.native` stays `blocked(term-redirect)`; see
+   slice 36),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -481,6 +498,7 @@ tick and in all four commands. The two screenshots are the proof.
 | The three computers' terminals | one terminal and one ink for all three: the advanced computer's colour palette and the command computer's `commands.exec` are not modelled | the advanced terminal prints in colour and a command computer runs commands from Lua |
 | `print` against the `term` cursor (slice 34) | `print` keeps the append-and-wrap line model and neither reads nor moves the cursor; `term.write` splices at the cursor row of the shared buffer, and the colour/blink/redirect kin are blocked by symbol | bios `print` is Lua driving the real cursor; the terminal carries colour cells and can be redirected |
 | Monitor terminals (slice 35) | each monitor block is its own fixed 16 by 10 terminal at any text scale (the scale is stored and validated but resizes and clears nothing), groups of edge-connected monitors do not merge, and the terminal and scale persist in the saved compound across a reload; two computers writing one monitor interleave by whole-pass commits (last commit wins) | upstream groups connected monitors into one terminal sized by the multiblock-and-scale formula, a scale change resizes and clears it, nothing of it is saved, and writers share the one live terminal |
+| Redirect routing (slice 36) | `term.native` stays `blocked(term-redirect)` (no native-table value exists; `term.current`'s native sentinel fields route like `term.*` while redirected); a missing term method on a redirect target answers the stub wording at dispatch time instead of being installed on the caller's table; a wrapped monitor has no `getTextScale` field (the port's method list omits it, though `peripheral.call` answers it); routed `print` counts chars where bios counts bytes; a wrapped closure calls the program-visible `peripheral.call`, so defining a global `peripheral` shadows it (upstream's closure holds the module table) | upstream installs missing-method stubs on the target at redirect time, `term.native()` answers the Java table at any redirect state, wrap fields include `getTextScale`, and bios `write` measures words in bytes |
 | The command computer's recipe | gold ingots around `minecraft:command_block` (26.3 has no `c:` tags) | the same shape with the `c:ingots/gold` tag |
 | Loot | self-drop with `survives_explosion` | the jar's table is gated on `computercraft:block_named` / `has_id` / `player_creative`, three custom conditions 26.3 does not have (recorded gap: a named/ID'd computer keeps its label upstream) |
 | Recipe | stone ×7 + `minecraft:redstone` + `minecraft:glass_pane` | the same shape with `c:dusts/redstone` and `c:glass_panes` (26.3 ships no `c:` tags) |
@@ -539,8 +557,9 @@ recorded above, not by reproducing a broken behaviour.
   `setCursorPos`/`getCursorPos`/`getSize`/`scroll`/`isColor` over the
   line buffer; the colour family and `blit` stay
   `blocked(term-colour-screen)`, cursor blink stays
-  `blocked(term-cursor-blink)`, `redirect`/`current`/`native` stay
-  `blocked(term-redirect)`, see slice 34; the monitors term surface over
+  `blocked(term-cursor-blink)`, `redirect`/`current` minted in 0.2.35
+  over wrapped and custom terminal tables while `native` stays
+  `blocked(term-redirect)`, see slices 34+36; the monitors term surface over
   per-monitor state is 0.2.34 done: the same methods behind
   `peripheral.call` with multi-value reads, the advanced flag behind
   `isColor` and the stored text-scale pair, see slice 35), `#` on tables,
@@ -559,7 +578,8 @@ recorded above, not by reproducing a broken behaviour.
   per-monitor state behind `peripheral.call` (their colour cells stay
   `blocked(term-colour-screen)`, cursor blink stays
   `blocked(term-cursor-blink)`, `monitor_touch`/`monitor_resize` have no
-  source, and `peripheral.wrap`/`term.redirect` stay
+  source, and since 0.2.35 `peripheral.wrap` and `term.redirect`/
+  `term.current` run over that state while `term.native` stays
   `blocked(term-redirect)`), and the drive answers
   the same key with its one type and eleven method names, reading its presence
   from the jar's `state` property. Each remaining block is its own family.
@@ -4057,51 +4077,238 @@ exit 0 (1/1; `monitorterm-0.2.34-verify-package.log`).
 > blocked(term-colour-screen) and cursor blink stays
 > blocked(term-cursor-blink). Complete CCPL source inside the package.
 
+## Slice 36 (0.2.35) — wrapped monitors + term redirect/current
+
+**The gap line it comes from** (slice 35's `## Next slice`): *"wrapped
+monitors and term redirect — probe first, then implement only what the
+probe proves mintable of `peripheral.wrap` plus
+`term.redirect`/`term.current` over the per-monitor state slice 35
+landed"* beside slice 34's `blocked(term-redirect)`. The full probe is
+`../_shared/evidence/computercraft/repin-11cd443/monitorredirect-probe-0.2.35.md`
+(ROM sources in `monitorredirect-probe/` beside it), recorded before any
+code; the verdicts below are its summary. The probe pinned the first
+element before minting: wrap the fresh right monitor, clear it through
+the wrapped table, redirect to it, `print("hi")`, restore — the monitor
+lines are exactly `hi` with its cursor at (1, 2), and the receiver
+prints `true`, `true` for the captured-current and restored-current
+identities.
+
+**Probe first (recorded measurement).** Three ROM sources reconcile:
+`rom/apis/peripheral.lua` (`wrap` returns nil where `getMethods` does,
+else a table with the `{__name="peripheral", name, type, types}`
+metatable and one vararg closure per method forwarding to
+`peripheral.call`), `rom/apis/term.lua` (the wrapper holds `native`
+and `redirectTarget`; `redirect` expects a table, returns the previous
+target, and installs missing-method stubs; `current` answers the
+target by identity; every other `term.*` dispatches through it), and
+`bios.lua` (`print`/`write` are the `term.*` calls — getSize,
+getCursorPos, write, setCursorPos, scroll — so a routed print is that
+algorithm over the target). Slice 35's snapshot interaction was
+re-derived from the tick: working monitor copies commit at pass end
+even while suspended, the initial snapshot folds back and is cleared
+only on completion, so a resumed pass re-seeds from the initial state
+and routed writes land exactly once; redirect state is transient per
+pass and re-derives from the chunk. Against this port the wrap table,
+the redirect swap and the routed dispatch are mintable over the same
+`peripheral_call_multi` door; there is no native-table value, so
+`term.native` stays blocked and `current`'s native answer is a
+sentinel table of the minted term builtins, recognised structurally
+when handed back to `redirect`.
+
+**Coverage of the redirect slice**
+
+| family | state | how |
+|---|---|---|
+| first element (wrap + clear + setCursorPos(1, 1) + redirect + `print("hi")` + restore -> monitor `hi`, cursor (1, 2), identities `true`, `true`) | **tested** | unit (`runtime::tests::wrapped_monitor_redirect_prints_to_the_monitor_and_restores`); in game phase AS: receiver `true|true|1<TAB>2`, monitor exactly `hi` |
+| `peripheral.wrap` dispatch + metatable (`__name`, `name`) | **tested** | unit (same test: `peripheral<TAB>right`); in game phase AS through `m.clear()` |
+| `peripheral.wrap` absent -> nil, bad argument wording | **tested** | unit; in game phase AS: `peripheral.wrap("top")` (air above the receiver) prints `nil` |
+| routed `term.*` (setCursorPos/write/getSize/isColor over the monitor) | **tested** | unit; in game phase AS: captures print `16<TAB>10<TAB>false`, monitor exactly `ha` |
+| routed `print` (bios write: cursor advance + newline) | **tested** | unit (first element + replay test); in game phase AS (`hi`, `haonce`) |
+| `term.redirect` restore through the returned previous target | **tested** | unit; in game phase AS (post-restore prints reach the receiver) |
+| `term.current` native sentinel + equality | **tested** | unit (`current_before_redirect_is_the_native_sentinel`); in game phase AS identities |
+| `term.redirect` bad argument (number, missing) | **tested** | unit: the shared `table expected` wording via `pcall` |
+| missing-method stub (`redirect({})` then `term.write`) | **tested** | unit; in game phase AS: `Redirect object is missing method write.` |
+| routed colour kin | **blocked(term-colour-screen)** | unit: routed `setTextColour` answers the monitor's own blocked wording; native `term.*` refusals unchanged (phase AQ) |
+| `term.native` | **blocked(term-redirect)** | unit (the renamed slice-34 test); in game phase AS: `false<TAB>term.native is blocked(term-redirect)` |
+| suspension replay exactly once (timer) | **tested** | unit (snapshot-reseeded stub); in game phase AS: monitor exactly `haonce`, receiver `done` after silent suspension |
+| routed effects in a coroutine prefix segment | **blocked(coroutine-prefix-effect)** / suppressed print | unit: routed `term.write` refuses on replay (`false` plus the door message, thread dead, first landing kept); routed `print` suppressed with no second monitor landing |
+| per-monitor isolation + third computer | **tested** | in game phase AS: back monitor empty, third computer `nil` |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) + AE (varargs) + AF (pcall) + AG (literals) + AH (generic for) + AI (metamethods) + AJ (strings) + AK (tables) + AL (math) + AM (operators) + AN (os) + AO (metamethods2) + AP (coroutines) + AQ (term) + AR (monitor term) regression | **tested** | same default run, before AS |
+
+**Semantics adopted (each unit-tested):** `peripheral.wrap(side)`
+mints a table of vararg function values whose body is the owned call
+`peripheral.call(side, method, ...)` over the world's method list,
+with upstream's metatable (`__name`, `name`, `type`, `types` with its
+lookup back-fill); absent sides answer nil. The machine holds one
+redirect target (native, or a stored table value), transient per
+pass; `term.redirect` expects a table, returns the previous target
+(the native sentinel while native — a table of the minted term
+builtins, recognised by structural equality on the way back), and
+never routes itself. Routed `term.*` calls dispatch by raw field
+lookup (either artefact spelling) through the same call machinery;
+a missing field answers `Redirect object is missing method <k>.`
+at dispatch time rather than by mutating the caller's table (the
+subset's value tables — recorded deviation), and a minted term
+builtin field runs the native core so self-referential targets cannot
+loop. Routed `print` is bios's write over the target dispatch
+(word wrap, chunking, newline via setCursorPos/scroll, lengths in
+chars). Mutators keep slice 33's prefix door and prints keep its
+prefix suppression, now also covering routed peripheral calls.
+Snapshot rule, stated: wrapped/current values contain function
+values, so the existing doors refuse them at rednet/queue boundaries
+and the saved-event encoding carries them as nil; replay re-mints
+them per pass, and monitor state replays through slice 35's
+invocation snapshot unchanged. Slice 34's `blocked(term-redirect)`
+record moves for `redirect` and `current` only and stands for
+`native`.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.35-monitorredirect.log`).**
+
+```
+test result: FAILED. 392 passed; 7 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+
+Every failure is a new slice-36 test on the absent surface
+(`attempt to call a nil value (global 'peripheral.wrap')`,
+`term.current is blocked(term-redirect)` and siblings).
+Green: **400 tests** (392 before + 8), clippy `-D warnings` 0,
+`fmt --check` clean (`monitorredirect-0.2.35-ladder.log` is the green
+run, kept whole: fmt applied then checked, clippy, then the test run).
+`runtime.rs` sha256
+`88215591f984f4e5e6766e0d92d12c294fafa7515a8226b913ffebe01bce2d02`.
+Three harness findings were fixed on the way (recorded in the phase
+comments): phase AQ's `term.current` answer is now returned, not
+discarded as a statement; phase AS pins the monitor cursor to (1, 1)
+after its clear (clear never moves the cursor) in a whitespace-compact
+program under the 256-character chat cap; and the absent-wrap leg
+wraps `top` (air), the receiver's `left` holding its phase-T modem.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AS, G; the launcher build logged `Compiling computercraft
+(1 of 1)`, `computercraft 0.2.35`):
+```
+== AS: wrapped monitors + term.redirect/current over per-monitor state ==
+  the redirect identity and restore prints: true|true|1<TAB>2
+  the right monitor after the redirected print: hi
+  the routed term size and colour answers: 16<TAB>10<TAB>false
+  the right monitor after the routed term write: ha
+  the redirect timer program suspended silent before its second:
+  the redirect timer program's screen after its due ticks: done
+  the redirect timer program replayed the print exactly once (receiver): done
+  the right monitor after the replayed routed print: haonce
+  the absent wrap and the blocked native kin: nil|false<TAB>term.nativ|e is blocked(ter|m-redirect)
+  the missing-method stub wording: false<TAB>Redirect o|bject is missing| method write.
+  the back monitor unchanged by the redirected programs:
+  the third computer unchanged by the redirect programs: nil
+PASS: … (+ EXIT:0)
+```
+
+Phases V through AR are green earlier in the same run (phase AQ now
+reads `true<TAB>table` for its returned `term.current()`, the sentinel
+this slice mints). `SELFTEST=monitor-redirect` expects `ho` and ends
+`FAIL: the right monitor after the redirected print: expected [ho], got
+[hi] …` + `EXIT:1` at phase AS (`e2e-selftest-monitorredirect.log`, both
+evidence copies, sha256
+`c2fe56bb0eea5b612c47eead5693928f344b934185e1f2dbf79c8580641879f0`;
+V–AR green before it in that run). No screenshot leg was run
+(`--offscreen` chat/screen readouts only; the claim has no rendered
+output and no visual check is claimed), so no colour state was minted.
+The older `SELFTEST` legs were not re-run at 0.2.35; their logs remain
+the earlier runs and are not claimed here.
+
+**Delivered package 0.2.35:** **262,976 B**, sha256
+`6d5d099f30098c5aad6f2d1a4e9f0ef722c83cae59176b7307e2b5b935ffcd2c`,
+186 entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`monitorredirect-0.2.35-build.log`). `check` exit 0
+(`computercraft 0.2.35 (native-mod, format native-1/11cd443…/e59da909…, for 26.3)`),
+`fits` exit 0 (`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin
+channel and `--build` naming the full pin sha) (same log);
+`verify-sdk-package.py computercraft` exit 0 (1/1; in
+`monitorredirect-0.2.35-launcher-build.log`, its tests line reads the
+stale evidence `sdk-test.log` (95), the same reading as slices 28-35 —
+the fresh count is the ladder log's 400).
+
+### Changelog for the update (append to the 0.2.34 record)
+
+> Changes in 0.2.35 — **wrapped monitors and term redirect**. Programs
+> can now wrap a peripheral beside them with peripheral.wrap (the
+> upstream closure table over peripheral.call, nil where nothing
+> answers) and redirect print and the term functions at it with
+> term.redirect: term.current answers the current target, redirect
+> returns the previous one so restoring is one call, a routed print
+> runs bios's write over the monitor methods, and the ROM monitor
+> shape (wrap, redirect, run, restore) works end to end. A target
+> missing a term method answers the upstream stub wording, and
+> term.native stays blocked(term-redirect). Complete CCPL source
+> inside the package.
+
 ## Next slice
 
-**Family:** **wrapped monitors and term redirect — probe first, then
-implement only what the probe proves mintable of `peripheral.wrap`
-plus `term.redirect`/`term.current` over the per-monitor state slice
-35 landed.**
-**Gap line:** slice 34's `blocked(term-redirect)` and slice 35's
-probe record that the ROM `monitor` program reaches its display
-through `peripheral.wrap(sName)` + `term.redirect(monitor)` (with its
-`monitor_resize` -> `term_resize` translation), neither of which the
-subset has today. **What the probe must decide:** how a wrapped
-peripheral table is minted in this subset (function values closing
-over the side, calling through the multi door), whether the machine's
-terminal can be retargeted at a monitor's `MonitorState` for `print`
-and the `term.*` builtins under deterministic replay (the invocation
-snapshot already commits monitor state at pass end), and what
-`term.current` answers while redirected and after restore.
-**Why it fits the tier (`deep`):** slice 35 put the per-monitor
-terminal, its persistence and its snapshot behind the same machine;
-redirect is the remaining routing, and it is what makes the ROM
-`monitor` program's shape runnable. Colour/blink parts keep slice
-34's blocked symbols per part.
+**Family:** **the rest of the peripheral library — probe first, then
+implement only what the probe proves mintable of `peripheral.find`,
+`peripheral.getMethods`, `peripheral.isPresent`, `peripheral.hasType`
+and `peripheral.getName` (plus `peripheral.getType` on a wrapped
+table) over the six sides.**
+**Gap line:** `rom/apis/peripheral.lua`'s remaining surface beside the
+asking half this port now has (`getType`/`getNames`/`call` on a side,
+and `wrap` since slice 36). Slice 36's probe recorded the wrapped
+table's identity metatable (`__name`, `name`, `type`, `types`) that
+upstream's table forms of `getType`/`hasType`/`getName` read back.
+**What the probe must decide:** the side enumeration (`rs.getSides`
+names and order), how `find` answers (zero or more wrapped tables,
+the optional filter function, multiple-return expansion into a
+constructor), the absent-side answers (`getMethods` nil, `isPresent`
+false), and the type-string question — upstream types are bare
+(`"monitor"`) while this port namespaces its answers
+(`computercraft:monitor`), so `find`'s matching rule must be pinned
+by the probe before minting.
+**Why it fits the tier (`deep`):** slice 36 landed the wrapped table
+`find` returns; the remaining library is the same asking half over
+the same `World` door, and it is what ROM programs use to locate a
+peripheral without knowing its side.
 **In-game assertion:** the probe pins the exact first element before
-minting; candidate shape — `local m = peripheral.wrap("right")
-term.redirect(m) print("hi")` then restore, with the right monitor
-screen reading exactly `hi`, the receiver screen reading its own
-post-restore print, and a `SELFTEST=monitor-redirect` inverting that
-element to `FAIL`/`EXIT:1` at the new phase, phases V–AR green in the
-same run. (The pattern functions stay `blocked(pattern-engine)`;
-`require`/`dofile` and the `os.run` family stay
-`blocked(fs-loadfile)`; slice 32's
+minting; candidate shape — `local t = {peripheral.find("computercraft:monitor")}
+print(#t)` with the receiver printing the count and `t[1].write("hi")`
+landing on the right monitor, and a `SELFTEST=peripheral-find`
+inverting that element to `FAIL`/`EXIT:1` at the new phase, phases
+V–AS green in the same run. (The pattern functions stay
+`blocked(pattern-engine)`; `require`/`dofile` and the `os.run` family
+stay `blocked(fs-loadfile)`; slice 32's
 `blocked(no-newindex-intermediate-index)` and
 `blocked(newindex-helper-rawset)`, slice 28's
 `blocked(pcall-table-writeback)` and
 `blocked(invalid-order-detection)`, slice 33's
 `blocked(coroutine-host-suspend)`,
 `blocked(coroutine-prefix-effect)` and
-`blocked(coroutine-builtin-body)`, and slices 34/35's
-`blocked(term-colour-screen)`, `blocked(term-cursor-blink)` and
-`blocked(term-redirect)` (except where this slice supersedes parts)
-stay recorded open.)
+`blocked(coroutine-builtin-body)`, slices 34/35's
+`blocked(term-colour-screen)` and `blocked(term-cursor-blink)`, and
+slice 36's remaining `blocked(term-redirect)` for `term.native` stay
+recorded open.)
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.34, 256,808 B, sha256 `e87d8dda76fa3924f6eb1694ca95f5031c58178954ecde1e229286d0586626cf`, 186 entries, at the pin
+**Current — 0.2.35, 262,976 B, sha256 `6d5d099f30098c5aad6f2d1a4e9f0ef722c83cae59176b7307e2b5b935ffcd2c`, 186 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-36 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `monitorredirect-probe-0.2.35.md` (the
+per-part probe, ROM sources in `monitorredirect-probe/`), `red-0.2.35-monitorredirect.log`
+(the runtime red run, `392 passed; 7 failed`, `TEST_EXIT:101`),
+`monitorredirect-0.2.35-ladder.log` (fmt 0, fmt --check 0, clippy `-D warnings` 0, **400 passed**),
+`monitorredirect-0.2.35-build.log` (two lock-free builds `cmp`-identical; `check` 0 and
+`fits` 0 in the same log, `--build` naming the full pin sha),
+`monitorredirect-0.2.35-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.35`, `verify-sdk-package.py` exit 0, 1/1 in the same log),
+and `e2e-default.log` (phases A–AS, G;
+phase AS printing exactly `true|true|1<TAB>2`, `hi`, `16<TAB>10<TAB>false`, `ha`,
+`done`, `haonce`, `nil|false<TAB>term.nativ|e is blocked(ter|m-redirect)`,
+`false<TAB>Redirect o|bject is missing| method write.`, ``, `nil`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK/AL/AM/AN/AO/AP/AQ/AR green earlier in the same run) /
+`e2e-selftest-monitorredirect.log` (`FAIL` + `EXIT:1` at phase AS, expected
+`ho`, got `hi`) — the same selftest log is copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.35; `check-e2e-logs.py computercraft --strict` counts both copies (64 logs).
+
+**Previous — 0.2.34, 256,808 B, sha256 `e87d8dda76fa3924f6eb1694ca95f5031c58178954ecde1e229286d0586626cf`, 186 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-35 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `monitor-probe-0.2.34.md` (the
 per-part probe, raw javap in `monitor-probe/`), `red-0.2.34-monitorterm.log`

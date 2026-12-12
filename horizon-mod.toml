@@ -154,8 +154,18 @@ name = "CC: Tweaked"
 # scale in half steps (0.5 to 5, refusing outside). The colour family
 # and blit stay blocked(term-colour-screen) and cursor blink stays
 # blocked(term-cursor-blink), inherited from the term library slice.
+# 0.2.35 is wrapped monitors plus term redirect/current over the
+# per-monitor state: peripheral.wrap builds the upstream table of
+# closures over peripheral.call (nil where no peripheral answers),
+# term.redirect retargets print and the term functions at a wrapped
+# monitor or any terminal table (a missing method answers the upstream
+# stub wording), term.current answers the current target and redirect
+# returns the previous one so the ROM monitor shape restores, and a
+# routed print runs bios's write over the target methods. Route state
+# is transient per pass and monitor writes replay exactly once through
+# slice 35's snapshot. term.native stays blocked(term-redirect).
 # The registry entry, the file name and the release must agree.
-version = "0.2.34"
+version = "0.2.35"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -385,7 +395,15 @@ multi-value reads expand as upstream answers them, isColor answers the
 advanced flag, and getTextScale/setTextScale keep a stored scale in half
 steps from 0.5 to 5. The colour family and blit stay
 blocked(term-colour-screen) and cursor blink stays
-blocked(term-cursor-blink). Complete CCPL source
+blocked(term-cursor-blink). At 0.2.35 a program can wrap a peripheral
+beside it (peripheral.wrap answering the upstream closure table, or nil
+where nothing answers), redirect print and the term functions at the
+wrapped table with term.redirect (term.current answering the target,
+redirect returning the previous one so a restore is one call), and run
+the ROM monitor shape: print to the monitor while redirected, then
+restore. A missing term method on the target answers the upstream stub
+wording, term.native stays blocked(term-redirect), and the colour and
+blink kin keep their blocked symbols on either target. Complete CCPL source
 inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as

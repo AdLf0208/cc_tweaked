@@ -127,6 +127,10 @@
 #                        screen inverted: the right monitor must read
 #                        `ho` instead of `hi`, so the run reaches
 #                        phase AR and fails there
+#   SELFTEST=monitor-redirect (0.2.35) the wrapped-monitor redirect
+#                        inverted: the right monitor must read `ho`
+#                        instead of the redirected print's `hi`, so
+#                        the run reaches phase AS and fails there
 
 #   GAME=$CONTROL_GAME   the same Nightly without the package: the first
 #                  assertion (the item exists) fails, which is the differential
@@ -1772,9 +1776,9 @@ expect_lines "$RX" "$RZ" "$(printf 'hallo|3\t1')" "the term overwrite and cursor
 run_program "$RX" "$RZ" 'term.write("one") term.setCursorPos(1, 2) term.write("two") term.setCursorPos(1, 3) term.write("six") term.scroll(1) term.setCursorPos(1, 2) term.clearLine() term.write("x")'
 ctl wait 4 >/dev/null
 expect_lines "$RX" "$RZ" "two|x" "the term scroll and clearLine"
-run_program "$RX" "$RZ" 'print(term.getSize()) print(term.isColor()) local ok, e = pcall(function() term.setTextColour(1) end) print(ok, e) local ok2, e2 = pcall(function() term.current() end) print(ok2, e2)'
+run_program "$RX" "$RZ" 'print(term.getSize()) print(term.isColor()) local ok, e = pcall(function() term.setTextColour(1) end) print(ok, e) local ok2, e2 = pcall(function() return term.current() end) print(ok2, e2)'
 ctl wait 4 >/dev/null
-expect_lines "$RX" "$RZ" "$(printf '16\t10|false|false\tterm.setTe|xtColour is bloc|ked(term-colour-|screen)|false\tterm.curre|nt is blocked(te|rm-redirect)')" "the term size, colour flag and blocked kin"
+expect_lines "$RX" "$RZ" "$(printf '16\t10|false|false\tterm.setTe|xtColour is bloc|ked(term-colour-|screen)|true\ttable')" "the term size, colour flag and blocked kin"
 # The differential: the term programs ran only on the receiver; the
 # third computer's screen is still its phase-Y `nil`.
 expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the term programs"
@@ -1837,6 +1841,57 @@ expect_lines $((RX + 1)) "$RZ" "haxello" "the right monitor after the replayed w
 # The differential: the monitor programs ran only on the receiver; the
 # third computer's screen is still its phase-Y `nil`.
 expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the monitor programs"
+
+echo "== AS: wrapped monitors + term.redirect/current over per-monitor state =="
+# 0.2.35 (slice 36). The required leg (probe-pinned first element): wrap
+# the right monitor, redirect print to it, and the monitor reads exactly
+# `hi` with its cursor at (1, 2) after bios's newline, while
+# term.current() is the wrapped table until the restore answers the same
+# sentinel back. `SELFTEST=monitor-redirect` expects `ho`, failing here.
+MONITORREDIRECT_EXPECTED="hi"
+if [ "$SELFTEST" = monitor-redirect ]; then
+    echo "  selftest monitor-redirect: asserting the redirected monitor reads ho (must FAIL)"
+    MONITORREDIRECT_EXPECTED="ho"
+fi
+# Compact spacing: with the run-command prefix the line caps at 256
+# characters (the spaced form truncated mid-string; phase AO's finding).
+run_program "$RX" "$RZ" 'local m=peripheral.wrap("right")m.clear()m.setCursorPos(1,1)local old=term.redirect(m)local cur=term.current()print("hi")term.redirect(old)print(cur==m)print(term.current()==old)print(peripheral.call("right","getCursorPos"))'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true|true|1\t2')" "the redirect identity and restore prints"
+expect_lines $((RX + 1)) "$RZ" "$MONITORREDIRECT_EXPECTED" "the right monitor after the redirected print"
+# Routed term.*: the cursor write and the size/colour answers come from
+# the monitor, captured while redirected and printed after the restore.
+run_program "$RX" "$RZ" 'local m = peripheral.wrap("right") local old = term.redirect(m) term.setCursorPos(1, 1) term.write("ha") local w, h = term.getSize() local c = term.isColor() term.redirect(old) print(w, h, c)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf '16\t10\tfalse')" "the routed term size and colour answers"
+expect_lines $((RX + 1)) "$RZ" "ha" "the right monitor after the routed term write"
+# The replay leg: the routed print lands before a timer suspension; the
+# resumed pass replays from the invocation snapshot, so it lands once.
+run_program "$RX" "$RZ" 'local m = peripheral.wrap("right") local old = term.redirect(m) print("once") local id = os.startTimer(1) local e, t = os.pullEvent("timer") term.redirect(old) print("done")'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "" "the redirect timer program suspended silent before its second"
+got=""
+for _ in $(seq 1 60); do
+    ctl wait 6 >/dev/null
+    got=$(screen_lines_poll "$RX" "$RZ")
+    [ "$got" = "done" ] && break
+done
+echo "  the redirect timer program's screen after its due ticks: $got"
+expect_lines "$RX" "$RZ" "done" "the redirect timer program replayed the print exactly once (receiver)"
+expect_lines $((RX + 1)) "$RZ" "haonce" "the right monitor after the replayed routed print"
+# wrap on a side with no peripheral answers nil, and term.native stays
+# blocked(term-redirect) (slice 36's per-part verdict).
+run_program "$RX" "$RZ" 'print(peripheral.wrap("top")) local ok, e = pcall(function() return term.native() end) print(ok, e)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'nil|false\tterm.nativ|e is blocked(ter|m-redirect)')" "the absent wrap and the blocked native kin"
+# A target with no term fields redirects, then answers the stub wording.
+run_program "$RX" "$RZ" 'local old = term.redirect({}) local ok, e = pcall(function() term.write("x") end) term.redirect(old) print(ok, e)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\tRedirect o|bject is missing| method write.')" "the missing-method stub wording"
+# Isolation: the back advanced monitor was never redirected to, and the
+# third computer is still its phase-Y nil.
+expect_lines "$RX" $((RZ + 1)) "" "the back monitor unchanged by the redirected programs"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the redirect programs"
 
 echo "== G: a computer placed by hand faces the player (the block moment) =="
 # `state_for_placement` is a block moment, so `/setblock` never exercises it: the item has to be

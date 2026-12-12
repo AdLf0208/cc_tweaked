@@ -80,9 +80,10 @@ pub fn facing_for_placement(yaw: f32) -> &'static str {
 /// The `term` library (slice 34) rides the same buffer with a cursor:
 /// `cursor_x`/`cursor_y` are the API's 1-based coordinates, stored
 /// unclamped exactly as upstream stores them (its probe:
-/// `term-probe-0.2.33.md`). `print` keeps its append-and-wrap model and
-/// neither reads nor moves the cursor; `term.write` splices at the
-/// cursor row of the shared lines.
+/// `term-probe-0.2.33.md`). While native, `print` keeps its
+/// append-and-wrap model and neither reads nor moves the cursor;
+/// `term.write` splices at the cursor row of the shared lines. While
+/// redirected (slice 36) both route to the target instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Terminal {
     width: usize,
@@ -552,6 +553,7 @@ pub fn run_events_with(
         captured_first_param: None,
         coroutine_stack: Vec::new(),
         next_thread_id: 1,
+        redirect: RedirectTarget::Native,
     };
     match machine.run(&chunk) {
         Ok(()) => Ok(Outcome::Done),
@@ -1965,10 +1967,11 @@ pub enum LuaValue {
 /// a `math.floor` field read mints the value and a named `math.floor(…)`
 /// call reaches the same implementation; `math.random` draws from the
 /// per-pass generator on the `Machine`, so replay re-derives its stream.
-/// The `Term*` variants are the term library (slice 34): a `term.write`
-/// field read mints the value and a named `term.write(…)` call reaches
-/// the same implementation over the machine's terminal, whose recoloured
-/// and redirecting kin are blocked by symbol on call (see the probe).
+/// The `Term*` variants are the term library (slices 34+36): a
+/// `term.write` field read mints the value and a named `term.write(…)`
+/// call reaches the same implementation over the machine's terminal —
+/// or over the redirect target while `term.redirect` has retargeted it
+/// (slice 36); the recoloured kin are blocked by symbol on call.
 /// Every other named builtin (`print`, `os.pullEvent`, …)
 /// stays a name, not a value, as before. Equality is
 /// by kind, as a function's identity is; a builtin never equals a
@@ -2123,11 +2126,11 @@ pub enum BuiltinFunction {
     TermSetCursorBlink,
     /// `term.getCursorBlink`: `blocked(term-cursor-blink)`.
     TermGetCursorBlink,
-    /// `term.redirect`: `blocked(term-redirect)`.
+    /// `term.redirect`: retargets print/term output (slice 36).
     TermRedirect,
-    /// `term.current`: `blocked(term-redirect)`.
+    /// `term.current`: answers the current redirect target (slice 36).
     TermCurrent,
-    /// `term.native`: `blocked(term-redirect)`.
+    /// `term.native`: `blocked(term-redirect)` (no native-table value).
     TermNative,
 }
 
@@ -3012,6 +3015,113 @@ impl Flow {
     }
 }
 
+/// Where `print` and the `term.*` builtins write (slice 36): the
+/// computer's own terminal, or a redirect target table (`term.redirect`).
+/// Transient to one execution pass like `steps` and `cursor`: a fresh
+/// pass starts native and replay re-derives the redirect from the chunk,
+/// while the target's world state replays through slice 35's snapshot.
+#[derive(Debug, Clone, PartialEq)]
+enum RedirectTarget {
+    /// The built-in terminal (`term.native`'s object upstream).
+    Native,
+    /// A program table used as a terminal object (a wrapped peripheral
+    /// upstream, or any custom table with term fields).
+    Table(Value),
+}
+
+/// The native terminal value `term.current()` answers while native and
+/// `term.redirect` returns as the previous target (slice 36): a table of
+/// the native term fields as minted `term.*` builtins, the shape of
+/// upstream's Java native table minus the wrapper's own
+/// `redirect`/`current`/`native`. Recognised by structural equality (the
+/// subset's table equality), which is what makes
+/// `term.redirect(old)` restore. `term.native()` still answers blocked:
+/// there is no native-table value to hand out as `native` itself.
+fn native_terminal_value() -> Value {
+    const FIELDS: [&str; 26] = [
+        "write",
+        "clear",
+        "clearLine",
+        "setCursorPos",
+        "getCursorPos",
+        "getSize",
+        "scroll",
+        "isColor",
+        "isColour",
+        "setTextColour",
+        "setTextColor",
+        "getTextColour",
+        "getTextColor",
+        "setBackgroundColour",
+        "setBackgroundColor",
+        "getBackgroundColour",
+        "getBackgroundColor",
+        "setPaletteColour",
+        "setPaletteColor",
+        "getPaletteColour",
+        "getPaletteColor",
+        "nativePaletteColour",
+        "nativePaletteColor",
+        "blit",
+        "setCursorBlink",
+        "getCursorBlink",
+    ];
+    let mut table = LuaTable::default();
+    for field in FIELDS {
+        if let (Ok(key), Some(builtin)) = (
+            TableKey::of(&Value::Str(field.to_owned())),
+            term_builtin_of(field),
+        ) {
+            table.entries.insert(key, Value::Builtin(builtin));
+        }
+    }
+    Value::Table(Box::new(table))
+}
+
+/// The other artefact spelling of a colour/isColor field name
+/// (`setTextColour` ↔ `setTextColor`, `isColour` ↔ `isColor`), for the
+/// routed dispatch's field lookup; `None` for a field with one spelling.
+fn alias_field(field: &str) -> Option<String> {
+    field
+        .strip_suffix("Colour")
+        .map(|alias| format!("{alias}Color"))
+        .or_else(|| {
+            field
+                .strip_suffix("Color")
+                .map(|alias| format!("{alias}Colour"))
+        })
+}
+
+/// Whether `builtin` is one of the `term.*` family (the routed dispatch's
+/// bypass: a target field holding a minted term builtin runs the native
+/// core instead of routing again).
+fn is_term_builtin(builtin: BuiltinFunction) -> bool {
+    matches!(
+        builtin,
+        BuiltinFunction::TermWrite
+            | BuiltinFunction::TermClear
+            | BuiltinFunction::TermClearLine
+            | BuiltinFunction::TermSetCursorPos
+            | BuiltinFunction::TermGetCursorPos
+            | BuiltinFunction::TermGetSize
+            | BuiltinFunction::TermScroll
+            | BuiltinFunction::TermIsColour
+            | BuiltinFunction::TermSetTextColour
+            | BuiltinFunction::TermGetTextColour
+            | BuiltinFunction::TermSetBackgroundColour
+            | BuiltinFunction::TermGetBackgroundColour
+            | BuiltinFunction::TermSetPaletteColour
+            | BuiltinFunction::TermGetPaletteColour
+            | BuiltinFunction::TermNativePaletteColour
+            | BuiltinFunction::TermBlit
+            | BuiltinFunction::TermSetCursorBlink
+            | BuiltinFunction::TermGetCursorBlink
+            | BuiltinFunction::TermRedirect
+            | BuiltinFunction::TermCurrent
+            | BuiltinFunction::TermNative
+    )
+}
+
 struct Machine<'a> {
     terminal: &'a mut Terminal,
     world: &'a mut dyn World,
@@ -3056,6 +3166,10 @@ struct Machine<'a> {
     /// `capture_first_param` was set. Nested calls finish first, so when
     /// the dispatched metamethod returns this holds *its* parameter.
     captured_first_param: Option<Value>,
+    /// Where `print` and the `term.*` builtins write (slice 36):
+    /// transient to one pass, starting native; `term.redirect` swaps it
+    /// and replay re-derives the swap from the chunk text.
+    redirect: RedirectTarget,
 }
 
 impl Machine<'_> {
@@ -3451,20 +3565,269 @@ impl Machine<'_> {
         }
     }
 
-    /// The term library (slice 34), called by name (`term.write(…)`) or
-    /// as a minted builtin value: one door, both ways, over the machine's
-    /// owned terminal. The minted surface is the screen-observable half
-    /// the probe proves (`term-probe-0.2.33.md`): write/clear/clearLine
-    /// and scroll mutate the lines, the cursor pair stores unclamped,
-    /// getSize answers the owned buffer and isColor answers false for
-    /// this monochrome terminal. The colour family, cursor blink and
-    /// the redirect objects have no screen-line proof (no colour cells,
-    /// no cursor glyph, no native-terminal table) and are blocked by
-    /// symbol on call, as `string.find` is. Mutators are refused in
-    /// coroutine prefix segments (`blocked(coroutine-prefix-effect)`):
-    /// the pass already spliced them live once and replay re-derives
-    /// them from a fresh terminal like every other pass state.
+    /// The term library (slices 34+36), called by name (`term.write(…)`)
+    /// or as a minted builtin value: one door, both ways. While native it
+    /// runs over the machine's owned terminal (slice 34's surface); while
+    /// redirected (`term.redirect`, slice 36) every routed function
+    /// dispatches to the target table's field, exactly as upstream's
+    /// `rom/apis/term.lua` wrapper does. `redirect`/`current` are the
+    /// wrapper's own and are never routed; `native` stays
+    /// `blocked(term-redirect)` (no native-table value exists here). The
+    /// colour family and cursor blink keep their blocked symbols per
+    /// target (routed, a wrapped monitor answers with its own wording).
+    /// Mutators are refused in coroutine prefix segments
+    /// (`blocked(coroutine-prefix-effect)`): the pass already spliced
+    /// them live once and replay re-derives them from a fresh terminal
+    /// like every other pass state.
     fn term_builtin_multi(
+        &mut self,
+        builtin: BuiltinFunction,
+        arguments: &[Value],
+    ) -> FlowResult<Vec<Value>> {
+        let callee = term_callee(builtin);
+        match builtin {
+            BuiltinFunction::TermNative => Err(LuaError::runtime(
+                self.line,
+                format!("{callee} is blocked(term-redirect)"),
+            )
+            .into()),
+            BuiltinFunction::TermCurrent => Ok(vec![self.current_terminal_value()]),
+            BuiltinFunction::TermRedirect => self.term_redirect(arguments),
+            _ if matches!(self.redirect, RedirectTarget::Table(_)) => {
+                if matches!(
+                    builtin,
+                    BuiltinFunction::TermWrite
+                        | BuiltinFunction::TermClear
+                        | BuiltinFunction::TermClearLine
+                        | BuiltinFunction::TermSetCursorPos
+                        | BuiltinFunction::TermScroll
+                ) {
+                    self.forbid_coroutine_prefix_effect(callee)?;
+                }
+                let field = callee.strip_prefix("term.").unwrap_or(callee);
+                self.call_redirect_field(field, arguments)
+            }
+            _ => self.native_term_builtin_multi(builtin, arguments),
+        }
+    }
+
+    /// The value `term.current()` answers and `term.redirect` returns as
+    /// the previous target: the native sentinel while native, the stored
+    /// target table while redirected.
+    fn current_terminal_value(&self) -> Value {
+        match &self.redirect {
+            RedirectTarget::Native => native_terminal_value(),
+            RedirectTarget::Table(target) => target.clone(),
+        }
+    }
+
+    /// `term.redirect(target)` (slice 36): swaps the machine's redirect
+    /// target and answers the previous one, as upstream's wrapper does.
+    /// The native sentinel (recognised structurally) restores native
+    /// routing; any other table becomes the target.
+    fn term_redirect(&mut self, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        self.forbid_coroutine_prefix_effect("term.redirect")?;
+        let target = match arguments.first() {
+            Some(value @ Value::Table(_)) => value.clone(),
+            Some(other) => {
+                return Err(LuaError::runtime(
+                    self.line,
+                    format!(
+                        "bad argument #1 to 'term.redirect' (table expected, got {})",
+                        other.type_name()
+                    ),
+                )
+                .into());
+            }
+            None => {
+                return Err(LuaError::runtime(
+                    self.line,
+                    "bad argument #1 to 'term.redirect' (table expected, got no value)",
+                )
+                .into());
+            }
+        };
+        let old = self.current_terminal_value();
+        self.redirect = if target == native_terminal_value() {
+            RedirectTarget::Native
+        } else {
+            RedirectTarget::Table(target)
+        };
+        Ok(vec![old])
+    }
+
+    /// One routed call against the redirect target (slice 36): the
+    /// target's field (either artefact spelling) called with the
+    /// arguments, a minted term builtin field running the native core,
+    /// and a missing field answering upstream's stub wording.
+    fn call_redirect_field(&mut self, field: &str, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        let target = match &self.redirect {
+            RedirectTarget::Table(target) => target.clone(),
+            RedirectTarget::Native => unreachable!("redirect dispatch requires a target"),
+        };
+        let mut value = target.get(&Value::Str(field.to_owned()));
+        if value == Value::Nil
+            && let Some(alias) = alias_field(field)
+        {
+            value = target.get(&Value::Str(alias));
+        }
+        match value {
+            Value::Nil => Err(LuaError::runtime(
+                self.line,
+                format!("Redirect object is missing method {field}."),
+            )
+            .into()),
+            Value::Builtin(builtin)
+                if is_term_builtin(builtin)
+                    && !matches!(
+                        builtin,
+                        BuiltinFunction::TermRedirect
+                            | BuiltinFunction::TermCurrent
+                            | BuiltinFunction::TermNative
+                    ) =>
+            {
+                self.native_term_builtin_multi(builtin, arguments)
+            }
+            value => self.call_value_multi(value, arguments),
+        }
+    }
+
+    /// A routed `print` (slice 36): bios's `print` is its `write` over
+    /// the joined line plus a final newline write, so routed print is
+    /// exactly that over the redirect target's methods.
+    fn routed_print(&mut self, line: &str) -> FlowResult<()> {
+        self.routed_write(line)?;
+        self.routed_write("\n")
+    }
+
+    /// Bios's `write` over the redirect target (slice 36, `bios.lua`):
+    /// whitespace runs and words go through the target's `write`, a word
+    /// that would pass the width wraps to a new line first, a word wider
+    /// than the terminal is chunked at the remaining width, and a
+    /// newline moves via `setCursorPos`/`scroll` — the cursor re-read
+    /// through `getCursorPos` after every step, as bios does. Lengths
+    /// count chars (this port's `term.write` advance rule), not bios's
+    /// bytes.
+    fn routed_write(&mut self, text: &str) -> FlowResult<()> {
+        let (width, height) = self.redirect_size()?;
+        let (mut x, mut y) = self.redirect_cursor()?;
+        let chars: Vec<char> = text.chars().collect();
+        let mut at = 0;
+        while at < chars.len() {
+            if chars[at] == ' ' || chars[at] == '\t' {
+                let start = at;
+                while at < chars.len() && (chars[at] == ' ' || chars[at] == '\t') {
+                    at += 1;
+                }
+                let run: String = chars[start..at].iter().collect();
+                self.call_redirect_field("write", &[Value::Str(run)])?;
+                (x, y) = self.redirect_cursor()?;
+                continue;
+            }
+            if chars[at] == '\n' {
+                self.redirect_new_line(height, &mut x, &mut y)?;
+                at += 1;
+                continue;
+            }
+            let start = at;
+            while at < chars.len() && !matches!(chars[at], ' ' | '\t' | '\n') {
+                at += 1;
+            }
+            let mut word: Vec<char> = chars[start..at].to_vec();
+            #[allow(clippy::cast_possible_wrap)]
+            let word_len = word.len() as i64;
+            if word_len > width {
+                while !word.is_empty() {
+                    if x > width {
+                        self.redirect_new_line(height, &mut x, &mut y)?;
+                    }
+                    let capacity = usize::try_from((width - x + 1).max(1)).unwrap_or(1);
+                    let take = capacity.min(word.len());
+                    let chunk: String = word.drain(..take).collect();
+                    self.call_redirect_field("write", &[Value::Str(chunk)])?;
+                    (x, y) = self.redirect_cursor()?;
+                }
+            } else {
+                if x + word_len - 1 > width {
+                    self.redirect_new_line(height, &mut x, &mut y)?;
+                }
+                let text: String = word.iter().collect();
+                self.call_redirect_field("write", &[Value::Str(text)])?;
+                (x, y) = self.redirect_cursor()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bios's `newLine` over the redirect target: down one row, or at
+    /// the bottom row with a scroll; the cursor re-reads itself.
+    fn redirect_new_line(&mut self, height: i64, x: &mut i64, y: &mut i64) -> FlowResult<()> {
+        if *y < height {
+            self.call_redirect_field(
+                "setCursorPos",
+                &[Value::Number(1.0), Value::Number((*y + 1) as f64)],
+            )?;
+        } else {
+            self.call_redirect_field(
+                "setCursorPos",
+                &[Value::Number(1.0), Value::Number(height as f64)],
+            )?;
+            self.call_redirect_field("scroll", &[Value::Number(1.0)])?;
+        }
+        (*x, *y) = self.redirect_cursor()?;
+        Ok(())
+    }
+
+    /// The redirect target's `getSize` answer as a pair.
+    fn redirect_size(&mut self) -> FlowResult<(i64, i64)> {
+        let values = self.call_redirect_field("getSize", &[])?;
+        Ok((
+            self.redirect_answer_number(&values, 0, "getSize")?,
+            self.redirect_answer_number(&values, 1, "getSize")?,
+        ))
+    }
+
+    /// The redirect target's `getCursorPos` answer as a pair.
+    fn redirect_cursor(&mut self) -> FlowResult<(i64, i64)> {
+        let values = self.call_redirect_field("getCursorPos", &[])?;
+        Ok((
+            self.redirect_answer_number(&values, 0, "getCursorPos")?,
+            self.redirect_answer_number(&values, 1, "getCursorPos")?,
+        ))
+    }
+
+    /// One number of a redirect pairing answer, truncated toward zero.
+    fn redirect_answer_number(
+        &self,
+        values: &[Value],
+        index: usize,
+        field: &str,
+    ) -> FlowResult<i64> {
+        match values.get(index) {
+            Some(Value::Number(number)) =>
+            {
+                #[allow(clippy::cast_possible_truncation)]
+                Ok(*number as i64)
+            }
+            other => Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "redirect target method '{field}' answered {}, expected a number",
+                    other.map_or("no value", |value| value.type_name())
+                ),
+            )
+            .into()),
+        }
+    }
+
+    /// The native term surface over the machine's owned terminal (slice
+    /// 34): write/clear/clearLine and scroll mutate the lines, the cursor
+    /// pair stores unclamped, getSize answers the owned buffer and
+    /// isColor answers false for this monochrome terminal. The colour
+    /// family and cursor blink are blocked by symbol on call, as
+    /// `string.find` is. `redirect`/`current`/`native` never reach here:
+    /// the wrapper above answers them.
+    fn native_term_builtin_multi(
         &mut self,
         builtin: BuiltinFunction,
         arguments: &[Value],
@@ -3487,13 +3850,6 @@ impl Machine<'_> {
                 LuaError::runtime(self.line, format!("{callee} is blocked(term-cursor-blink)"))
                     .into(),
             ),
-            BuiltinFunction::TermRedirect
-            | BuiltinFunction::TermCurrent
-            | BuiltinFunction::TermNative => Err(LuaError::runtime(
-                self.line,
-                format!("{callee} is blocked(term-redirect)"),
-            )
-            .into()),
             BuiltinFunction::TermWrite => {
                 self.forbid_coroutine_prefix_effect(callee)?;
                 // The artefact's `Coerced<String>` takes a number's
@@ -5589,6 +5945,76 @@ impl Machine<'_> {
         Err(LuaError::runtime(self.line, "'__index' chain too long; possible loop").into())
     }
 
+    /// `peripheral.wrap(side)` (slice 36): the upstream table of vararg
+    /// closures forwarding to `peripheral.call(side, method, ...)`, with
+    /// the upstream metatable, or nil when no peripheral is present at
+    /// the side. The closures are owned-AST function values calling the
+    /// named `peripheral.call` door, so they expand multi-value answers
+    /// and replay identically like program-defined functions.
+    fn wrap_peripheral(&mut self, side: &str) -> Value {
+        let Some(methods) = self.world.peripheral_methods(side) else {
+            return Value::Nil;
+        };
+        let peripheral_type = self.world.peripheral_type(side);
+        let mut table = LuaTable::default();
+        for method in &methods {
+            let id = self.next_function_id;
+            self.next_function_id = self.next_function_id.saturating_add(1);
+            let function = LuaFunction {
+                id,
+                params: Vec::new(),
+                vararg: true,
+                body: vec![Stmt::Return(vec![Expr::Call {
+                    callee: "peripheral.call".to_owned(),
+                    args: vec![
+                        Expr::Str(side.to_owned()),
+                        Expr::Str(method.clone()),
+                        Expr::Vararg,
+                    ],
+                }])],
+                captured: self.scopes.clone(),
+            };
+            if let Ok(key) = TableKey::of(&Value::Str(method.clone())) {
+                table
+                    .entries
+                    .insert(key, Value::Function(Box::new(function)));
+            }
+        }
+        let mut types = LuaTable::default();
+        if let Some(text) = &peripheral_type {
+            if let Ok(key) = TableKey::of(&Value::Number(1.0)) {
+                types.entries.insert(key, Value::Str(text.clone()));
+            }
+            if let Ok(key) = TableKey::of(&Value::Str(text.clone())) {
+                types.entries.insert(key, Value::Bool(true));
+            }
+        }
+        let mut metatable = LuaTable::default();
+        let insert = |table: &mut LuaTable, key: &str, value: Value| {
+            if let Ok(key) = TableKey::of(&Value::Str(key.to_owned())) {
+                table.entries.insert(key, value);
+            }
+        };
+        insert(
+            &mut metatable,
+            "__name",
+            Value::Str("peripheral".to_owned()),
+        );
+        insert(&mut metatable, "name", Value::Str(side.to_owned()));
+        if let Some(text) = &peripheral_type {
+            insert(&mut metatable, "type", Value::Str(text.clone()));
+        }
+        insert(&mut metatable, "types", Value::Table(Box::new(types)));
+        let mut result = Value::Table(Box::new(table));
+        if result
+            .set_metatable(Some(Value::Table(Box::new(metatable))))
+            .is_err()
+        {
+            return Value::Nil;
+        }
+        result
+    }
+
     /// Calls a global and keeps every value it answers: `os.pullEvent` answers its event
     /// name plus the event's arguments, and suspends the run when no queued event matches.
     fn invoke_multi(&mut self, callee: &str, arguments: &[Value]) -> FlowResult<Vec<Value>> {
@@ -5712,8 +6138,13 @@ impl Machine<'_> {
             }
             // Slice 33: a print in a prefix segment already reached the
             // terminal when the segment ran live; replay suppresses it.
+            // Slice 36: while redirected, print runs bios's write over
+            // the target's term methods instead of the owned terminal.
             if !self.coroutine_prefix_active() {
-                self.terminal.write_line(&line);
+                match &self.redirect {
+                    RedirectTarget::Native => self.terminal.write_line(&line),
+                    RedirectTarget::Table(_) => self.routed_print(&line)?,
+                }
             }
             return Ok(vec![Value::Nil]);
         }
@@ -6025,6 +6456,11 @@ impl Machine<'_> {
                     timer: Some(timer_id),
                 }),
             };
+        }
+        if callee == "peripheral.wrap" {
+            // Slice 36: the wrapped-peripheral table (or nil absent).
+            let side = self.text_argument(callee, arguments, 0)?;
+            return Ok(vec![self.wrap_peripheral(&side)]);
         }
         if callee == "peripheral.call" {
             // Slice 35's multi-value door: upstream answers several Lua
@@ -6463,6 +6899,10 @@ impl Machine<'_> {
                     .map_or(Value::Nil, |names| {
                         Value::array(names.into_iter().map(Value::Str).collect())
                     }))
+            }
+            "peripheral.wrap" => {
+                let side = self.text_argument(callee, arguments, 0)?;
+                Ok(self.wrap_peripheral(&side))
             }
             "peripheral.call" => {
                 let side = self.text_argument(callee, arguments, 0)?;
@@ -11736,10 +12176,12 @@ mod tests {
     }
 
     #[test]
-    fn term_colour_blink_and_redirect_are_blocked_by_symbol() {
+    fn term_colour_blink_and_native_are_blocked_by_symbol() {
         // No colour cell or cursor glyph reaches the screen readout, so
-        // the whole colour/blink/redirect families are blocked on call
-        // (the probe's verdicts), under their recorded symbols.
+        // the whole colour/blink families are blocked on call (the
+        // probe's verdicts), under their recorded symbols; `native`
+        // stays blocked(term-redirect) (slice 36's probe: the subset has
+        // no native-table value), while redirect/current mint there.
         for (call, message) in [
             (
                 "term.setTextColour(1)",
@@ -11805,11 +12247,6 @@ mod tests {
                 "term.getCursorBlink()",
                 "term.getCursorBlink is blocked(term-cursor-blink)",
             ),
-            (
-                "term.redirect({})",
-                "term.redirect is blocked(term-redirect)",
-            ),
-            ("term.current()", "term.current is blocked(term-redirect)"),
             ("term.native()", "term.native is blocked(term-redirect)"),
         ] {
             // A wide terminal: the blocked messages exceed 51 columns.
@@ -11818,6 +12255,234 @@ mod tests {
             run(&program, &mut terminal).expect("the blocked call is caught by pcall");
             assert_eq!(terminal.lines(), [format!("false\t{message}")], "{call}");
         }
+    }
+
+    /// A world whose right side is a real slice-35 monitor state, so
+    /// wrap/redirect tests run over the artefact's own monitor answers.
+    struct MonitorStub {
+        state: crate::monitor::MonitorState,
+    }
+
+    impl MonitorStub {
+        fn fresh() -> Self {
+            Self {
+                state: crate::monitor::MonitorState::new(false),
+            }
+        }
+    }
+
+    impl World for MonitorStub {
+        fn peripheral_type(&mut self, side: &str) -> Option<String> {
+            (side == "right").then(|| "computercraft:monitor".to_owned())
+        }
+
+        fn peripheral_methods(&mut self, side: &str) -> Option<Vec<String>> {
+            (side == "right").then(|| crate::monitor::Monitor::new(false).methods())
+        }
+
+        fn peripheral_call(
+            &mut self,
+            side: &str,
+            method: &str,
+            arguments: &[LuaValue],
+        ) -> Result<LuaValue, String> {
+            Ok(self
+                .peripheral_call_multi(side, method, arguments)?
+                .into_iter()
+                .next()
+                .unwrap_or(LuaValue::Nil))
+        }
+
+        fn peripheral_call_multi(
+            &mut self,
+            side: &str,
+            method: &str,
+            arguments: &[LuaValue],
+        ) -> Result<Vec<LuaValue>, String> {
+            if side != "right" {
+                return Ok(vec![LuaValue::Nil]);
+            }
+            match self.state.apply(method, arguments) {
+                Some(Ok(values)) => Ok(values),
+                Some(Err(message)) => Err(message),
+                None => Err(format!(
+                    "attempt to call a nil value (method '{method}' of computercraft:monitor)"
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_monitor_redirect_prints_to_the_monitor_and_restores() {
+        // Slice 36's pinned first element (the probe): wrap + redirect,
+        // print("hi") lands on the monitor at (1, 1) and its bios newline
+        // leaves the cursor at (1, 2); current() is the wrapped table
+        // while redirected and the restored sentinel after.
+        let mut world = MonitorStub::fresh();
+        let lines = out_with(
+            "local m = peripheral.wrap(\"right\") m.clear() local old = term.redirect(m) local cur = term.current() print(\"hi\") term.redirect(old) print(cur == m) print(term.current() == old) print(peripheral.call(\"right\", \"getCursorPos\")) print(getmetatable(m).__name, getmetatable(m).name)",
+            &mut world,
+        );
+        assert_eq!(lines, ["true", "true", "1\t2", "peripheral\tright"]);
+        assert_eq!(world.state.lines(), ["hi"]);
+        assert_eq!(world.state.cursor_pos(), (1, 2));
+    }
+
+    #[test]
+    fn wrap_absent_answers_nil_and_bad_arguments_use_the_shared_wording() {
+        let mut world = MonitorStub::fresh();
+        assert_eq!(
+            out_with("print(peripheral.wrap(\"left\"))", &mut world),
+            ["nil"]
+        );
+        assert_eq!(
+            out_with(
+                "local ok, e = pcall(function() return peripheral.wrap(1) end) print(ok, e)",
+                &mut world
+            ),
+            // The 51-column test terminal wraps the refusal mid-word.
+            [
+                "false\tbad argument #1 to 'peripheral.wrap' (string ",
+                "expected, got number)"
+            ]
+        );
+    }
+
+    #[test]
+    fn routed_term_builtins_answer_from_the_monitor() {
+        let mut world = MonitorStub::fresh();
+        let lines = out_with(
+            "local m = peripheral.wrap(\"right\") local old = term.redirect(m) term.setCursorPos(1, 1) term.write(\"ha\") local w, h = term.getSize() local c = term.isColor() term.redirect(old) print(w, h, c)",
+            &mut world,
+        );
+        assert_eq!(lines, ["16\t10\tfalse"]);
+        assert_eq!(world.state.lines(), ["ha"]);
+        assert_eq!(world.state.cursor_pos(), (3, 1));
+    }
+
+    #[test]
+    fn redirect_missing_method_and_bad_argument_are_answered() {
+        let mut world = MonitorStub::fresh();
+        assert_eq!(
+            out_with(
+                "local old = term.redirect({}) local ok, e = pcall(function() term.write(\"x\") end) term.redirect(old) term.write(\"back\") print(ok, e)",
+                &mut world
+            ),
+            ["back", "false\tRedirect object is missing method write."]
+        );
+        // Both refusals wrap at the 51-column test terminal's edge.
+        assert_eq!(
+            out_with(
+                "local ok, e = pcall(function() term.redirect(1) end) print(ok, e)",
+                &mut world
+            ),
+            [
+                "false\tbad argument #1 to 'term.redirect' (table exp",
+                "ected, got number)"
+            ]
+        );
+        assert_eq!(
+            out_with(
+                "local ok, e = pcall(function() term.redirect() end) print(ok, e)",
+                &mut world
+            ),
+            [
+                "false\tbad argument #1 to 'term.redirect' (table exp",
+                "ected, got no value)"
+            ]
+        );
+    }
+
+    #[test]
+    fn routed_colour_kin_is_blocked_with_the_monitor_wording() {
+        // Routed to the wrapped monitor, the colour refusal is the
+        // monitor's own (slice 35), under the same symbol.
+        let mut terminal = Terminal::new(200, 19);
+        let mut world = MonitorStub::fresh();
+        run_with(
+            "local m = peripheral.wrap(\"right\") local old = term.redirect(m) local ok, e = pcall(function() term.setTextColour(1) end) term.redirect(old) print(ok, e)",
+            &mut terminal,
+            &mut world,
+        )
+        .expect("the blocked call is caught by pcall");
+        assert_eq!(
+            terminal.lines(),
+            ["false\tmonitor.setTextColor is blocked(term-colour-screen)"]
+        );
+    }
+
+    #[test]
+    fn current_before_redirect_is_the_native_sentinel() {
+        // The sentinel carries the native term fields as minted builtins:
+        // its write is term.write, an unknown field reads nil, and two
+        // current() answers compare equal structurally.
+        assert_eq!(
+            out(
+                "local c = term.current() print(c.write == term.write) print(c.bogus) print(term.current() == term.current())"
+            ),
+            ["true", "nil", "true"]
+        );
+    }
+
+    #[test]
+    fn routed_print_replays_exactly_once_under_a_suspension() {
+        // The machine-level half of slice 35's snapshot rule: pass one
+        // suspends at the timer pull; the world is reseeded from the
+        // invocation's initial monitor state (the glue's snapshot), and
+        // pass two lands the routed print exactly once.
+        let program = "local m = peripheral.wrap(\"right\") local old = term.redirect(m) print(\"once\") local e, t = os.pullEvent(\"timer\") term.redirect(old) print(\"done\")";
+        let mut world = MonitorStub::fresh();
+        let mut terminal = Terminal::new(51, 19);
+        let outcome =
+            run_events_with(program, &mut terminal, &mut world, &[]).expect("the program suspends");
+        assert!(matches!(outcome, Outcome::Awaiting { .. }));
+        assert_eq!(world.state.lines(), ["once"]);
+        world.state = crate::monitor::MonitorState::new(false);
+        let events = vec![crate::events::Event::timer(1)];
+        let mut terminal = Terminal::new(51, 19);
+        let outcome = run_events_with(program, &mut terminal, &mut world, &events)
+            .expect("the replayed program completes");
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(terminal.lines(), ["done"]);
+        assert_eq!(world.state.lines(), ["once"]);
+    }
+
+    #[test]
+    fn routed_effects_in_a_coroutine_prefix_segment_are_blocked_or_suppressed() {
+        // Slice 33's doors, routed (slice 36): a routed term mutator in a
+        // replayed prefix segment refuses, and a routed print there is
+        // suppressed without touching the monitor a second time.
+        let mut terminal = Terminal::new(200, 19);
+        let mut world = MonitorStub::fresh();
+        // The captures live in drive's frame: a resume restores the
+        // body's captured chunk frame (slice 33), which would rewind
+        // chunk locals held across resumes.
+        run_with(
+            "local m = peripheral.wrap(\"right\") local old = term.redirect(m) local co = coroutine.create(function() term.write(\"x\") coroutine.yield(1) coroutine.yield(2) end) local function drive() local a1, b1 = coroutine.resume(co) local a2, b2 = coroutine.resume(co) local st = coroutine.status(co) term.redirect(old) print(a1, b1) print(a2, b2) print(st) end drive()",
+            &mut terminal,
+            &mut world,
+        )
+        .expect("the blocked effect is answered, not raised past resume");
+        assert_eq!(
+            terminal.lines(),
+            [
+                "true\t1",
+                "false\tterm.write is blocked(coroutine-prefix-effect)",
+                "dead"
+            ]
+        );
+        assert_eq!(world.state.lines(), ["x"]);
+
+        let mut terminal = Terminal::new(200, 19);
+        let mut world = MonitorStub::fresh();
+        run_with(
+            "local m = peripheral.wrap(\"right\") local old = term.redirect(m) local co = coroutine.create(function() print(\"x\") coroutine.yield(1) coroutine.yield(2) end) local function drive() local a1, b1 = coroutine.resume(co) local a2, b2 = coroutine.resume(co) local st = coroutine.status(co) term.redirect(old) print(a1, b1) print(a2, b2) print(st) end drive()",
+            &mut terminal,
+            &mut world,
+        )
+        .expect("the suppressed print answers through resume");
+        assert_eq!(terminal.lines(), ["true\t1", "true\t2", "suspended"]);
+        assert_eq!(world.state.lines(), ["x"], "the replayed print lands once");
     }
 
     #[test]
