@@ -20,6 +20,7 @@ use mod_api::{
     StateForPlacementEvent, Tag, Text, ToClient,
 };
 
+pub mod clock;
 pub mod commands;
 pub mod drive;
 pub mod events;
@@ -92,6 +93,15 @@ struct Computer {
     /// This invocation's timers and alarms ([`timers::Timers`]): pending
     /// remainders in ticks, started/cancelled ids for replay, next ids.
     timers: timers::Timers,
+    /// The recorded clock state (slice 31): the powered tick counter and
+    /// the call-order samples `os.clock` and the ingame clock reads replay
+    /// from.
+    clock: clock::Clock,
+    /// `os.queueEvent` calls recorded this invocation, by call order.
+    queued: events::Queued,
+    /// This computer's label (`os.getComputerLabel`/`setComputerLabel`),
+    /// persisted across invocations like the artefact's.
+    label: Option<String>,
 }
 
 impl Computer {
@@ -111,6 +121,9 @@ impl Computer {
             rednet_hosts: Vec::new(),
             rednet_sent: Vec::new(),
             timers: timers::Timers::default(),
+            clock: clock::Clock::default(),
+            queued: events::Queued::default(),
+            label: None,
         }
     }
 
@@ -234,6 +247,32 @@ impl Computer {
             Some(Tag::Int(value)) => i64::from(*value).max(0),
             _ => 0,
         };
+        let long_list = |name: &str| match nbt.get(&name.into()) {
+            Some(Tag::List(entries)) => entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Tag::Long(value) => Some(*value),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut clock = clock::Clock::default();
+        clock.ticks = match nbt.get(&"ClockTicks".into()) {
+            Some(Tag::Long(value)) => (*value).max(0),
+            _ => 0,
+        };
+        clock.clock_samples = long_list("ClockSamples");
+        clock.day_samples = long_list("DaySamples");
+        let mut queued = events::Queued::default();
+        queued.recorded = match nbt.get(&"QueuedCalls".into()) {
+            Some(Tag::Int(value)) => (*value).max(0) as usize,
+            _ => 0,
+        };
+        let label = match nbt.get(&"Label".into()) {
+            Some(Tag::String(text)) => Some(text.to_string_lossy()),
+            _ => None,
+        };
         Self {
             program,
             buffer,
@@ -248,6 +287,9 @@ impl Computer {
             rednet_hosts,
             rednet_sent: string_list("RednetSent"),
             timers,
+            clock,
+            queued,
+            label,
         }
     }
 
@@ -372,6 +414,23 @@ impl Computer {
             "AlarmsNext".into(),
             Tag::Int(i32::try_from(self.timers.next_alarm).unwrap_or(i32::MAX)),
         );
+        nbt.insert("ClockTicks".into(), Tag::Long(self.clock.ticks));
+        let longs =
+            |values: &[i64]| Tag::List(values.iter().map(|value| Tag::Long(*value)).collect());
+        nbt.insert("ClockSamples".into(), longs(&self.clock.clock_samples));
+        nbt.insert("DaySamples".into(), longs(&self.clock.day_samples));
+        nbt.insert(
+            "QueuedCalls".into(),
+            Tag::Int(i32::try_from(self.queued.recorded).unwrap_or(i32::MAX)),
+        );
+        match &self.label {
+            Some(label) => {
+                nbt.insert("Label".into(), Tag::String(label.as_str().into()));
+            }
+            None => {
+                nbt.remove(&"Label".into());
+            }
+        }
     }
 
     /// What clients get of the computer (`BlockEntity.getUpdateTag`): the terminal and the
@@ -625,7 +684,12 @@ impl BlockEntityPart for ComputerPart {
         // path), so a timer survives a save/reload mid-flight; a powered-off or
         // unloaded computer's timers simply do not advance.
         computer.timers.begin_run();
-        let timers_were_pending = !computer.timers.pending.is_empty();
+        computer.clock.begin_run();
+        computer.queued.begin_run();
+        // Slice 31: the os.clock tick counter advances once per powered
+        // tick, beside the timers, and persists with them (written back
+        // below on every early-return path).
+        computer.clock.tick();
         let mut due_events = Vec::new();
         for due in computer.timers.tick() {
             due_events.push(match due {
@@ -633,17 +697,16 @@ impl BlockEntityPart for ComputerPart {
                 timers::Due::Alarm(id) => events::Event::alarm(id),
             });
         }
-        let timers_changed = timers_were_pending || !due_events.is_empty();
         for due in due_events {
             events::enqueue(&mut computer.events, due);
         }
-        // The tick's own writes, when no run follows: the decremented remainders
-        // and any fired events must reach the saved compound even though this
-        // tick runs nothing (clients are not synced — their tag carries no timers).
+        // The tick's own writes, when no run follows: the decremented remainders,
+        // the advanced clock counter and any fired events must reach the saved
+        // compound even though this tick runs nothing (clients are not synced —
+        // their tag carries no timers). The clock counter advances every
+        // powered tick, so the write is unconditional now.
         let mut persist_timers = |computer: &Computer| {
-            if timers_changed {
-                computer.write(&mut event.entity.nbt);
-            }
+            computer.write(&mut event.entity.nbt);
         };
         if computer.running && computer.waiting.is_none() {
             persist_timers(&computer);
@@ -667,6 +730,7 @@ impl BlockEntityPart for ComputerPart {
         }
         let mut terminal = runtime::Terminal::new(runtime::TERM_WIDTH, runtime::TERM_LINES);
         let mut loopback: Vec<events::Event> = Vec::new();
+        let mut power_request: Option<runtime::PowerRequest> = None;
         let outcome = match in_place_level(host) {
             Some(level) => {
                 let facing = facing_at(host, level, event.pos);
@@ -680,6 +744,10 @@ impl BlockEntityPart for ComputerPart {
                     rednet_hosts: computer.rednet_hosts.clone(),
                     rednet_sent: computer.rednet_sent.clone(),
                     timers: computer.timers.clone(),
+                    clock: computer.clock.clone(),
+                    queued: computer.queued.clone(),
+                    label: computer.label.clone(),
+                    power: None,
                     loopback: Vec::new(),
                 };
                 let outcome = runtime::run_events_with(
@@ -697,6 +765,10 @@ impl BlockEntityPart for ComputerPart {
                 computer.rednet_hosts = std::mem::take(&mut world.rednet_hosts);
                 computer.rednet_sent = std::mem::take(&mut world.rednet_sent);
                 computer.timers = std::mem::take(&mut world.timers);
+                computer.clock = std::mem::take(&mut world.clock);
+                computer.queued = std::mem::take(&mut world.queued);
+                computer.label = world.label.take();
+                power_request = world.power;
                 loopback = std::mem::take(&mut world.loopback);
                 outcome
             }
@@ -720,6 +792,7 @@ impl BlockEntityPart for ComputerPart {
                 computer.wait_cursor = 0;
                 computer.wait_timer = None;
                 computer.timers.clear_invocation();
+                computer.clock.clear_invocation();
             }
             Ok(runtime::Outcome::Awaiting {
                 filter,
@@ -735,7 +808,32 @@ impl BlockEntityPart for ComputerPart {
                 computer.wait_cursor = 0;
                 computer.wait_timer = None;
                 computer.timers.clear_invocation();
+                computer.clock.clear_invocation();
             }
+        }
+        // Slice 31: a shutdown/reboot halt folds back here. Shutdown powers
+        // the computer off; reboot clears the invocation (events and
+        // loopback included) and leaves `running` false so the next tick
+        // reruns the program from the top. A parked level has no Lookup, so
+        // its power request is dropped (the halt still stopped the pass).
+        match power_request {
+            Some(runtime::PowerRequest::Shutdown) => {
+                computer.powered = false;
+                computer.running = false;
+            }
+            Some(runtime::PowerRequest::Reboot) => {
+                computer.events.clear();
+                loopback.clear();
+                computer.running = false;
+                computer.waiting = None;
+                computer.wait_cursor = 0;
+                computer.wait_timer = None;
+                computer.timers.clear_invocation();
+                computer.clock.clear_invocation();
+                computer.queued.clear();
+                computer.rednet_sent.clear();
+            }
+            None => {}
         }
         for queued in loopback {
             events::enqueue(&mut computer.events, queued);
@@ -1252,6 +1350,8 @@ fn act(
             computer.wait_cursor = 0;
             computer.wait_timer = None;
             computer.timers.clear_invocation();
+            computer.clock.clear_invocation();
+            computer.queued.clear();
             // A fresh program invocation may send the same rednet message again.
             computer.rednet_sent.clear();
             "Program loaded; it runs on the next tick.".to_owned()
@@ -1264,6 +1364,8 @@ fn act(
             computer.wait_cursor = 0;
             computer.wait_timer = None;
             computer.timers.clear_invocation();
+            computer.clock.clear_invocation();
+            computer.queued.clear();
             // A fresh program invocation may send the same rednet message again.
             computer.rednet_sent.clear();
             "Running again.".to_owned()
@@ -1277,6 +1379,8 @@ fn act(
             computer.wait_cursor = 0;
             computer.wait_timer = None;
             computer.timers.clear_invocation();
+            computer.clock.clear_invocation();
+            computer.queued.clear();
             // A fresh program invocation may send the same rednet message again.
             computer.rednet_sent.clear();
             "Program loaded and running; the terminal updates on the next tick.".to_owned()
@@ -1290,6 +1394,8 @@ fn act(
             computer.wait_cursor = 0;
             computer.wait_timer = None;
             computer.timers.clear_invocation();
+            computer.clock.clear_invocation();
+            computer.queued.clear();
             // A fresh program invocation may send the same rednet message again.
             computer.rednet_sent.clear();
             if *on {
@@ -1724,6 +1830,15 @@ struct Lookup<'a> {
     /// This invocation's timers/alarms, seeded from the saved compound and
     /// folded back after the run.
     timers: timers::Timers,
+    /// The recorded clock state, seeded from the saved compound and folded
+    /// back after the run (slice 31).
+    clock: clock::Clock,
+    /// `os.queueEvent` calls recorded this invocation, likewise.
+    queued: events::Queued,
+    /// This computer's label, likewise.
+    label: Option<String>,
+    /// A shutdown/reboot request from the run, folded back after it.
+    power: Option<runtime::PowerRequest>,
     /// Rednet messages this program queued to itself (loopback), applied to
     /// its own event queue after the tick's run.
     loopback: Vec<events::Event>,
@@ -2078,6 +2193,40 @@ impl runtime::World for Lookup<'_> {
         self.timers.cancel_alarm(id)
     }
 
+    fn queue_event(&mut self, event: events::Event) -> Result<(), String> {
+        self.queued.offer(event, &mut self.loopback);
+        Ok(())
+    }
+
+    fn computer_label(&mut self) -> Option<String> {
+        self.label.clone()
+    }
+
+    fn set_computer_label(&mut self, label: Option<String>) {
+        self.label = label;
+    }
+
+    fn os_clock(&mut self) -> Result<f64, String> {
+        Ok(self.clock.clock())
+    }
+
+    fn ingame_day_time(&mut self) -> Result<i64, String> {
+        // The same level clock `set_alarm` reads; the recorded sample wins
+        // on replay, so the host read only matters for a new sample.
+        let now = self.level.day_time(&*self.host);
+        self.clock
+            .day_time(now)
+            .ok_or_else(|| "the world clock is not available".to_owned())
+    }
+
+    fn shutdown_computer(&mut self) {
+        self.power = Some(runtime::PowerRequest::Shutdown);
+    }
+
+    fn reboot_computer(&mut self) {
+        self.power = Some(runtime::PowerRequest::Reboot);
+    }
+
     fn rednet_lookup(&mut self, protocol: &str, hostname: Option<&str>) -> Vec<i64> {
         let mut ids = Vec::new();
         if rednet::host_matches(&self.rednet_hosts, protocol, hostname) {
@@ -2159,6 +2308,30 @@ mod tests {
         assert_eq!(back.wait_timer, Some(first));
         // The remaining ticks are the deadline that survives: 40 - 7 left.
         assert_eq!(back.timers.pending[0].left, 33);
+    }
+
+    #[test]
+    fn os_state_survives_the_saved_compound() {
+        // Slice 31: the label, the clock tick counter and samples, and the
+        // queueEvent call count ride the saved compound like the timers.
+        let mut computer = Computer::fresh();
+        computer.label = Some("osprobe".to_owned());
+        computer.clock.ticks = 123;
+        computer.clock.clock_samples = vec![0, 100];
+        computer.clock.day_samples = vec![1_000];
+        computer.queued.recorded = 2;
+        let mut nbt = Compound::new();
+        computer.write(&mut nbt);
+        let back = Computer::read(&nbt);
+        assert_eq!(back.label.as_deref(), Some("osprobe"));
+        assert_eq!(back.clock.ticks, 123);
+        assert_eq!(back.clock.clock_samples, [0, 100]);
+        assert_eq!(back.clock.day_samples, [1_000]);
+        assert_eq!(back.queued.recorded, 2);
+        // A cleared label removes the key rather than saving an empty one.
+        let cleared = Computer::fresh();
+        cleared.write(&mut nbt);
+        assert_eq!(Computer::read(&nbt).label, None);
     }
 
     #[test]

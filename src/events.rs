@@ -227,6 +227,48 @@ pub fn ready_to_run(
         .any(|event| event.matches(filter) || wake_timer.is_some_and(|id| event.is_timer(id)))
 }
 
+/// Records `os.queueEvent` calls by call order (slice 31): the n-th call of
+/// a run enqueues its event once; a replayed run's repeat calls record
+/// nothing, so the saved queue the loopback folds into never duplicates.
+/// `recorded` persists in the computer's compound (a count only); `calls`
+/// is per-run and reset by [`Queued::begin_run`], the timers pattern.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Queued {
+    /// `os.queueEvent` calls recorded this invocation.
+    pub recorded: usize,
+    calls: usize,
+}
+
+impl Queued {
+    /// Resets the per-run call counter; called when a tick seeds a run.
+    pub fn begin_run(&mut self) {
+        self.calls = 0;
+    }
+
+    /// Forgets every recorded call (a fresh invocation).
+    pub fn clear(&mut self) {
+        self.recorded = 0;
+        self.calls = 0;
+    }
+
+    /// Offers one queued event: a first-pass call pushes it onto `sink`
+    /// (the run's loopback, folded into the saved queue after the run); a
+    /// replayed call (its call-order index already recorded) pushes
+    /// nothing. The sink keeps the queue bound, dropping its oldest.
+    pub fn offer(&mut self, event: Event, sink: &mut Vec<Event>) {
+        let replay = self.calls < self.recorded;
+        self.calls += 1;
+        if replay {
+            return;
+        }
+        self.recorded += 1;
+        sink.push(event);
+        if sink.len() > MAX_EVENTS {
+            sink.remove(0);
+        }
+    }
+}
+
 /// Adds `event` to the queue, dropping the oldest when the queue is at [`MAX_EVENTS`].
 pub fn enqueue(events: &mut Vec<Event>, event: Event) {
     if events.len() >= MAX_EVENTS {
@@ -376,6 +418,27 @@ mod tests {
         let alarm = Event::alarm(3);
         assert_eq!(alarm.name, ALARM);
         assert_eq!(alarm.args, [LuaValue::Number(3.0)]);
+    }
+
+    #[test]
+    fn queued_calls_enqueue_once_and_replay_by_call_order() {
+        let mut queued = Queued::default();
+        let mut sink: Vec<Event> = Vec::new();
+        queued.offer(Event::timer(1), &mut sink);
+        queued.offer(Event::timer(2), &mut sink);
+        assert_eq!(sink.len(), 2, "first-pass calls enqueue");
+        assert_eq!(queued.recorded, 2);
+        // Replay: both calls are already recorded, nothing enqueues again,
+        // and a new call past the prefix enqueues exactly once.
+        queued.begin_run();
+        queued.offer(Event::timer(1), &mut sink);
+        queued.offer(Event::timer(2), &mut sink);
+        assert_eq!(sink.len(), 2, "replayed calls do not duplicate");
+        queued.offer(Event::timer(3), &mut sink);
+        assert_eq!(sink.len(), 3, "a new call enqueues");
+        assert_eq!(queued.recorded, 3);
+        queued.clear();
+        assert_eq!(queued.recorded, 0);
     }
 
     #[test]

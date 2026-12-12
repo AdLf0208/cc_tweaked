@@ -269,6 +269,56 @@ pub trait World {
     fn cancel_alarm(&mut self, _id: i64) -> bool {
         false
     }
+
+    /// `os.queueEvent(name, ...)`: enqueue an event on this computer's own
+    /// queue. `Err` is the message the program sees. Replay records the call
+    /// by call order (see [`crate::events::Queued`]), so a resumed run does
+    /// not enqueue it twice.
+    fn queue_event(&mut self, _event: crate::events::Event) -> Result<(), String> {
+        Err("event queues are not available in this world".to_owned())
+    }
+
+    /// `os.getComputerLabel()`: this computer's label, or `None` when it
+    /// has none (the artefact answers nil then).
+    fn computer_label(&mut self) -> Option<String> {
+        None
+    }
+
+    /// `os.setComputerLabel(label?)`: set this computer's label; `None`
+    /// (absent or nil) clears it. Idempotent, so replay re-setting the same
+    /// derived value is identical.
+    fn set_computer_label(&mut self, _label: Option<String>) {}
+
+    /// `os.clock()`: seconds since invocation start (the artefact's tick
+    /// counter at 20 ticks per second), recorded by call order. `Err` is
+    /// the message the program sees.
+    fn os_clock(&mut self) -> Result<f64, String> {
+        Err("the world clock is not available".to_owned())
+    }
+
+    /// The level day time an ingame `os.time`/`os.day`/`os.epoch` read
+    /// samples, recorded by call order; `Err` is the message the program
+    /// sees.
+    fn ingame_day_time(&mut self) -> Result<i64, String> {
+        Err("the world clock is not available".to_owned())
+    }
+
+    /// `os.shutdown()`: power this computer off (the pass halts).
+    fn shutdown_computer(&mut self) {}
+
+    /// `os.reboot()`: restart this computer (the pass halts; the glue
+    /// clears the invocation so the next tick reruns the program).
+    fn reboot_computer(&mut self) {}
+}
+
+/// What `os.shutdown()` / `os.reboot()` asked the glue to do after the pass
+/// that called them halts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerRequest {
+    /// Power off.
+    Shutdown,
+    /// Restart the invocation.
+    Reboot,
 }
 
 /// A world with no peripherals beside it: the interpreter's own tests, and a program running where
@@ -375,6 +425,10 @@ pub fn run_events_with(
             cursor: machine.cursor,
             timer,
         }),
+        // A shutdown/reboot halt ends the pass like a finished program; the
+        // world's recorded power request (folded back by the glue) is what
+        // distinguishes it from a plain Done.
+        Err(Abort::Halt) => Ok(Outcome::Done),
         Err(Abort::Error(error)) => Err(error),
     }
 }
@@ -2528,7 +2582,11 @@ fn format_number(value: f64) -> String {
     format!("{value}")
 }
 
-/// How an evaluation stops early: a Lua error, or a suspension at `os.pullEvent`.
+/// How an evaluation stops early: a Lua error, a suspension at
+/// `os.pullEvent`, or a halt at `os.shutdown`/`os.reboot` (slice 31: the
+/// bios wrappers yield forever after the native call, so nothing after them
+/// runs in this pass; the halt is never catchable, like a suspension, and
+/// the glue's power flag distinguishes the ended pass).
 enum Abort {
     Error(LuaError),
     Suspend {
@@ -2537,6 +2595,7 @@ enum Abort {
         /// A timed wait's own timer id, when it has one.
         timer: Option<i64>,
     },
+    Halt,
 }
 
 impl From<LuaError> for Abort {
@@ -4869,7 +4928,44 @@ impl Machine<'_> {
             // before it is reached (see `call_named_multi`).
             return self.call_builtin_multi(builtin, arguments);
         }
-        if callee == "os.pullEvent" {
+        if callee == "os.sleep" || callee == "sleep" {
+            // `os.sleep(t?)` and the bios global `sleep` (slice 31): bios
+            // starts a timer and pulls `timer` until its id answers. The
+            // timed-wait door answers from the queue here and suspends with
+            // the wake timer otherwise, so replay re-derives the same sleep.
+            let seconds = self
+                .optional_number_argument(callee, arguments, 0)?
+                .unwrap_or(0.0);
+            let timer_id = self
+                .world
+                .start_timer(seconds)
+                .map_err(|message| LuaError::runtime(self.line, message))?;
+            let fired_at = self
+                .events
+                .iter()
+                .skip(self.cursor)
+                .position(|event| event.is_timer(timer_id))
+                .map(|at| at + self.cursor);
+            return match fired_at {
+                Some(at) => {
+                    self.cursor = at + 1;
+                    Ok(vec![Value::Nil])
+                }
+                None => Err(Abort::Suspend {
+                    filter: Some(crate::events::TIMER.to_owned()),
+                    timer: Some(timer_id),
+                }),
+            };
+        }
+        if callee == "os.shutdown" {
+            self.world.shutdown_computer();
+            return Err(Abort::Halt);
+        }
+        if callee == "os.reboot" {
+            self.world.reboot_computer();
+            return Err(Abort::Halt);
+        }
+        if callee == "os.pullEvent" || callee == "os.pullEventRaw" {
             let filter = match arguments.first() {
                 None => None,
                 Some(Value::Str(text)) => Some(text.clone()),
@@ -4877,7 +4973,7 @@ impl Machine<'_> {
                     return Err(LuaError::runtime(
                         self.line,
                         format!(
-                            "bad argument #1 to 'os.pullEvent' (string expected, got {})",
+                            "bad argument #1 to '{callee}' (string expected, got {})",
                             other.type_name()
                         ),
                     )
@@ -4887,6 +4983,11 @@ impl Machine<'_> {
             return match crate::events::pull(self.events, self.cursor, filter.as_deref()) {
                 Some((next, event)) => {
                     self.cursor = next;
+                    // bios: `os.pullEvent` errors "Terminated" on a
+                    // terminate event; `os.pullEventRaw` delivers it.
+                    if callee == "os.pullEvent" && event.name == "terminate" {
+                        return Err(LuaError::runtime(self.line, "Terminated").into());
+                    }
                     Ok(event.values())
                 }
                 None => Err(Abort::Suspend {
@@ -5050,7 +5151,7 @@ impl Machine<'_> {
                 Value::Bool(false),
                 Value::Str(error.message().to_owned()),
             ]),
-            Err(aborted @ Abort::Suspend { .. }) => Err(aborted),
+            Err(aborted @ Abort::Suspend { .. } | aborted @ Abort::Halt) => Err(aborted),
         }
     }
 
@@ -5113,7 +5214,45 @@ impl Machine<'_> {
                         .map_err(|message| LuaError::runtime(self.line, message)),
                 }
             }
-            "os.getComputerID" => Ok(Value::Number(self.world.computer_id() as f64)),
+            "os.version" => Ok(Value::Str("CraftOS 1.9".to_owned())),
+            "os.getComputerID" | "os.computerID" => {
+                Ok(Value::Number(self.world.computer_id() as f64))
+            }
+            "os.getComputerLabel" | "os.computerLabel" => {
+                Ok(self.world.computer_label().map_or(Value::Nil, Value::Str))
+            }
+            "os.setComputerLabel" => {
+                let label = self.optional_text_argument(callee, arguments, 0)?;
+                self.world.set_computer_label(label);
+                Ok(Value::Nil)
+            }
+            "os.clock" => {
+                Ok(Value::Number(self.world.os_clock().map_err(|message| {
+                    LuaError::runtime(self.line, message)
+                })?))
+            }
+            "os.time" | "os.day" | "os.epoch" => {
+                let day_time = self.ingame_sample(callee, arguments)?;
+                Ok(Value::Number(match callee {
+                    "os.time" => crate::clock::ingame_time(day_time),
+                    "os.day" => crate::clock::ingame_day(day_time) as f64,
+                    _ => crate::clock::ingame_epoch(day_time) as f64,
+                }))
+            }
+            "os.queueEvent" => {
+                let name = self.text_argument(callee, arguments, 0)?;
+                let args: Vec<Value> = arguments.get(1..).unwrap_or(&[]).to_vec();
+                if args.iter().any(contains_function) {
+                    return Err(LuaError::runtime(
+                        self.line,
+                        "attempt to queue a function value (this subset cannot snapshot functions)",
+                    ));
+                }
+                self.world
+                    .queue_event(crate::events::Event { name, args })
+                    .map_err(|message| LuaError::runtime(self.line, message))?;
+                Ok(Value::Nil)
+            }
             "os.startTimer" => {
                 let seconds = self.number_argument(callee, arguments, 0)?;
                 let id = self
@@ -5308,6 +5447,41 @@ impl Machine<'_> {
                 ),
             )),
         }
+    }
+
+    /// The recorded level day time for an ingame `os.time`/`os.day`/
+    /// `os.epoch` read (slice 31): the source argument is `"ingame"` (the
+    /// default, case-insensitive as upstream lowercases it); host-clock
+    /// sources are `blocked(host-clock)` and error with upstream's own
+    /// `Unsupported operation` rather than sampling the host, and
+    /// `os.time`'s date-table form is `blocked(lua-date-table)`.
+    fn ingame_sample(&mut self, callee: &str, arguments: &[Value]) -> Result<i64, LuaError> {
+        match arguments.first() {
+            None | Some(Value::Nil) => {}
+            Some(Value::Str(source)) => {
+                if !source.eq_ignore_ascii_case("ingame") {
+                    return Err(LuaError::runtime(self.line, "Unsupported operation"));
+                }
+            }
+            Some(Value::Table(_)) if callee == "os.time" => {
+                return Err(LuaError::runtime(
+                    self.line,
+                    "bad argument #1 to 'os.time' (this subset cannot convert a date table)",
+                ));
+            }
+            Some(other) => {
+                return Err(LuaError::runtime(
+                    self.line,
+                    format!(
+                        "bad argument #1 to '{callee}' (string expected, got {})",
+                        other.type_name()
+                    ),
+                ));
+            }
+        }
+        self.world
+            .ingame_day_time()
+            .map_err(|message| LuaError::runtime(self.line, message))
     }
 
     fn number(&self, value: Value) -> Result<f64, LuaError> {
@@ -6969,6 +7143,11 @@ mod tests {
         hosts: Vec<(String, String)>,
         timers: crate::timers::Timers,
         day_ticks: i64,
+        clock: crate::clock::Clock,
+        queued: crate::events::Queued,
+        loopback: Vec<crate::events::Event>,
+        label: Option<String>,
+        power: Option<PowerRequest>,
     }
 
     impl World for RednetStub {
@@ -7074,6 +7253,38 @@ mod tests {
 
         fn cancel_alarm(&mut self, id: i64) -> bool {
             self.timers.cancel_alarm(id)
+        }
+
+        fn queue_event(&mut self, event: crate::events::Event) -> Result<(), String> {
+            self.queued.offer(event, &mut self.loopback);
+            Ok(())
+        }
+
+        fn computer_label(&mut self) -> Option<String> {
+            self.label.clone()
+        }
+
+        fn set_computer_label(&mut self, label: Option<String>) {
+            self.label = label;
+        }
+
+        fn os_clock(&mut self) -> Result<f64, String> {
+            Ok(self.clock.clock())
+        }
+
+        fn ingame_day_time(&mut self) -> Result<i64, String> {
+            Ok(self
+                .clock
+                .day_time(Some(self.day_ticks))
+                .unwrap_or(self.day_ticks))
+        }
+
+        fn shutdown_computer(&mut self) {
+            self.power = Some(PowerRequest::Shutdown);
+        }
+
+        fn reboot_computer(&mut self) {
+            self.power = Some(PowerRequest::Reboot);
         }
     }
 
@@ -7252,6 +7463,8 @@ mod tests {
         events: &[crate::events::Event],
     ) -> (Outcome, Vec<String>) {
         world.timers.begin_run();
+        world.clock.begin_run();
+        world.queued.begin_run();
         let mut terminal = Terminal::new(51, 19);
         let outcome = run_events_with(program, &mut terminal, world, events)
             .expect("the program runs or suspends");
@@ -7262,6 +7475,7 @@ mod tests {
     /// `events` as queue events.
     fn advance(world: &mut RednetStub, events: &mut Vec<crate::events::Event>, ticks: u64) {
         for _ in 0..ticks {
+            world.clock.tick();
             for due in world.timers.tick() {
                 events.push(match due {
                     crate::timers::Due::Timer(id) => crate::events::Event::timer(id),
@@ -7412,6 +7626,233 @@ mod tests {
             matches!(&error, LuaError::Runtime { message, .. } if message.contains("non-negative")),
             "unexpected error: {error}"
         );
+    }
+
+    // --------------------------------------------------------------- os lib
+
+    #[test]
+    fn os_version_answers_craftos() {
+        assert_eq!(out("print(os.version())"), ["CraftOS 1.9"]);
+    }
+
+    #[test]
+    fn computer_id_alias_answers_the_same_id() {
+        assert_eq!(
+            out_rednet("print(os.computerID())", &mut RednetStub::default()),
+            ["7"]
+        );
+    }
+
+    #[test]
+    fn the_computer_label_sets_reads_aliases_and_clears() {
+        let mut world = RednetStub::default();
+        assert_eq!(
+            out_rednet("print(os.getComputerLabel())", &mut world),
+            ["nil"]
+        );
+        assert_eq!(
+            out_rednet(
+                "os.setComputerLabel(\"osprobe\") print(os.getComputerLabel(), os.computerLabel())",
+                &mut world
+            ),
+            ["osprobe\tosprobe"]
+        );
+        assert_eq!(
+            out_rednet(
+                "os.setComputerLabel() print(os.getComputerLabel())",
+                &mut world
+            ),
+            ["nil"]
+        );
+    }
+
+    #[test]
+    fn queue_event_delivers_to_a_later_pull_once_on_replay() {
+        let program =
+            "os.queueEvent(\"osprobe\", 42) local e, v = os.pullEvent(\"osprobe\") print(e, v)";
+        let mut world = RednetStub::default();
+        let mut events: Vec<crate::events::Event> = Vec::new();
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("osprobe".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(lines.is_empty());
+        events.append(&mut world.loopback);
+        assert_eq!(events.len(), 1, "the queued event folds in once");
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["osprobe\t42"]);
+        assert!(
+            world.loopback.is_empty(),
+            "the replayed queueEvent does not enqueue again: {:?}",
+            world.loopback
+        );
+        assert_eq!(world.queued.recorded, 1);
+    }
+
+    #[test]
+    fn queue_event_refuses_a_non_string_name_and_a_function_argument() {
+        let mut terminal = Terminal::new(51, 19);
+        let error = run_with(
+            "os.queueEvent(1)",
+            &mut terminal,
+            &mut RednetStub::default(),
+        )
+        .expect_err("a numeric event name is an error");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. }
+                if message.contains("bad argument #1 to 'os.queueEvent'")),
+            "unexpected error: {error}"
+        );
+        let error = run_with(
+            "os.queueEvent(\"x\", function() end)",
+            &mut terminal,
+            &mut RednetStub::default(),
+        )
+        .expect_err("a function argument cannot be snapshotted");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("function")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn pull_event_raw_delivers_what_pull_event_refuses_as_terminate() {
+        let events = vec![crate::events::Event {
+            name: "terminate".to_owned(),
+            args: vec![LuaValue::Number(42.0)],
+        }];
+        let (outcome, lines) = events_run(
+            "local e, v = os.pullEventRaw(\"terminate\") print(e, v)",
+            &events,
+        );
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["terminate\t42"]);
+        let mut terminal = Terminal::new(51, 19);
+        let error = run_events_with(
+            "local e = os.pullEvent(\"terminate\")",
+            &mut terminal,
+            &mut NoPeripherals,
+            &events,
+        )
+        .expect_err("pullEvent errors on terminate, as bios does");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message == "Terminated"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn sleep_suspends_on_its_timer_and_resumes_after_it() {
+        let program = "print(\"before\") os.sleep(1) print(\"after\")";
+        let mut world = RednetStub::default();
+        let mut events: Vec<crate::events::Event> = Vec::new();
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert!(matches!(outcome, Outcome::Awaiting { timer: Some(_), .. }));
+        assert_eq!(lines, ["before"]);
+        advance(&mut world, &mut events, 19);
+        assert!(events.is_empty(), "nothing fires before its second");
+        advance(&mut world, &mut events, 1);
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["before", "after"]);
+        // The global `sleep` is the same door (bios defines os.sleep as it).
+        // A fresh invocation forgets the first sleep's timer id first.
+        world.timers.clear_invocation();
+        let (outcome, _) = tick_run("sleep(0) print(\"slept\")", &mut world, &events);
+        assert!(matches!(outcome, Outcome::Awaiting { timer: Some(_), .. }));
+    }
+
+    #[test]
+    fn clock_reads_record_by_call_order_across_a_suspension() {
+        let program = "print(os.clock()) local e = os.pullEvent('modem_message') print(os.clock())";
+        let mut world = RednetStub::default();
+        for _ in 0..100 {
+            world.clock.tick();
+        }
+        let (outcome, lines) = tick_run(program, &mut world, &[]);
+        assert!(matches!(outcome, Outcome::Awaiting { .. }));
+        assert_eq!(lines, ["5"], "100 ticks is 5 seconds");
+        // The world ticks on while suspended; the replayed first read must
+        // still answer its recorded 5, and only the new read samples now.
+        for _ in 0..40 {
+            world.clock.tick();
+        }
+        let events = vec![crate::events::Event::modem_message(1, 2, "x", 0.0)];
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["5", "7"]);
+    }
+
+    #[test]
+    fn ingame_time_day_and_epoch_derive_from_the_recorded_sample() {
+        let mut world = RednetStub {
+            day_ticks: 1_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            out_rednet("print(os.time(), os.day(), os.epoch())", &mut world),
+            ["7\t1\t111600000"]
+        );
+        assert_eq!(
+            out_rednet("print(os.time(\"INGAME\"))", &mut world),
+            ["7"],
+            "the source name is case-insensitive, as upstream lowercases it"
+        );
+        // Recording across a suspension: the day time moves on while the
+        // program waits, but the pre-suspension read replays identically.
+        let program = "print(os.time()) local e = os.pullEvent('modem_message') print(os.time())";
+        let mut world = RednetStub {
+            day_ticks: 1_000,
+            ..Default::default()
+        };
+        let (outcome, lines) = tick_run(program, &mut world, &[]);
+        assert!(matches!(outcome, Outcome::Awaiting { .. }));
+        assert_eq!(lines, ["7"]);
+        world.day_ticks = 9_000;
+        let events = vec![crate::events::Event::modem_message(1, 2, "x", 0.0)];
+        let (outcome, lines) = tick_run(program, &mut world, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["7", "15"]);
+        // Host-clock sources and the date-table form are blocked, loudly.
+        let mut terminal = Terminal::new(51, 19);
+        for program in ["print(os.time(\"utc\"))", "print(os.day(\"local\"))"] {
+            let error = run_with(program, &mut terminal, &mut RednetStub::default())
+                .expect_err("a host-clock source is unsupported");
+            assert!(
+                matches!(&error, LuaError::Runtime { message, .. } if message.contains("Unsupported operation")),
+                "unexpected error for {program}: {error}"
+            );
+        }
+        let error = run_with(
+            "print(os.time({}))",
+            &mut terminal,
+            &mut RednetStub::default(),
+        )
+        .expect_err("the date-table form is unsupported");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("date table")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn shutdown_and_reboot_halt_the_pass_and_record_the_request() {
+        let mut world = RednetStub::default();
+        let (outcome, lines) = tick_run("print(\"a\") os.shutdown() print(\"b\")", &mut world, &[]);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["a"], "nothing after shutdown runs");
+        assert_eq!(world.power, Some(PowerRequest::Shutdown));
+        let mut world = RednetStub::default();
+        let (outcome, lines) = tick_run("print(\"a\") os.reboot() print(\"b\")", &mut world, &[]);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["a"], "nothing after reboot runs");
+        assert_eq!(world.power, Some(PowerRequest::Reboot));
     }
 
     // ------------------------------------------------------------- functions

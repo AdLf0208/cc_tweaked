@@ -101,8 +101,18 @@ name = "CC: Tweaked"
 # new (one lexer token, the multiply-level precedence, and an __idiv
 # metamethod beside __mod); a zero divisor answers NaN or infinity
 # rather than an error, as / already did.
+# 0.2.30 is the os library surface proven mintable under deterministic
+# replay: os.version, os.pullEventRaw (and the bios terminate rule on
+# os.pullEvent), os.queueEvent recorded by call order, os.sleep and the
+# global sleep over the timer queue, the computer label pair with its
+# alias, recorded os.clock and ingame os.time/os.day/os.epoch reads,
+# the computerID alias, and os.shutdown/os.reboot halting the pass.
+# os.run/loadAPI/unloadAPI stay blocked(fs-loadfile), os.date stays
+# blocked(lua-date-format), the host-clock sources stay
+# blocked(host-clock) and os.time's date-table form stays
+# blocked(lua-date-table).
 # The registry entry, the file name and the release must agree.
-version = "0.2.29"
+version = "0.2.30"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -284,7 +294,18 @@ snapshot form. At 0.2.29 the percent operator is Lua floor modulo
 and double-slash floor division joins it at multiply precedence, with
 an __idiv metamethod beside __mod, while math.fmod keeps the
 truncating remainder under its own name; a zero divisor answers NaN
-or infinity rather than an error. Complete CCPL source
+or infinity rather than an error. At 0.2.30 the os library gains the
+surface deterministic replay can prove: os.version answering CraftOS 1.9,
+os.pullEventRaw beside a pullEvent that refuses a terminate event as the
+bios does, os.queueEvent recorded by call order so a replayed run never
+enqueues twice, os.sleep and the global sleep waiting on their own timer,
+the computer label get/set pair with its alias persisted on the computer,
+os.clock over a powered tick counter and the ingame os.time, os.day and
+os.epoch reads over recorded level day-time samples (so a pre-suspension
+read replays byte-identical), the computerID alias, and os.shutdown and
+os.reboot halting the pass to power the computer off or restart it. The
+host-clock sources, os.date, the os.time date-table form and the
+filesystem loaders stay recorded blocked gaps. Complete CCPL source
 inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as

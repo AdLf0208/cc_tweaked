@@ -3,7 +3,7 @@
 Ported from **CC: Tweaked 1.21.1-forge-1.121.0** (`cc-tweaked/CC-Tweaked`),
 Minecraft Java 1.21.1 NeoForge, **content / `deep`**, core, priority P0.
 
-**Format: the flat SDK package (mod API `0.2`), version `0.2.29` (metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, the math library, floor-modulo `%` and floor division `//`, in the Lua subset).** The retired
+**Format: the flat SDK package (mod API `0.2`), version `0.2.30` (metamethods: `setmetatable`/`getmetatable`, `__index` in both forms, `__add` and siblings, `__call`; generic `for` with `pairs`/`ipairs`/`next` and custom iterator functions, the string library, the table library, the math library, floor-modulo `%` and floor division `//`, and the os library surface proven mintable under deterministic replay — `os.version`, `os.pullEventRaw`, `os.queueEvent`, `os.sleep`, the computer label pair, recorded `os.clock` and ingame time/day/epoch reads, `os.shutdown`/`os.reboot` — in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -133,6 +133,12 @@ per-pass seeded stream that deterministic replay re-derives identically;
 `%` operator is Lua floor-modulo while `math.fmod` keeps the truncating
 remainder, and `//` floor division (with `__idiv` beside `__mod`) joins
 the subset; `runtime.rs` changes again;
+`0.2.30` is **slice 31 — the os library** (§"Slice 31" below): the probe
+first decides per function what deterministic replay can mint — version,
+pullEventRaw, queueEvent recorded by call order, sleep over the timer
+queue, the label pair, recorded clock and ingame time/day/epoch reads,
+shutdown/reboot halting the pass — and records the rest blocked by
+symbol; `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -224,6 +230,12 @@ One block, one program, one observable:
    follows the divisor, and `//` is floor division at the multiply
    precedence with an `__idiv` metamethod beside `__mod`; a zero
    divisor answers NaN or infinity, never an error),
+   the os library (0.2.30: `os.version`, `os.pullEventRaw`, `os.queueEvent`
+   recorded by call order, `os.sleep` and global `sleep` over the timer
+   queue, `os.getComputerLabel`/`os.setComputerLabel` persisted on the
+   computer, recorded `os.clock` and ingame `os.time`/`os.day`/`os.epoch`
+   reads, and `os.shutdown`/`os.reboot` halting the pass; the remaining
+   forms stay blocked by symbol, see slice 31),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -440,7 +452,13 @@ recorded above, not by reproducing a broken behaviour.
   constants and a seeded random stream, see slice 29; the `%` operator's
   truncating remainder was a recorded deviation there, corrected in
   0.2.29), operator semantics (0.2.29 done: `%` floor-modulo and `//`
-  floor division with `__idiv`, see slice 30), os library,
+  floor division with `__idiv`, see slice 30), os library (0.2.30 done:
+  the mintable surface — version, `pullEventRaw`, `queueEvent`, `sleep`,
+  the label pair, recorded clock and ingame time/day/epoch reads,
+  shutdown/reboot, see slice 31; `run`/`loadAPI`/`unloadAPI` stay
+  `blocked(fs-loadfile)`, `os.date` stays `blocked(lua-date-format)`,
+  the utc/local clock sources stay `blocked(host-clock)` and
+  `os.time(table)` stays `blocked(lua-date-table)`),
   `require`/`dofile`,
   coroutines (the basis of every CC API), `#` on tables,
   `goto`, long strings / hex literals / decimal escapes (0.2.23 done).
@@ -3205,37 +3223,199 @@ entries, no packed `Cargo.lock`; two builds `cmp`-identical
 > already did. Positive-operand arithmetic is unchanged.
 > Complete CCPL source inside the package.
 
+## Slice 31 (0.2.30) — the os library
+
+**The gap line it comes from** (slice 30's `## Next slice`): *"the os
+library — probe first, then implement only the `os.*` surface the probe
+proves mintable under deterministic replay. Gap line: the `## Gaps`
+language list still names the os library open after slices 12, 15 and
+16 carried the event queue, timers, alarms and ids."* The full probe is
+`../_shared/evidence/computercraft/repin-11cd443/oslib-probe-0.2.30.md`,
+recorded before any code; the verdicts below are its summary.
+
+**Probe first (recorded measurement).** The jar's surface reconciles
+three sources: `rom/help/os.txt` (19 functions), `bios.lua` (`os.version`
+line 33, `os.pullEventRaw` 37, `os.pullEvent` 41 with its terminate rule,
+global `sleep` 50, `os.run` 453, `os.loadAPI` 487, `os.unloadAPI` 525,
+`os.sleep` 532, the shutdown/reboot wrappers 537/545) and `OSAPI.class`
+by javap (the native queue/timer/alarm/label/clock functions, the
+`computerID` and `computerLabel` aliases in its `@LuaFunction` values,
+and `date`, which neither help nor bios names). The ingame clock
+formulas are `ServerComputer`'s, also by javap: time is
+`((dayTime + 6000) % 24000) / 1000`, day is `(dayTime + 6000) / 24000 + 1`
+with truncating division, epoch is `day * 86400000` plus
+`(long)(time * 3600000)`, and `os.clock()` is an int tick counter reset
+at startup and multiplied by 0.05. At 0.2.29 this port already answered
+`os.pullEvent`, `os.getComputerID`, `os.startTimer`, `os.cancelTimer`,
+`os.setAlarm` and `os.cancelAlarm`. The replay question the probe had
+to decide: a host-sampled clock read cannot re-derive identically on a
+replay pass, so clock-shaped reads either ride recorded-by-call-order
+samples (the slice-16 timers pattern, persisted and folded back by the
+glue) or stay blocked by symbol.
+
+**Coverage of the os slice**
+
+| family | state | how |
+|---|---|---|
+| `os.version` | **tested** | unit: prints `CraftOS 1.9` (bios's constant); in game phase AN: exactly `CraftOS 1.9` |
+| `os.getComputerID` / `os.computerID` alias | **tested** | unit: the alias answers the stub's id 7 beside the existing name; the `@LuaFunction` alias pair is javap's own |
+| `os.pullEventRaw` and the `pullEvent` terminate rule | **tested** | unit: a queued `terminate` event delivers `terminate<TAB>42` through Raw and errors `Terminated` through pullEvent, as bios wraps it; in game phase AN: a self-queued `rawprobe` delivers through Raw |
+| `os.queueEvent` | **tested** | unit: first pass suspends at the pull with one loopback event folded in, replay delivers `osprobe<TAB>42` and enqueues nothing again (`recorded` stays 1), a non-string name and a function argument are refused; in game phase AN: `osprobe<TAB>42` after its loopback tick. Recorded deviation: delivery is the next pass (loopback folds after the run, the rednet self-send precedent), not the same pass |
+| `os.sleep` and global `sleep` | **tested** | unit: suspends on its own timer, silent before its second, resumes printing `before` then `after`; the global alias takes the same door; in game phase AN: `before|after` |
+| `os.getComputerLabel` / `os.setComputerLabel` and the `computerLabel` alias | **tested** | unit: nil before a set, the label through both names after, nil again after a nil clear; the saved-compound round-trip in `lib.rs`; in game phase AN: `osprobe` set, read back, and read again through the alias after a reload. The label persists across loads and power cycles and is not cleared with an invocation |
+| `os.clock` | **tested** | unit (`clock.rs`): hand-derived samples (100 ticks is 5, a replayed first read stays 5 at 140 ticks, only a new read samples now), and in the runtime: `5` before a suspension replays after the world ticked on, the post-suspension read then 7; in game phase AN: two reads print their comparison, exactly `true`. Recorded deviations: the counter counts powered block-entity ticks since invocation start (Load/Run/Power-on and Done/error reset it, like OSAPI.startup at boot), where upstream counts since boot across sequential shell programs |
+| ingame `os.time` / `os.day` / `os.epoch` | **tested** | unit (`clock.rs`): dayTime 0 reads 6/1/108000000, 1000 reads 7/1/111600000, 18000 reads 0/2/172800000 (hand-computed from the javap formulas); runtime: the recorded sample replays across a suspension (`7` then `15` only for the new read), `INGAME` in any case, utc/local error `Unsupported operation`, the date-table form errors as blocked; in game phase AN: the epoch/day/time comparisons print `true<TAB>true<TAB>true`. The sample source is the same level day time `os.setAlarm` reads |
+| `os.shutdown` / `os.reboot` | **tested** | unit: each halts the pass (the print after it never runs), answers Done, and records its power request; in game phase AN: shutdown prints only `shutting` and the readout's powered field reads `false`, reboot keeps the sender's screen at `booting` as the invocation reruns. Recorded deviations: reboot reruns on the next tick with no boot delay, and a parked level drops the power flag (the halt still stops the pass) |
+| `os.run`, `os.loadAPI`, `os.unloadAPI` | **blocked(fs-loadfile)** | needs the fs mount, `loadfile` and per-program environments (bios lines 453-530); no fs surface exists to hang them on |
+| `os.date` | **blocked(lua-date-format)** | the default reads the host instant and system zone, and the explicit form is a Java DateTimeFormatter surface (`LuaDateTime.format`) — its own engine slice, like the patterns |
+| `os.time`/`os.day`/`os.epoch` utc/local forms | **blocked(host-clock)** | host calendar and timezone cannot re-derive under replay; the runtime errors `Unsupported operation` (upstream's own unknown-source error) rather than sampling the host |
+| `os.time(table)` | **blocked(lua-date-table)** | the `LuaDateTime.fromTable` calendar conversion is its own pure slice; the runtime errors rather than returning a wrong epoch |
+| builtin values for `os.*` | **not ported** | named builtins are not values in this subset, as `os.pullEvent` already was (slice 25); a program-defined `os` shadows the library exactly as before |
+| phases V (events) + W (tables) + X (rednet) + Y (timers) + Z (functions) + AA (break) + AB (repeat) + AC (assignment) + AD (returns) + AE (varargs) + AF (pcall) + AG (literals) + AH (generic for) + AI (metamethods) + AJ (strings) + AK (tables) + AL (math) + AM (operators) regression | **tested** | same default run, before AN |
+
+**Semantics adopted (each unit-tested):** recorded samples are the
+replay mechanism for every clock-shaped read — the n-th read of a
+replayed run answers the n-th recorded sample and the host is consulted
+only for a read past the recorded prefix, so a pre-suspension print is
+byte-identical after resume (the slice-16 timers rule, new
+`src/clock.rs`). `os.clock` counts powered ticks at 0.05 seconds each
+from the invocation start. Ingame time/day/epoch derive purely from one
+recorded day-time sample by the artefact's formulas, truncating
+division included. `os.queueEvent` records by call order in
+`events::Queued` (a persisted count, loopback folded after the run) and
+refuses function arguments, which have no snapshot form. `os.sleep` is
+bios's own construction — start a timer, pull `timer` until its id —
+over slice 16's timed wait. Sample and queue records clear with the
+invocation beside the timers (Load/Run/RunProgram/Power and Done/error);
+the label alone persists across invocations, as upstream's does.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.30-oslib.log`).**
+
+```
+test result: FAILED. 324 passed; 14 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+
+Every failure is a new slice-31 test reading the absent surface
+(`attempt to call a nil value (global 'os.version')` and siblings) or a
+naive clock/queue skeleton. Green: **339 tests** (324 before + 15),
+clippy `-D warnings` 0, `fmt --check` clean
+(`oslib-0.2.30-ladder.log`; the first green attempts needed a `mut`
+closure binding, an unneeded `mut` in the new lib test, and three
+test-code clippy fixes, all recorded there). `runtime.rs` sha256
+`3df43efc1d48b2bdb682b357bb5b0a1ce0c75519e532351a5ba1b798c7ee3a8d`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AN, G):
+
+```
+== AN: the os library — version, label, recorded clocks, queueEvent, sleep and power ==
+  the os clock program's print(b >= a): true
+  the os version program's print(os.version()): CraftOS 1.9
+  the os label program's print(os.getComputerLabel()): osprobe
+  the os label alias program's print(os.computerLabel()): osprobe
+  the os ingame clock program's comparisons: true<TAB>true<TAB>true
+  the queueEvent program's screen after its loopback tick: osprobe<TAB>42
+  the queueEvent program's print(e, v): osprobe<TAB>42
+  the pullEventRaw program's screen after its loopback tick: rawprobe<TAB>7
+  the pullEventRaw program's print(e, v): rawprobe<TAB>7
+  the sleep program's screen after its second: before|after
+  the sleep program's print lines: before|after
+  the third computer unchanged by the os programs: nil
+  the shutdown program's screen (after never printed): shutting
+  the receiver powered off at os.shutdown(): powered false
+  the reboot program's screen: booting
+PASS: … (+ EXIT:0)
+```
+
+Phases V through AM are green earlier in the same run.
+`SELFTEST=os` expects `false` and ends
+`FAIL: the os clock program's print(b >= a): expected [false], got [true] …` +
+`EXIT:1` at phase AN (`e2e-selftest-os.log`, both evidence copies;
+V–AM green before it in that run). No screenshot leg was run
+(`--offscreen` chat/screen readouts only; the claim has no rendered
+output), so no visual check is claimed. The older `SELFTEST` legs
+were not re-run at 0.2.30; their logs remain the earlier runs and are
+not claimed here.
+
+**Delivered package 0.2.30:** **229,855 B**, sha256
+`b34d249da21646762c9cc416b226d08b0ee6d911944ea64edaf04d4614bcdd82`, 186
+entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`oslib-0.2.30-build.log`). `check` exit 0 (`computercraft 0.2.30
+(native-mod, format native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit
+0 (`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin channel and
+`--build` naming the full pin sha) (`oslib-0.2.30-check-fits.log`);
+`verify-sdk-package.py computercraft` exit 0 (1/1;
+`oslib-0.2.30-verify-package.log`). The launcher build's first attempt
+lost a native-build contention (exit 10) and its rerun is the recorded
+leg (`oslib-0.2.30-launcher-build.log`, `Compiling computercraft (1 of
+1)`, `computercraft 0.2.30`).
+
+### Changelog for the update (append to the 0.2.29 record)
+
+> Changes in 0.2.30 — **the os library**. Programs can now call
+> os.version, os.pullEventRaw (with pullEvent refusing a terminate event
+> as the bios does), os.queueEvent recorded by call order so a replayed
+> run never enqueues twice, os.sleep and the global sleep over the timer
+> queue, the computer label pair with its alias persisted on the
+> computer, os.clock over a powered tick counter and the ingame
+> os.time, os.day and os.epoch reads over recorded day-time samples, so
+> a pre-suspension clock print replays byte-identical, the computerID
+> alias, and os.shutdown and os.reboot halting the pass to power off or
+> restart. The host-clock sources, os.date, the os.time date-table form
+> and the filesystem loaders stay recorded blocked gaps.
+> Complete CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **the os library — probe first, then implement only the
-`os.*` surface the probe proves mintable under deterministic replay.**
-This comes from the `## Gaps` language list, which still names the os
-library open after slices 12, 15 and 16 carried the event queue,
-timers, alarms and computer ids. **What the probe must decide:**
-which upstream `os` functions remain unimplemented in the subset
-(the jar's ROM `bios.lua` surface against the builtins this port
-already answers), and what a host-clock read would mean under
-deterministic suspension replay — a clock sampled from the host
-cannot be re-derived identically on replay, so clock-shaped pieces
-either ride a per-pass derived value (the slice-29 `math.random`
-pattern) or stay `blocked(<symbol>)` with the 0.2.29 legs green.
-**Why it fits the tier (`deep`):** evaluator builtins behind the
-existing computer, no new content or API surface; the event-queue
-machinery they would hang on already exists and is replay-proven.
-**In-game assertion:** the probe pins the exact first element before
-minting (a clock value itself cannot be pinned exact); the candidate
-shape is a monotonic pair — load a program that reads the clock
-twice and prints their comparison, requiring screen exactly `true`;
-`SELFTEST=os` inverting that element to `FAIL`/`EXIT:1` at the new
-phase, phases V–AM green in the same run. (The pattern functions stay
-`blocked(pattern-engine)` — a Lua pattern engine is its own slice —
-and the remaining metamethod pieces from slice 26, plus slice 28's
-`blocked(pcall-table-writeback)`, `blocked(invalid-order-detection)`
-and `blocked(metamethod-lt)`, stay recorded open.)
+**Family:** **the remaining metamethods — probe first, then implement
+only the pieces slice 26 left open that the probe proves mintable.**
+**Gap line:** the `## Gaps` language list's slice-26 parenthetical —
+"`__newindex`, `__len`, `__concat`, comparisons, `__unm`, `__tostring`
+and `rawget`/`rawset`/`rawlen` stay open, see slice 26" — with slice
+28's `blocked(metamethod-lt)` beside it (a `table.sort` comparator over
+tables never consults `__lt` today). **What the probe must decide:**
+which of those dispatches compose with the subset's one-value tables
+and deterministic replay (metamethod calls already suspend and replay
+identically since slice 26), and which stay `blocked(<symbol>)` — above
+all `__newindex` against the subset's value-copy table assignment, and
+comparisons against number/string ordering. **Why it fits the tier
+(`deep`):** evaluator dispatch behind the existing computer, no new
+content or API surface; slice 26's metatable machinery is the existing
+pattern. **In-game assertion:** the probe pins the exact first element
+before minting; candidate shape — load a program
+`local t = setmetatable({}, {__len = function() return 42 end}) print(#t)`,
+screen exactly `42`; a `SELFTEST=metamethods2` inverting that element
+to `FAIL`/`EXIT:1` at the new phase, phases V–AN green in the same run.
+(The pattern functions stay `blocked(pattern-engine)` — a Lua pattern
+engine is its own slice — `require`/`dofile` and the `os.run` family
+stay `blocked(fs-loadfile)`, coroutines stay the ROM-basis slice of
+their own, and slice 28's `blocked(pcall-table-writeback)` and
+`blocked(invalid-order-detection)` stay recorded open.)
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.29, 221,696 B, sha256 `16e9bf67d7848d77399cf7929106e83cfe9105c2b1aa823bd0323bbf12066a6a`, 185 entries, at the pin
+**Current — 0.2.30, 229,855 B, sha256 `b34d249da21646762c9cc416b226d08b0ee6d911944ea64edaf04d4614bcdd82`, 186 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-31 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `oslib-probe-0.2.30.md` (the per-function
+probe and the adopted readings), `red-0.2.30-oslib.log` (the runtime red run,
+`324 passed; 14 failed`, `TEST_EXIT:101`), `oslib-0.2.30-ladder.log` (fmt 0, clippy
+`-D warnings` 0, **339 passed**), `oslib-0.2.30-build.log`
+(two lock-free builds `cmp`-identical), `oslib-0.2.30-check-fits.log` (`check` 0, `fits` 0
+with `--build` naming the full pin sha), `oslib-0.2.30-verify-package.log` (exit 0, 1/1),
+`oslib-0.2.30-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.30`; first attempt lost a native-build
+contention at exit 10, the rerun is the recorded leg), and `e2e-default.log` (phases A–AN, G;
+phase AN printing exactly `true`, `CraftOS 1.9`, `osprobe`, `true<TAB>true<TAB>true`,
+`osprobe<TAB>42`, `rawprobe<TAB>7`, `before|after`, `shutting` with powered false and
+`booting`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK/AL/AM green earlier in the same run) /
+`e2e-selftest-os.log` (`FAIL` + `EXIT:1` at phase AN, expected
+`false`, got `true`) — the same selftest log is copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.30; `check-e2e-logs.py computercraft --strict` counts both copies (54 logs).
+
+**Previous — 0.2.29, 221,696 B, sha256 `16e9bf67d7848d77399cf7929106e83cfe9105c2b1aa823bd0323bbf12066a6a`, 185 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-30 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `operators-probe-0.2.29.md` (the per-operator
 probe and the adopted readings), `red-0.2.29-operators.log` (the runtime red run,
