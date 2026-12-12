@@ -132,8 +132,20 @@ name = "CC: Tweaked"
 # prefix segment is blocked(coroutine-host-suspend), while one inside
 # a live segment replays whole-pass like every other suspension.
 # Patterns stay blocked(pattern-engine).
+# 0.2.33 is the term library surface proven observable on the screen
+# lines under deterministic replay: term.write splices text at an
+# unclamped cursor (no wrap, clipped at the width, cursor advancing by
+# the text length), term.clear and term.clearLine blank rows without
+# moving the cursor, term.setCursorPos and term.getCursorPos store and
+# answer the pair, term.scroll shifts rows both ways, term.getSize
+# answers the owned 16 by 10 buffer and term.isColor answers false for
+# this monochrome terminal. The colour family and term.blit stay
+# blocked(term-colour-screen) because the readout carries plain text
+# lines with one ink; cursor blink stays blocked(term-cursor-blink)
+# because no cursor glyph is drawn; redirect, current and native stay
+# blocked(term-redirect) for want of a terminal-object table.
 # The registry entry, the file name and the release must agree.
-version = "0.2.32"
+version = "0.2.33"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -345,7 +357,17 @@ restores the thread's first-resume snapshot and re-executes its body, prefix yie
 their logged resume arguments while prints stay suppressed and world-mutating calls in a
 prefix segment are blocked(coroutine-prefix-effect); a suspension escaping a prefix segment
 is blocked(coroutine-host-suspend), and the pattern functions stay blocked(pattern-engine).
-Complete CCPL source
+At 0.2.33 the term library gains its screen-observable surface over the owned
+16-column, 10-row terminal: term.write splices text at the cursor with no
+wrapping and the cursor advancing by the full text length,
+term.clear and term.clearLine blank rows while the cursor stays put,
+term.setCursorPos and term.getCursorPos store and answer the pair
+unclamped, term.scroll shifts rows up or down, term.getSize answers
+16 and 10, and term.isColor answers false. The colour setters and
+getters, the palette pair and term.blit stay
+blocked(term-colour-screen), cursor blink stays
+blocked(term-cursor-blink), and redirect, current and native stay
+blocked(term-redirect), each recorded in the port notes. Complete CCPL source
 inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as

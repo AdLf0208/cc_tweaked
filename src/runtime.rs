@@ -76,11 +76,20 @@ pub fn facing_for_placement(yaw: f32) -> &'static str {
 /// A computer's terminal: `width` columns, `max_lines` rows, oldest scrolled
 /// off. Upstream's basic terminal is 51x19; a port block has no monitor panel,
 /// so the glue keeps a shorter buffer.
+///
+/// The `term` library (slice 34) rides the same buffer with a cursor:
+/// `cursor_x`/`cursor_y` are the API's 1-based coordinates, stored
+/// unclamped exactly as upstream stores them (its probe:
+/// `term-probe-0.2.33.md`). `print` keeps its append-and-wrap model and
+/// neither reads nor moves the cursor; `term.write` splices at the
+/// cursor row of the shared lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Terminal {
     width: usize,
     max_lines: usize,
     lines: Vec<String>,
+    cursor_x: i64,
+    cursor_y: i64,
 }
 
 impl Terminal {
@@ -90,6 +99,8 @@ impl Terminal {
             width: width.max(1),
             max_lines: max_lines.max(1),
             lines: Vec::new(),
+            cursor_x: 1,
+            cursor_y: 1,
         }
     }
 
@@ -116,6 +127,94 @@ impl Terminal {
     #[must_use]
     pub fn lines(&self) -> &[String] {
         &self.lines
+    }
+
+    /// The cursor the `term` library reads back: 1-based `(x, y)`,
+    /// unclamped, as upstream stores it.
+    #[must_use]
+    pub fn cursor_pos(&self) -> (i64, i64) {
+        (self.cursor_x, self.cursor_y)
+    }
+
+    /// Moves the cursor to the 1-based `(x, y)`, unclamped, as upstream
+    /// stores it.
+    pub fn set_cursor_pos(&mut self, x: i64, y: i64) {
+        self.cursor_x = x;
+        self.cursor_y = y;
+    }
+
+    /// The terminal's `(width, height)` for `term.getSize()`.
+    #[must_use]
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.max_lines)
+    }
+
+    /// `term.write`: splices `text` into the cursor row at the cursor
+    /// column — upstream's measured shape (no wrap, no newline handling,
+    /// clipped at the width and left of column 1) — then advances the
+    /// cursor by the character count even when nothing landed. A cursor
+    /// row outside `1..=max_lines` draws nothing.
+    pub fn term_write(&mut self, text: &str) {
+        if self.cursor_y >= 1 && self.cursor_y <= self.max_lines as i64 {
+            let row = (self.cursor_y - 1) as usize;
+            while self.lines.len() <= row {
+                self.lines.push(String::new());
+            }
+            let mut cells: Vec<char> = self.lines[row].chars().collect();
+            for (offset, character) in text.chars().enumerate() {
+                #[allow(clippy::cast_possible_wrap)]
+                let column = self.cursor_x + offset as i64;
+                if column >= 1 && column <= self.width as i64 {
+                    let index = (column - 1) as usize;
+                    while cells.len() <= index {
+                        cells.push(' ');
+                    }
+                    cells[index] = character;
+                }
+            }
+            self.lines[row] = cells.into_iter().collect();
+        }
+        self.cursor_x += text.chars().count() as i64;
+    }
+
+    /// `term.clear`: empties every row; the cursor stays where it is
+    /// (upstream's `clear` never moves it — only its `reset` does).
+    pub fn clear(&mut self) {
+        self.lines.clear();
+    }
+
+    /// `term.clearLine`: blanks the cursor row when it is on the grid,
+    /// and does nothing when it is not.
+    pub fn clear_line(&mut self) {
+        if self.cursor_y >= 1 && self.cursor_y <= self.max_lines as i64 {
+            let row = (self.cursor_y - 1) as usize;
+            while self.lines.len() <= row {
+                self.lines.push(String::new());
+            }
+            self.lines[row].clear();
+        }
+    }
+
+    /// `term.scroll(n)`: rows shift up by `n` (down for a negative `n`)
+    /// and blank rows enter at the other edge, as upstream's fixed grid
+    /// does; the cursor stays where it is. On this sparse buffer a
+    /// downward scroll inserts blank rows at the front and the cap drops
+    /// any rows pushed past the bottom.
+    pub fn scroll(&mut self, n: i64) {
+        if n > 0 {
+            let drained = usize::try_from(n)
+                .unwrap_or(usize::MAX)
+                .min(self.lines.len());
+            self.lines.drain(..drained);
+        } else if n < 0 {
+            let inserted = usize::try_from(n.saturating_neg())
+                .unwrap_or(usize::MAX)
+                .min(self.max_lines);
+            for _ in 0..inserted {
+                self.lines.insert(0, String::new());
+            }
+            self.lines.truncate(self.max_lines);
+        }
     }
 
     fn push(&mut self, line: String) {
@@ -1834,6 +1933,10 @@ pub enum LuaValue {
 /// a `math.floor` field read mints the value and a named `math.floor(…)`
 /// call reaches the same implementation; `math.random` draws from the
 /// per-pass generator on the `Machine`, so replay re-derives its stream.
+/// The `Term*` variants are the term library (slice 34): a `term.write`
+/// field read mints the value and a named `term.write(…)` call reaches
+/// the same implementation over the machine's terminal, whose recoloured
+/// and redirecting kin are blocked by symbol on call (see the probe).
 /// Every other named builtin (`print`, `os.pullEvent`, …)
 /// stays a name, not a value, as before. Equality is
 /// by kind, as a function's identity is; a builtin never equals a
@@ -1952,6 +2055,48 @@ pub enum BuiltinFunction {
     CoroutineWrap,
     /// `coroutine.running()`: the innermost thread, or the main thread.
     CoroutineRunning,
+    /// `term.write(text)`: splices text at the cursor (slice 34).
+    TermWrite,
+    /// `term.clear()`: empties the terminal, cursor kept.
+    TermClear,
+    /// `term.clearLine()`: blanks the cursor row.
+    TermClearLine,
+    /// `term.setCursorPos(x, y)`: stores the cursor pair unclamped.
+    TermSetCursorPos,
+    /// `term.getCursorPos()`: answers the stored cursor pair.
+    TermGetCursorPos,
+    /// `term.getSize()`: answers the terminal's `(width, height)`.
+    TermGetSize,
+    /// `term.scroll(n)`: shifts rows up (down for a negative `n`).
+    TermScroll,
+    /// `term.isColor()` / `term.isColour()`: this terminal is monochrome.
+    TermIsColour,
+    /// `term.setTextColour`: `blocked(term-colour-screen)`.
+    TermSetTextColour,
+    /// `term.getTextColour`: `blocked(term-colour-screen)`.
+    TermGetTextColour,
+    /// `term.setBackgroundColour`: `blocked(term-colour-screen)`.
+    TermSetBackgroundColour,
+    /// `term.getBackgroundColour`: `blocked(term-colour-screen)`.
+    TermGetBackgroundColour,
+    /// `term.setPaletteColour`: `blocked(term-colour-screen)`.
+    TermSetPaletteColour,
+    /// `term.getPaletteColour`: `blocked(term-colour-screen)`.
+    TermGetPaletteColour,
+    /// `term.nativePaletteColour`: `blocked(term-colour-screen)`.
+    TermNativePaletteColour,
+    /// `term.blit`: `blocked(term-colour-screen)`.
+    TermBlit,
+    /// `term.setCursorBlink`: `blocked(term-cursor-blink)`.
+    TermSetCursorBlink,
+    /// `term.getCursorBlink`: `blocked(term-cursor-blink)`.
+    TermGetCursorBlink,
+    /// `term.redirect`: `blocked(term-redirect)`.
+    TermRedirect,
+    /// `term.current`: `blocked(term-redirect)`.
+    TermCurrent,
+    /// `term.native`: `blocked(term-redirect)`.
+    TermNative,
 }
 
 /// A Lua function value: parameters, a body (owned AST), and the captured
@@ -2607,6 +2752,69 @@ fn coroutine_builtin_of(field: &str) -> Option<BuiltinFunction> {
     })
 }
 
+/// The term-library builtin a `term.<field>` name denotes (slice 34):
+/// the named-call door in `invoke_multi` and the minting read for
+/// `local w = term.write` share it, so the two spellings can never
+/// disagree. Both upstream spellings of the colour functions
+/// (`setTextColour`/`setTextColor`, …) name the one variant, as the
+/// jar's `@LuaFunction` alias pairs do. An unknown field is `None`
+/// (answers nil on a read, an attempt-to-call error on a call).
+fn term_builtin_of(field: &str) -> Option<BuiltinFunction> {
+    Some(match field {
+        "write" => BuiltinFunction::TermWrite,
+        "clear" => BuiltinFunction::TermClear,
+        "clearLine" => BuiltinFunction::TermClearLine,
+        "setCursorPos" => BuiltinFunction::TermSetCursorPos,
+        "getCursorPos" => BuiltinFunction::TermGetCursorPos,
+        "getSize" => BuiltinFunction::TermGetSize,
+        "scroll" => BuiltinFunction::TermScroll,
+        "isColor" | "isColour" => BuiltinFunction::TermIsColour,
+        "setTextColour" | "setTextColor" => BuiltinFunction::TermSetTextColour,
+        "getTextColour" | "getTextColor" => BuiltinFunction::TermGetTextColour,
+        "setBackgroundColour" | "setBackgroundColor" => BuiltinFunction::TermSetBackgroundColour,
+        "getBackgroundColour" | "getBackgroundColor" => BuiltinFunction::TermGetBackgroundColour,
+        "setPaletteColour" | "setPaletteColor" => BuiltinFunction::TermSetPaletteColour,
+        "getPaletteColour" | "getPaletteColor" => BuiltinFunction::TermGetPaletteColour,
+        "nativePaletteColour" | "nativePaletteColor" => BuiltinFunction::TermNativePaletteColour,
+        "blit" => BuiltinFunction::TermBlit,
+        "setCursorBlink" => BuiltinFunction::TermSetCursorBlink,
+        "getCursorBlink" => BuiltinFunction::TermGetCursorBlink,
+        "redirect" => BuiltinFunction::TermRedirect,
+        "current" => BuiltinFunction::TermCurrent,
+        "native" => BuiltinFunction::TermNative,
+        _ => return None,
+    })
+}
+
+/// The callee name a term builtin's errors carry: the artefact's own
+/// British spelling, first in every `@LuaFunction` alias pair.
+fn term_callee(builtin: BuiltinFunction) -> &'static str {
+    match builtin {
+        BuiltinFunction::TermWrite => "term.write",
+        BuiltinFunction::TermClear => "term.clear",
+        BuiltinFunction::TermClearLine => "term.clearLine",
+        BuiltinFunction::TermSetCursorPos => "term.setCursorPos",
+        BuiltinFunction::TermGetCursorPos => "term.getCursorPos",
+        BuiltinFunction::TermGetSize => "term.getSize",
+        BuiltinFunction::TermScroll => "term.scroll",
+        BuiltinFunction::TermIsColour => "term.isColour",
+        BuiltinFunction::TermSetTextColour => "term.setTextColour",
+        BuiltinFunction::TermGetTextColour => "term.getTextColour",
+        BuiltinFunction::TermSetBackgroundColour => "term.setBackgroundColour",
+        BuiltinFunction::TermGetBackgroundColour => "term.getBackgroundColour",
+        BuiltinFunction::TermSetPaletteColour => "term.setPaletteColour",
+        BuiltinFunction::TermGetPaletteColour => "term.getPaletteColour",
+        BuiltinFunction::TermNativePaletteColour => "term.nativePaletteColour",
+        BuiltinFunction::TermBlit => "term.blit",
+        BuiltinFunction::TermSetCursorBlink => "term.setCursorBlink",
+        BuiltinFunction::TermGetCursorBlink => "term.getCursorBlink",
+        BuiltinFunction::TermRedirect => "term.redirect",
+        BuiltinFunction::TermCurrent => "term.current",
+        BuiltinFunction::TermNative => "term.native",
+        _ => unreachable!("non-term builtins have no term callee name"),
+    }
+}
+
 /// The callee name a math builtin's bad-argument errors carry.
 fn math_callee(builtin: BuiltinFunction) -> &'static str {
     match builtin {
@@ -3185,6 +3393,142 @@ impl Machine<'_> {
                 self.coroutine_status_value("coroutine.status", arguments)
             }
             BuiltinFunction::CoroutineRunning => Ok(self.coroutine_running_value()),
+            // The term library through a minted value or by name
+            // (slice 34): one door, both spellings.
+            BuiltinFunction::TermWrite
+            | BuiltinFunction::TermClear
+            | BuiltinFunction::TermClearLine
+            | BuiltinFunction::TermSetCursorPos
+            | BuiltinFunction::TermGetCursorPos
+            | BuiltinFunction::TermGetSize
+            | BuiltinFunction::TermScroll
+            | BuiltinFunction::TermIsColour
+            | BuiltinFunction::TermSetTextColour
+            | BuiltinFunction::TermGetTextColour
+            | BuiltinFunction::TermSetBackgroundColour
+            | BuiltinFunction::TermGetBackgroundColour
+            | BuiltinFunction::TermSetPaletteColour
+            | BuiltinFunction::TermGetPaletteColour
+            | BuiltinFunction::TermNativePaletteColour
+            | BuiltinFunction::TermBlit
+            | BuiltinFunction::TermSetCursorBlink
+            | BuiltinFunction::TermGetCursorBlink
+            | BuiltinFunction::TermRedirect
+            | BuiltinFunction::TermCurrent
+            | BuiltinFunction::TermNative => self.term_builtin_multi(builtin, arguments),
+        }
+    }
+
+    /// The term library (slice 34), called by name (`term.write(…)`) or
+    /// as a minted builtin value: one door, both ways, over the machine's
+    /// owned terminal. The minted surface is the screen-observable half
+    /// the probe proves (`term-probe-0.2.33.md`): write/clear/clearLine
+    /// and scroll mutate the lines, the cursor pair stores unclamped,
+    /// getSize answers the owned buffer and isColor answers false for
+    /// this monochrome terminal. The colour family, cursor blink and
+    /// the redirect objects have no screen-line proof (no colour cells,
+    /// no cursor glyph, no native-terminal table) and are blocked by
+    /// symbol on call, as `string.find` is. Mutators are refused in
+    /// coroutine prefix segments (`blocked(coroutine-prefix-effect)`):
+    /// the pass already spliced them live once and replay re-derives
+    /// them from a fresh terminal like every other pass state.
+    fn term_builtin_multi(
+        &mut self,
+        builtin: BuiltinFunction,
+        arguments: &[Value],
+    ) -> FlowResult<Vec<Value>> {
+        let callee = term_callee(builtin);
+        match builtin {
+            BuiltinFunction::TermSetTextColour
+            | BuiltinFunction::TermGetTextColour
+            | BuiltinFunction::TermSetBackgroundColour
+            | BuiltinFunction::TermGetBackgroundColour
+            | BuiltinFunction::TermSetPaletteColour
+            | BuiltinFunction::TermGetPaletteColour
+            | BuiltinFunction::TermNativePaletteColour
+            | BuiltinFunction::TermBlit => Err(LuaError::runtime(
+                self.line,
+                format!("{callee} is blocked(term-colour-screen)"),
+            )
+            .into()),
+            BuiltinFunction::TermSetCursorBlink | BuiltinFunction::TermGetCursorBlink => Err(
+                LuaError::runtime(self.line, format!("{callee} is blocked(term-cursor-blink)"))
+                    .into(),
+            ),
+            BuiltinFunction::TermRedirect
+            | BuiltinFunction::TermCurrent
+            | BuiltinFunction::TermNative => Err(LuaError::runtime(
+                self.line,
+                format!("{callee} is blocked(term-redirect)"),
+            )
+            .into()),
+            BuiltinFunction::TermWrite => {
+                self.forbid_coroutine_prefix_effect(callee)?;
+                // The artefact's `Coerced<String>` takes a number's
+                // formatted text as well as a string; anything else is
+                // the shared bad-argument wording.
+                let text = match arguments.first() {
+                    Some(Value::Str(text)) => text.clone(),
+                    Some(Value::Number(number)) => format_number(*number),
+                    Some(other) => {
+                        return Err(LuaError::runtime(
+                            self.line,
+                            format!(
+                                "bad argument #1 to '{callee}' (string expected, got {})",
+                                other.type_name()
+                            ),
+                        )
+                        .into());
+                    }
+                    None => {
+                        return Err(LuaError::runtime(
+                            self.line,
+                            format!(
+                                "bad argument #1 to '{callee}' (string expected, got no value)"
+                            ),
+                        )
+                        .into());
+                    }
+                };
+                self.terminal.term_write(&text);
+                Ok(vec![Value::Nil])
+            }
+            BuiltinFunction::TermClear => {
+                self.forbid_coroutine_prefix_effect(callee)?;
+                self.terminal.clear();
+                Ok(vec![Value::Nil])
+            }
+            BuiltinFunction::TermClearLine => {
+                self.forbid_coroutine_prefix_effect(callee)?;
+                self.terminal.clear_line();
+                Ok(vec![Value::Nil])
+            }
+            BuiltinFunction::TermSetCursorPos => {
+                self.forbid_coroutine_prefix_effect(callee)?;
+                let x = self.integer_argument(callee, arguments, 0)?;
+                let y = self.integer_argument(callee, arguments, 1)?;
+                self.terminal.set_cursor_pos(x, y);
+                Ok(vec![Value::Nil])
+            }
+            BuiltinFunction::TermGetCursorPos => {
+                let (x, y) = self.terminal.cursor_pos();
+                Ok(vec![Value::Number(x as f64), Value::Number(y as f64)])
+            }
+            BuiltinFunction::TermGetSize => {
+                let (width, height) = self.terminal.size();
+                Ok(vec![
+                    Value::Number(width as f64),
+                    Value::Number(height as f64),
+                ])
+            }
+            BuiltinFunction::TermScroll => {
+                self.forbid_coroutine_prefix_effect(callee)?;
+                let n = self.integer_argument(callee, arguments, 0)?;
+                self.terminal.scroll(n);
+                Ok(vec![Value::Nil])
+            }
+            BuiltinFunction::TermIsColour => Ok(vec![Value::Bool(false)]),
+            _ => unreachable!("term_builtin_multi only answers term builtins"),
         }
     }
 
@@ -5466,6 +5810,14 @@ impl Machine<'_> {
             // value call can never disagree.
             return self.call_builtin_multi(builtin, arguments);
         }
+        if let Some(field) = callee.strip_prefix("term.")
+            && let Some(builtin) = term_builtin_of(field)
+        {
+            // The term library by name (slice 34): the same door a
+            // minted builtin value takes. A program-defined `term`
+            // shadows this before it is reached (see `call_named_multi`).
+            return self.call_builtin_multi(builtin, arguments);
+        }
         if callee == "os.sleep" || callee == "sleep" {
             // `os.sleep(t?)` and the bios global `sleep` (slice 31): bios
             // starts a timer and pulls `timer` until its id answers. The
@@ -6536,6 +6888,23 @@ impl Machine<'_> {
                     return Ok(match &key {
                         Value::Str(field) => {
                             coroutine_builtin_of(field).map_or(Value::Nil, Value::Builtin)
+                        }
+                        _ => Value::Nil,
+                    });
+                }
+                // The same minting read for the undefined global `term`
+                // (slice 34): a known field mints its builtin value
+                // (blocked kin included, erroring on call), an unknown
+                // field answers nil, and a defined `term` shadows the
+                // library exactly as `string`/`table`/`math`/`coroutine`
+                // do. The bare name stays nil.
+                if let Expr::Name(root) = &**base
+                    && root == "term"
+                    && !self.is_defined("term")
+                {
+                    return Ok(match &key {
+                        Value::Str(field) => {
+                            term_builtin_of(field).map_or(Value::Nil, Value::Builtin)
                         }
                         _ => Value::Nil,
                     });
@@ -11079,6 +11448,288 @@ mod tests {
         let mut terminal = Terminal::new(51, 19);
         let error = run_with(
             "rednet.send(9, math.floor)",
+            &mut terminal,
+            &mut RednetStub::default(),
+        )
+        .expect_err("a builtin value cannot cross the snapshot boundary");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("function")),
+            "unexpected error: {error}"
+        );
+    }
+
+    // ------------------------------------------------------------ term (34)
+
+    #[test]
+    fn term_clear_cursor_write_is_the_first_element() {
+        // The probe-pinned first element (term-probe-0.2.33.md): clear,
+        // home the cursor, write; the screen is exactly `hi` and the
+        // cursor has advanced past it.
+        assert_eq!(
+            out("term.clear() term.setCursorPos(1, 1) term.write(\"hi\")"),
+            ["hi"]
+        );
+        assert_eq!(
+            out(
+                "term.clear() term.setCursorPos(1, 1) term.write(\"hi\") print(term.getCursorPos())"
+            ),
+            ["hi", "3\t1"]
+        );
+    }
+
+    #[test]
+    fn term_write_overwrites_at_the_cursor() {
+        assert_eq!(
+            out(
+                "term.write(\"hello\") term.setCursorPos(2, 1) term.write(\"a\") print(term.getCursorPos())"
+            ),
+            ["hallo", "3\t1"]
+        );
+        assert_eq!(
+            out("term.setCursorPos(3, 2) term.write(\"x\")"),
+            ["", "  x"]
+        );
+    }
+
+    #[test]
+    fn term_write_clips_at_the_width_without_wrapping() {
+        // Upstream measured: no wrap in term.write; the tail is clipped
+        // and the cursor still advances by the whole text length.
+        let mut terminal = Terminal::new(5, 4);
+        run(
+            "term.write(\"abcdefgh\") print(term.getCursorPos())",
+            &mut terminal,
+        )
+        .expect("the clipped write runs");
+        assert_eq!(terminal.lines(), ["abcde", "9\t1"]);
+    }
+
+    #[test]
+    fn term_write_off_the_grid_advances_but_draws_nothing() {
+        assert_eq!(
+            out("term.setCursorPos(1, 99) term.write(\"zz\") print(term.getCursorPos())"),
+            ["3\t99"]
+        );
+        // A zero column stores raw (upstream never clamps): the first
+        // char falls left of the grid, the second lands in column 1.
+        assert_eq!(
+            out("term.setCursorPos(0, 1) term.write(\"ab\") print(term.getCursorPos())"),
+            ["b", "2\t1"]
+        );
+    }
+
+    #[test]
+    fn term_clear_keeps_the_cursor() {
+        assert_eq!(
+            out("term.write(\"ab\") term.clear() local x, y = term.getCursorPos() print(x, y)"),
+            ["3\t1"]
+        );
+    }
+
+    #[test]
+    fn term_clearline_blanks_only_the_cursor_row() {
+        assert_eq!(
+            out(
+                "term.write(\"one\") term.setCursorPos(1, 2) term.write(\"two\") term.setCursorPos(1, 2) term.clearLine()"
+            ),
+            ["one", ""]
+        );
+        assert_eq!(
+            out("term.write(\"one\") term.setCursorPos(1, 99) term.clearLine()"),
+            ["one"]
+        );
+    }
+
+    #[test]
+    fn term_scroll_shifts_rows_both_ways() {
+        assert_eq!(
+            out(
+                "term.write(\"a\") term.setCursorPos(1, 2) term.write(\"b\") term.setCursorPos(1, 3) term.write(\"c\") term.scroll(1)"
+            ),
+            ["b", "c"]
+        );
+        assert_eq!(
+            out("term.write(\"a\") term.setCursorPos(1, 2) term.write(\"b\") term.scroll(-1)"),
+            ["", "a", "b"]
+        );
+        assert_eq!(out("term.write(\"a\") term.scroll(0)"), ["a"]);
+    }
+
+    #[test]
+    fn term_get_size_and_is_color_answer_the_owned_terminal() {
+        assert_eq!(
+            out("print(term.getSize()) print(term.isColor(), term.isColour())"),
+            ["51\t19", "false\tfalse"]
+        );
+    }
+
+    #[test]
+    fn term_write_coerces_a_number_argument() {
+        assert_eq!(out("term.write(42)"), ["42"]);
+    }
+
+    #[test]
+    fn term_colour_blink_and_redirect_are_blocked_by_symbol() {
+        // No colour cell or cursor glyph reaches the screen readout, so
+        // the whole colour/blink/redirect families are blocked on call
+        // (the probe's verdicts), under their recorded symbols.
+        for (call, message) in [
+            (
+                "term.setTextColour(1)",
+                "term.setTextColour is blocked(term-colour-screen)",
+            ),
+            (
+                "term.setTextColor(1)",
+                "term.setTextColour is blocked(term-colour-screen)",
+            ),
+            (
+                "term.getTextColour()",
+                "term.getTextColour is blocked(term-colour-screen)",
+            ),
+            (
+                "term.getTextColor()",
+                "term.getTextColour is blocked(term-colour-screen)",
+            ),
+            (
+                "term.setBackgroundColour(1)",
+                "term.setBackgroundColour is blocked(term-colour-screen)",
+            ),
+            (
+                "term.setBackgroundColor(1)",
+                "term.setBackgroundColour is blocked(term-colour-screen)",
+            ),
+            (
+                "term.getBackgroundColour()",
+                "term.getBackgroundColour is blocked(term-colour-screen)",
+            ),
+            (
+                "term.getBackgroundColor()",
+                "term.getBackgroundColour is blocked(term-colour-screen)",
+            ),
+            (
+                "term.setPaletteColour(1, 0, 0, 0)",
+                "term.setPaletteColour is blocked(term-colour-screen)",
+            ),
+            (
+                "term.setPaletteColor(1, 0, 0, 0)",
+                "term.setPaletteColour is blocked(term-colour-screen)",
+            ),
+            (
+                "term.getPaletteColour(1)",
+                "term.getPaletteColour is blocked(term-colour-screen)",
+            ),
+            (
+                "term.getPaletteColor(1)",
+                "term.getPaletteColour is blocked(term-colour-screen)",
+            ),
+            (
+                "term.nativePaletteColour(1)",
+                "term.nativePaletteColour is blocked(term-colour-screen)",
+            ),
+            (
+                "term.blit(\"hi\", \"ff\", \"00\")",
+                "term.blit is blocked(term-colour-screen)",
+            ),
+            (
+                "term.setCursorBlink(true)",
+                "term.setCursorBlink is blocked(term-cursor-blink)",
+            ),
+            (
+                "term.getCursorBlink()",
+                "term.getCursorBlink is blocked(term-cursor-blink)",
+            ),
+            (
+                "term.redirect({})",
+                "term.redirect is blocked(term-redirect)",
+            ),
+            ("term.current()", "term.current is blocked(term-redirect)"),
+            ("term.native()", "term.native is blocked(term-redirect)"),
+        ] {
+            // A wide terminal: the blocked messages exceed 51 columns.
+            let mut terminal = Terminal::new(200, 19);
+            let program = format!("local ok, e = pcall(function() {call} end) print(ok, e)");
+            run(&program, &mut terminal).expect("the blocked call is caught by pcall");
+            assert_eq!(terminal.lines(), [format!("false\t{message}")], "{call}");
+        }
+    }
+
+    #[test]
+    fn term_builtin_values_shadow_and_unknown_fields() {
+        assert_eq!(
+            out("local w = term.write w(\"hi\") local x, y = term.getCursorPos() print(x, y)"),
+            ["hi", "3\t1"]
+        );
+        assert_eq!(out("print(term)"), ["nil"]);
+        assert_eq!(out("print(term.bogus)"), ["nil"]);
+        let error = err("term = {} term.write(\"hi\")");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to call a nil value")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn term_bad_arguments_use_the_shared_wordings() {
+        let error = err("term.write()");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("bad argument #1 to 'term.write' (string expected, got no value)")),
+            "unexpected error: {error}"
+        );
+        let error = err("term.write({})");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("bad argument #1 to 'term.write' (string expected, got table)")),
+            "unexpected error: {error}"
+        );
+        let error = err("term.setCursorPos(1)");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("bad argument #2 to 'term.setCursorPos' (number expected, got no value)")),
+            "unexpected error: {error}"
+        );
+        let error = err("term.scroll(\"x\")");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("bad argument #1 to 'term.scroll' (number expected, got string)")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn term_state_replays_after_a_suspension() {
+        let program = "term.write(\"a\") local e, c = os.pullEvent('modem_message') term.write(\"b\") print(term.getCursorPos())";
+        let (outcome, lines) = events_run(program, &[]);
+        assert!(matches!(outcome, Outcome::Awaiting { .. }), "{outcome:?}");
+        assert_eq!(lines, ["a"]);
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["ab", "3\t1"]);
+    }
+
+    #[test]
+    fn term_write_in_a_coroutine_prefix_segment_is_blocked() {
+        let mut terminal = Terminal::new(200, 19);
+        run(
+            "local co = coroutine.create(function() term.write(\"x\") coroutine.yield(1) coroutine.yield(2) end) print(coroutine.resume(co)) print(coroutine.resume(co)) print(coroutine.status(co))",
+            &mut terminal,
+        )
+        .expect("the blocked effect is answered, not raised past resume");
+        assert_eq!(
+            terminal.lines(),
+            [
+                "x",
+                "true\t1",
+                "false\tterm.write is blocked(coroutine-prefix-effect)",
+                "dead"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_term_builtin_cannot_be_sent_over_rednet() {
+        let mut terminal = Terminal::new(51, 19);
+        let error = run_with(
+            "rednet.send(9, term.write)",
             &mut terminal,
             &mut RednetStub::default(),
         )

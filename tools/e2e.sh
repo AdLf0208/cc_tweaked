@@ -1749,6 +1749,32 @@ expect_lines "$RX" "$RZ" "A|B|C" "the coroutine segment prints exactly once each
 # printed in phase Y.
 expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the coroutine programs"
 
+echo "== AQ: the term library — cursor writes, scroll, clear and size over the screen lines =="
+# 0.2.33 (slice 34). The required leg (probe-pinned first element):
+# term.clear, term.setCursorPos(1, 1) and term.write("hi") leave the
+# screen exactly `hi`. `SELFTEST=term` expects `ho`, so that assertion
+# can fail here. No screenshot leg: screen readouts only.
+TERM_EXPECTED="hi"
+if [ "$SELFTEST" = term ]; then
+    echo "  selftest term: asserting the clear/write screen reads ho (must FAIL)"
+    TERM_EXPECTED="ho"
+fi
+run_program "$RX" "$RZ" 'term.clear() term.setCursorPos(1, 1) term.write("hi")'
+ctl wait 4 >/dev/null
+expect_lines "$RX" "$RZ" "$TERM_EXPECTED" "the term clear/cursor/write screen"
+run_program "$RX" "$RZ" 'term.write("hello") term.setCursorPos(2, 1) term.write("a") print(term.getCursorPos())'
+ctl wait 4 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'hallo|3\t1')" "the term overwrite and cursor position"
+run_program "$RX" "$RZ" 'term.write("one") term.setCursorPos(1, 2) term.write("two") term.setCursorPos(1, 3) term.write("six") term.scroll(1) term.setCursorPos(1, 2) term.clearLine() term.write("x")'
+ctl wait 4 >/dev/null
+expect_lines "$RX" "$RZ" "two|x" "the term scroll and clearLine"
+run_program "$RX" "$RZ" 'print(term.getSize()) print(term.isColor()) local ok, e = pcall(function() term.setTextColour(1) end) print(ok, e) local ok2, e2 = pcall(function() term.current() end) print(ok2, e2)'
+ctl wait 4 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf '16\t10|false|false\tterm.setTe|xtColour is bloc|ked(term-colour-|screen)|false\tterm.curre|nt is blocked(te|rm-redirect)')" "the term size, colour flag and blocked kin"
+# The differential: the term programs ran only on the receiver; the
+# third computer's screen is still its phase-Y `nil`.
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the term programs"
+
 echo "== G: a computer placed by hand faces the player (the block moment) =="
 # `state_for_placement` is a block moment, so `/setblock` never exercises it: the item has to be
 # placed by a player. The expected facing is `runtime::facing_for_placement`'s own table (yaw 0 =
