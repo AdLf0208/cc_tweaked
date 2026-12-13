@@ -196,8 +196,15 @@ name = "CC: Tweaked"
 # receivers stay blocked(colon-call: library-receiver) (the bare names
 # have no value in this subset) and parenthesis-free call arguments stay
 # blocked(colon-call: bare-args), as for plain calls.
+# 0.2.39 is parenthesis-free call arguments (call sugar), probe first:
+# `f"str"` and `f{...}` for plain and colon calls — `s:match "%d+"`,
+# `t:m{x = 9}`, `print"hi"`, a computed callee `(f)"hi"` — build the same
+# call nodes a parenthesised call builds, with the string/table token
+# directly after a callable prefix read as its argument list. A number
+# argument and an argument-less colon stay refused, as upstream refuses
+# them.
 # The registry entry, the file name and the release must agree.
-version = "0.2.38"
+version = "0.2.39"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -450,7 +457,12 @@ table methods call with the receiver as the first argument (evaluated
 once), through the string library, table fields and __index alike,
 with last-slot expansion, statement form and method definitions
 (`function t:m() ... end`); a bare library receiver and
-parenthesis-free arguments stay blocked by symbol. Complete CCPL
+parenthesis-free arguments stay blocked by symbol. At 0.2.39 a call's
+arguments may also be one string literal or one table constructor
+without parentheses — `s:match "%d+"` prints 42, `t:m{x = 9}` passes
+the table as the one argument, `print"hi"` and `(f)"hi"` call through
+the same named and computed doors a parenthesised call uses — and a
+suspension inside a sugar-called method replays identically. Complete CCPL
 source inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as

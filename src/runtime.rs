@@ -1788,8 +1788,10 @@ impl Parser {
 
     /// A name used as a value: `x`, a call `print(x)` /
     /// `peripheral.call('right', 'getType')`, or an indexed read `t.x`, `t[1]`.
-    /// The lookahead decides: a (dotted) name path followed by `(` is a call of a
-    /// named global; anything else is a value with index/call suffixes applied.
+    /// The lookahead decides: a (dotted) name path followed by `(` — or by a
+    /// parenthesis-free sugar argument (`print"hi"`, `string.upper"hi"`) — is
+    /// a call of a named global; anything else is a value with index/call
+    /// suffixes applied.
     fn name_expression(&mut self) -> Result<Expr, LuaError> {
         let mut after = 1usize;
         while matches!(self.peek_at(after), Token::Symbol(Symbol::Dot))
@@ -1797,20 +1799,30 @@ impl Parser {
         {
             after += 2;
         }
-        if matches!(self.peek_at(after), Token::Symbol(Symbol::LParen)) {
+        if matches!(
+            self.peek_at(after),
+            Token::Symbol(Symbol::LParen) | Token::Str(_) | Token::Symbol(Symbol::LBrace)
+        ) {
             let callee = self.callee()?;
-            self.advance();
-            let args = self.call_arguments()?;
+            let args = if self.eat(Symbol::LParen) {
+                self.call_arguments()?
+            } else {
+                self.sugar_arguments()?
+            };
             return self.postfix(Expr::Call { callee, args });
         }
         let base = Expr::Name(self.name()?);
         self.postfix(base)
     }
 
-    /// The `[key]`, `.field` and `(args)` suffixes on a value: `t[1]`, `t.x`,
-    /// `peripheral.getNames('right')[1]`, `{3, 4}[2]`. A `(` suffix on a computed
-    /// value is a [`Expr::CallValue`], which the evaluator calls when the value
-    /// is a function.
+    /// The `[key]`, `.field`, `(args)` and sugar (`"str"` / `{...}`) suffixes
+    /// on a value: `t[1]`, `t.x`, `peripheral.getNames('right')[1]`, `{3, 4}[2]`.
+    /// A `(` suffix — or a sugar argument — on a computed value is a
+    /// [`Expr::CallValue`], which the evaluator calls when the value is a
+    /// function. A string or `{` token directly after a callable prefix is
+    /// its argument list, never a following statement (upstream's rule; a
+    /// bare string/table is not a statement, so no valid program changes
+    /// meaning).
     fn postfix(&mut self, mut base: Expr) -> Result<Expr, LuaError> {
         loop {
             if self.eat(Symbol::LBracket) {
@@ -1833,15 +1845,31 @@ impl Parser {
                     callee: Box::new(base),
                     args,
                 };
+            } else if matches!(self.peek(), Token::Str(_) | Token::Symbol(Symbol::LBrace)) {
+                // A parenthesis-free sugar argument on a computed callee:
+                // `(f)"hi"`, `t.f{x = 9}`, `maker()"hi"`.
+                let args = self.sugar_arguments()?;
+                base = Expr::CallValue {
+                    callee: Box::new(base),
+                    args,
+                };
             } else if self.eat(Symbol::Colon) {
-                // The method-call suffix (`s:match(pat)`): a name after
-                // the colon, then parenthesised arguments like every
-                // call in this subset. The loop then continues, so
-                // chained calls and suffixes after the call bind exactly
-                // as upstream reads them.
+                // The method-call suffix (`s:match(pat)`, `s:match"%d+"`):
+                // a name after the colon, then parenthesised arguments or
+                // one sugar argument. The loop then continues, so chained
+                // calls and suffixes after the call bind exactly as
+                // upstream reads them.
                 let name = self.name()?;
-                self.expect(Symbol::LParen)?;
-                let args = self.call_arguments()?;
+                let args = if self.eat(Symbol::LParen) {
+                    self.call_arguments()?
+                } else if matches!(self.peek(), Token::Str(_) | Token::Symbol(Symbol::LBrace)) {
+                    self.sugar_arguments()?
+                } else {
+                    return Err(self.error(&format!(
+                        "expected function arguments after ':{name}', found {}",
+                        self.describe()
+                    )));
+                };
                 base = Expr::MethodCall {
                     base: Box::new(base),
                     name,
@@ -1896,6 +1924,25 @@ impl Parser {
             return Ok(TableField::Named(name, value));
         }
         Ok(TableField::Positional(self.expression()?))
+    }
+
+    /// The one parenthesis-free argument of a sugar call (`f"str"`,
+    /// `f{...}`): a single string literal or one table constructor, as
+    /// upstream's call rule states them. Every spelling the lexer delivers
+    /// as a string token (single/double quotes, long brackets, escapes)
+    /// qualifies; any other token is refused by the caller having checked.
+    fn sugar_arguments(&mut self) -> Result<Vec<Expr>, LuaError> {
+        match self.peek().clone() {
+            Token::Str(text) => {
+                self.advance();
+                Ok(vec![Expr::Str(text)])
+            }
+            Token::Symbol(Symbol::LBrace) => Ok(vec![self.table_constructor()?]),
+            _ => Err(self.error(&format!(
+                "expected a string or a table constructor, found {}",
+                self.describe()
+            ))),
+        }
     }
 
     /// The `( … )` of a call, after its opening parenthesis.
@@ -12783,19 +12830,15 @@ mod tests {
                 "unexpected error for {program}: {error}"
             );
         }
-        // blocked(colon-call: bare-args): plain calls in this subset take
-        // only parenthesised arguments, and a colon call likewise; a
-        // colon with no call at all is a syntax error too.
-        for program in [
-            r#"local s = "x42" print(s:match "%d+")"#,
-            r#"local s = "x" local f = s:match"#,
-        ] {
-            let error = err(program);
-            assert!(
-                matches!(&error, LuaError::Syntax { .. }),
-                "unexpected error for {program}: {error}"
-            );
-        }
+        // A colon with no call at all is a syntax error (parenthesis-free
+        // arguments join in slice 40; an argument-less colon still does not
+        // parse, as upstream's `function arguments expected` rules it).
+        let program = r#"local s = "x" local f = s:match"#;
+        let error = err(program);
+        assert!(
+            matches!(&error, LuaError::Syntax { .. }),
+            "unexpected error for {program}: {error}"
+        );
     }
 
     #[test]
@@ -12825,6 +12868,230 @@ mod tests {
         let (outcome, lines) = events_run(program, &events);
         assert_eq!(outcome, Outcome::Done);
         assert_eq!(lines, ["hi65536"]);
+    }
+
+    // ------------------------------------------------------------- call sugar
+
+    #[test]
+    fn callsugar_plain_string_arguments() {
+        // Named callee, local function value, dotted named callee.
+        assert_eq!(out(r#"print"hi""#), ["hi"]);
+        assert_eq!(
+            out(r#"local f = function(a) return a end print(f"hi")"#),
+            ["hi"]
+        );
+        assert_eq!(
+            out(r#"local f = function(a) return a end print(f'hi')"#),
+            ["hi"]
+        );
+        assert_eq!(
+            out(r#"local f = function(a) return #a end print(f"")"#),
+            ["0"]
+        );
+        assert_eq!(
+            out(r#"print(string.upper"hi", string.len"hello")"#),
+            ["HI\t5"]
+        );
+        // Long-bracket sugar and escapes inside the sugar string.
+        assert_eq!(
+            out("local f = function(a) return a end print(f[[hi]])"),
+            ["hi"]
+        );
+        assert_eq!(
+            out(r#"local f = function(a) return #a end print(f"a\nb")"#),
+            ["3"]
+        );
+        // Computed callees: field, index, parenthesised, call result.
+        assert_eq!(
+            out(r#"local t = {f = function(a) return a end} print(t.f"hi")"#),
+            ["hi"]
+        );
+        assert_eq!(
+            out(r#"local arr = {function(a) return a end} print(arr[1]"hi")"#),
+            ["hi"]
+        );
+        assert_eq!(
+            out(r#"local f = function(a) return a end print((f)"hi")"#),
+            ["hi"]
+        );
+        assert_eq!(
+            out(
+                r#"local function maker() return function(a) return a .. "?" end end print(maker()"hi")"#
+            ),
+            ["hi?"]
+        );
+        assert_eq!(
+            out(r#"print((function(a) return a .. "!" end)"hi")"#),
+            ["hi!"]
+        );
+    }
+
+    #[test]
+    fn callsugar_plain_table_arguments() {
+        assert_eq!(
+            out(r#"local f = function(a) return a.x end print(f{x = 9})"#),
+            ["9"]
+        );
+        assert_eq!(
+            out(r#"local f = function(a) return a[2] end print(f{10, 20})"#),
+            ["20"]
+        );
+        assert_eq!(
+            out(r#"local f = function(a) return #a end print(f{}, f{1, 2})"#),
+            ["0\t2"]
+        );
+        // A suffix after the sugar call reads the result.
+        assert_eq!(
+            out(r#"local f = function(a) return a end print(f{x = 9}.x)"#),
+            ["9"]
+        );
+        assert_eq!(
+            out(r#"local f = function(a) return a.x end local t = {g = f} print(t.g{x = 7})"#),
+            ["7"]
+        );
+        // A trailing call inside the sugar table expands like any
+        // constructor's last field.
+        assert_eq!(
+            out(
+                r#"local function pair() return 1, 2 end local f = function(a) return #a end print(f{pair()})"#
+            ),
+            ["2"]
+        );
+    }
+
+    #[test]
+    fn callsugar_colon_arguments_are_the_pinned_elements() {
+        // The pinned elements, verbatim from the slice-39 brief.
+        assert_eq!(out(r#"local s = "hello 42" print(s:match "%d+")"#), ["42"]);
+        assert_eq!(
+            out(r#"local t = {m = function(self, a) return a.x end} print(t:m{x = 9})"#),
+            ["9"]
+        );
+        // Custom method, long-string pattern, empty table, extra ignored.
+        assert_eq!(
+            out(
+                r#"local t = {tag = "T", m = function(self, a) return self.tag .. a end} print(t:m"!")"#
+            ),
+            ["T!"]
+        );
+        assert_eq!(out("local s = \"hello 42\" print(s:match[[%d+]])"), ["42"]);
+        assert_eq!(
+            out(
+                r#"local t = {m = function(self, a) return a.x or 0 end} print(t:m{}, t:m{x = 1})"#
+            ),
+            ["0\t1"]
+        );
+        assert_eq!(out(r#"local s = "hi" print(s:upper"")"#), ["HI"]);
+    }
+
+    #[test]
+    fn callsugar_precedence_expansion_statement_and_ambiguity() {
+        // The sugar call is the operand of concat, unary and binary alike.
+        assert_eq!(
+            out(
+                r#"local s = "hello 42" local f = function(a) return a end local t = {n = function(self, a) return 5 end} print("x" .. s:match"%d+", #s:match"%d+", -t:n{}, 1 + t:n{}, s:match"%d+" == "42", #f"hello")"#
+            ),
+            ["x42\t2\t-5\t6\ttrue\t5"]
+        );
+        // Last-slot expansion and non-last truncation, plain and colon.
+        assert_eq!(
+            out(
+                r#"local f = function(a) return 1, 2 end local x, y = f"hi" print(x, y) print(f"hi", 9) local tp = {pair = function(self, a) return 1, 2 end} local p, q = tp:pair{} print(p, q) print(tp:pair"", 9)"#
+            ),
+            ["1\t2", "1\t9", "1\t2", "1\t9"]
+        );
+        // Statement form: returns discarded, side effects run.
+        assert_eq!(
+            out(
+                r#"local c = 0 local f = function(a) c = c + 1 end f"hi" local t = {m = function(self, a) c = c + 10 end} t:m"x" print(c)"#
+            ),
+            ["11"]
+        );
+        // A colon-sugar gmatch drives a generic for.
+        assert_eq!(
+            out(r#"local s = "a1 b22" for w in s:gmatch"%a%d*" do print(w) end"#),
+            ["a1", "b22"]
+        );
+        // Suffixes after a sugar call continue the chain.
+        assert_eq!(
+            out(
+                r#"local f = function(a) return a end local s = "hello 42" print(f"hi":upper(), s:match"%d+":len(), f{x = 9}.x)"#
+            ),
+            ["HI\t2\t9"]
+        );
+        // Ambiguity: a newline carries no separator (the string token is
+        // the argument list), and a semicolon ends the sugar call.
+        assert_eq!(
+            out("local f = function(a) return a end\nlocal x = f\n\"hi\"\nprint(x)"),
+            ["hi"]
+        );
+        assert_eq!(
+            out(
+                r#"local f = function(a) return a end local x = f"hi" x = x .. "!" print(x) local t = {f"hi"} print(t[1]) print((f"hi"))"#
+            ),
+            ["hi!", "hi", "hi"]
+        );
+        assert_eq!(
+            out(r#"local f = function(a) return a end f"hi"; print(f"done")"#),
+            ["done"]
+        );
+        // The colon receiver and the sugar argument evaluate exactly once.
+        assert_eq!(
+            out(
+                r#"local calls = 0 local function maker() calls = calls + 1 return {n = calls, m = function(self, a) return self.n .. a end} end print(maker():m"!", calls)"#
+            ),
+            ["1!\t1"]
+        );
+        assert_eq!(
+            out(
+                r#"local c = 0 local f = function(a) return a[1] end print(f{(function() c = c + 1 return c end)()}, c)"#
+            ),
+            ["1\t1"]
+        );
+    }
+
+    #[test]
+    fn callsugar_refusals_and_errors() {
+        // A number is not a sugar argument, and an argument-less colon
+        // still does not parse: both syntax errors, as upstream rules them.
+        for program in [
+            r#"local f = function(a) return a end print(f 42)"#,
+            r#"local t = {m = function(self, a) return a end} print(t:m 42)"#,
+            r#"local s = "x" local g = s:match"#,
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Syntax { .. }),
+                "unexpected error for {program}: {error}"
+            );
+        }
+        // Calling nil through sugar is the usual runtime error.
+        for program in [r#"local f = nil f"hi""#, r#"local t = {} print(t:m"x")"#] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to call a nil value")),
+                "unexpected error for {program}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn callsugar_colon_replays_on_suspension() {
+        // A suspension inside a sugar-called method replays identically:
+        // the sugar argument is an ordinary expression in the call.
+        let program = "local t = {x = \"hi\", m = function(self, a) local e, c = os.pullEvent('modem_message') return self.x .. a.suffix .. c end} print(t:m{suffix = \":\"})";
+        let (outcome, lines) = events_run(program, &[]);
+        assert!(matches!(outcome, Outcome::Awaiting { .. }));
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["hi:65536"]);
     }
 
     // ------------------------------------------------------------- table library

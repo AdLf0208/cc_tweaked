@@ -23,8 +23,12 @@ once, reads the method through the same index door a dotted read takes —
 string library, table fields, `__index` in both forms — and passes the
 base as the first argument, with chained calls, call-result receivers,
 last-slot expansion, statement form and method definitions; a bare
-library receiver stays `blocked(colon-call: library-receiver)` and
-parenthesis-free arguments stay `blocked(colon-call: bare-args)`)
+library receiver stays `blocked(colon-call: library-receiver)`), and
+parenthesis-free call arguments (0.2.39: `s:match "%d+"` prints 42,
+`t:m{x = 9}` passes the table as its one argument, `print"hi"` and
+`(f)"hi"` call through the same named and computed doors — one string
+literal or one table constructor in place of `(args)`, for plain and
+colon calls)
 — in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
@@ -228,6 +232,14 @@ chained calls, precedence against the other suffixes and operators,
 last-slot expansion and statement form, a minted table builtin's
 write-back (`lst:sort()`), and method definitions with their implicit
 `self`; `runtime.rs` changes again;
+`0.2.39` is **slice 40 — parenthesis-free call arguments (call sugar)**
+(§"Slice 40" below): `f"str"` and `f{...}` for plain and colon calls —
+`s:match "%d+"` prints exactly `42`, `t:m{x = 9}` prints exactly `9`,
+`print"hi"`, `(f)"hi"`, a computed field or call-result callee, chained
+suffixes, last-slot expansion and statement form included, through the
+same named/computed/method call nodes a parenthesised call builds; a
+number argument and an argument-less colon stay syntax errors, as
+upstream refuses them; `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -370,9 +382,12 @@ One block, one program, one observable:
    passed first through the string library, table fields and `__index`;
    chained calls, index chains, last-slot expansion, statement form,
    table-builtin write-back and method definitions with implicit `self`;
-   `blocked(colon-call: library-receiver)` for a bare library receiver
-   and `blocked(colon-call: bare-args)` for parenthesis-free arguments;
-   see slice 39),
+   `blocked(colon-call: library-receiver)` for a bare library receiver;
+   see slice 39), parenthesis-free call arguments (0.2.39:
+   `s:match "%d+"`, `t:m{x = 9}`, `print"hi"` — one string literal or
+   one table constructor in place of `(args)` for plain and colon calls,
+   with chained suffixes, last-slot expansion and statement form;
+   see slice 40),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -557,7 +572,7 @@ tick and in all four commands. The two screenshots are the proof.
 | Redirect routing (slice 36) | `term.native` stays `blocked(term-redirect)` (no native-table value exists; `term.current`'s native sentinel fields route like `term.*` while redirected); a missing term method on a redirect target answers the stub wording at dispatch time instead of being installed on the caller's table; a wrapped monitor has no `getTextScale` field (the port's method list omits it, though `peripheral.call` answers it); routed `print` counts chars where bios counts bytes; a wrapped closure calls the program-visible `peripheral.call`, so defining a global `peripheral` shadows it (upstream's closure holds the module table) | upstream installs missing-method stubs on the target at redirect time, `term.native()` answers the Java table at any redirect state, wrap fields include `getTextScale`, and bios `write` measures words in bytes |
 | Peripheral library (slice 37) | `peripheral.getNames(side)` keeps this port's method-list spelling (the ROM no-argument side list stays unminted, `blocked(peripheral-hub-remote)`); a requested type matches by exact spelling or by bare suffix either way, `getType` keeps answering the port's namespaced spelling, and a wrapped table's `types` gains the bare suffix as a lookup key beside `types[1]` | upstream answers bare types, a types list per peripheral (multi-type stays `blocked(peripheral-multi-type)` here), and `getNames()` with no argument lists the present sides |
 | String patterns (slice 38) | positions count chars and classes are the C-locale ASCII classes over chars, so a non-ASCII char is in no positive class and a complement matches once per char instead of per byte; the matcher stops at a step cap (1,000,000 attempts) Lua does not have; `gmatch`'s iterator is a closure calling the program-visible `string.find`/`string.match` doors (slice 36's precedent), so redefining the global `string` table shadows it; a `gsub` replacement `%1` with no captures errors (the Lua 5.2 manual reading — the 5.4 oracle substitutes the whole match, recorded in the probe and not adopted) | upstream patterns are byte-wise with no step cap, gmatch state lives in upvalues immune to shadowing, and Lua 5.4 reads a captureless `%1` as the whole match |
-| Method calls (slice 39) | a bare literal receiver (`"hi":upper()`, `{...}:m()`) is accepted where Lua's grammar refuses it (only a parenthesised/prefixed form may take suffixes); a bare library receiver (`string:upper("x")`) errors `attempt to index a nil value` because the bare names stay `nil` (slice 27), where Lua errors on the table self; parenthesis-free arguments (`s:match "%d+"`) are a parse error, `blocked(colon-call: bare-args)`, as for plain calls; a missing method errors `attempt to call a nil value` without Lua 5.4's `(method 'name')` suffix | a prefixed expression only (`("hi"):upper()`, `({…}):m()`, variables, index chains, call results); `string:upper("x")` errors calling 'upper' on bad self (string expected, got table); bare string/table call arguments are legal Lua |
+| Method calls (slice 39) | a bare literal receiver (`"hi":upper()`, `{...}:m()`) is accepted where Lua's grammar refuses it (only a parenthesised/prefixed form may take suffixes); a bare library receiver (`string:upper("x")`) errors `attempt to index a nil value` because the bare names stay `nil` (slice 27), where Lua errors on the table self; parenthesis-free arguments (`s:match "%d+"`) were a parse error until 0.2.39 minted the sugar for plain and colon calls alike, and a bare literal callee sugar (`"hi" "x"`) is accepted by the same postfix superset where Lua syntax-errors it; a missing method errors `attempt to call a nil value` without Lua 5.4's `(method 'name')` suffix | a prefixed expression only (`("hi"):upper()`, `({…}):m()`, variables, index chains, call results); `string:upper("x")` errors calling 'upper' on bad self (string expected, got table); bare string/table call arguments are legal Lua |
 | The command computer's recipe | gold ingots around `minecraft:command_block` (26.3 has no `c:` tags) | the same shape with the `c:ingots/gold` tag |
 | Loot | self-drop with `survives_explosion` | the jar's table is gated on `computercraft:block_named` / `has_id` / `player_creative`, three custom conditions 26.3 does not have (recorded gap: a named/ID'd computer keeps its label upstream) |
 | Recipe | stone ×7 + `minecraft:redstone` + `minecraft:glass_pane` | the same shape with `c:dusts/redstone` and `c:glass_panes` (26.3 ships no `c:` tags) |
@@ -593,9 +608,8 @@ recorded above, not by reproducing a broken behaviour.
   `upper`/`lower`/`len`/`sub`/`rep`/`reverse`/`byte`/`char` and a `format`
   subset; `find`/`match`/`gmatch`/`gsub` done in 0.2.37, see slice 38;
   method-call colon syntax done in 0.2.38, see slice 39, with
-  `blocked(colon-call: library-receiver)` for a bare library receiver
-  and `blocked(colon-call: bare-args)` for parenthesis-free call
-  arguments),
+  `blocked(colon-call: library-receiver)` for a bare library receiver;
+  parenthesis-free call arguments minted in 0.2.39, see slice 40),
   table library (0.2.27 done: `insert`/`remove`/`concat`/
   `pack`/`unpack`/`move`/`sort` over value tables, see slice 28),
   math library (0.2.28 done: floor/ceil/abs/min/max, sqrt/exp/log, trig
@@ -4763,33 +4777,194 @@ precedent), stated here rather than carried by blanket lease.
 > method body replays identically. Complete CCPL source inside the
 > package.
 
+## Slice 40 (0.2.39) — parenthesis-free call arguments (call sugar)
+
+**The gap line it comes from** (slice 39's `## Next slice`): *"parenthesis-free
+call arguments (call sugar) — probe first, then implement `f"str"` and
+`f{...}` for plain and colon calls. Gap line: slice 39 recorded
+`blocked(colon-call: bare-args)` — `s:match "%d+"` is a parse error — and
+the same restriction holds for plain calls (`call_arguments` takes only
+parentheses), while Lua 5.2 §3.4.10 allows a call's arguments to be one
+string literal or one table constructor without parentheses."* The probe
+is `../_shared/evidence/computercraft/repin-11cd443/callsugar-probe-0.2.39.md`
+(oracle script and log beside it, Lua 5.4.9 on this box, exit 0; CC's
+Cobalt is Lua 5.2, and §3.4.10's rule is unchanged).
+
+**Probe first (recorded measurement).** The pinned elements, verbatim
+from the slice-39 brief: `local s = "hello 42" print(s:match "%d+")`
+prints exactly `42`, and `local t = {m = function(self, a) return a.x
+end} print(t:m{x = 9})` prints exactly `9`. Every shape was oracle-pinned
+before minting: plain string sugar on named, local, dotted, computed
+field/index, parenthesised and call-result callees (single-quoted,
+double-quoted, long-bracket, empty and escaped spellings alike — the
+lexer already delivers each as one string token); plain table sugar;
+colon string and table sugar; precedence inside concat/unary/binary
+operands and conditions; suffixes and chained sugar calls after a sugar
+call; last-slot expansion and non-last truncation; statement form; a
+colon-sugar `gmatch` driving a generic for; and the ambiguity readings —
+a newline or a space between callable and sugar token, a semicolon after
+the call, a block-body start, `return f` then a string token, a table
+field, parentheses — all read as the call, which is the only reading
+upstream admits (a bare string/table is not a statement, so no valid
+program changes meaning). Counting makers prove the colon receiver and
+the sugar argument each evaluate once. Two oracle refusals stay refused:
+a number argument (`f 42`, load error) and an argument-less colon
+(`s:match`, load error "function arguments expected" — slice 39's syntax
+error stands). One superset is recorded as a deviation: bare literal
+callee sugar (`"hi" "x"`) parses where Lua syntax-errors it, the same
+postfix superset slice 39 recorded for bare literal receivers (and
+parentheses are stripped, so `("hi")"x"` cannot be told from it).
+
+**Coverage of the callsugar slice**
+
+| family | state | how |
+|---|---|---|
+| plain string sugar (named `print"hi"`, local value, dotted `string.upper"hi"`, computed field/index, paren callee, call-result callee; every string spelling) | **tested** | unit per shape; in game phase AW (`hi`) |
+| plain table sugar (`f{x = 9}`, `f{}`, `f{10, 20}`, a suffix after it, a trailing call expanding inside the sugar table) | **tested** | unit; in game phase AW (`9`) |
+| colon string sugar (`s:match "%d+"`, a custom method, a long-string pattern, an ignored empty extra) | **tested** | unit; in game phase AW (exactly `42`) |
+| colon table sugar (`t:m{x = 9}`, `t:m{}`) | **tested** | unit; in game phase AW (exactly `9`) |
+| precedence vs concat/unary/binary and conditions; suffixes and chains after sugar (`f"hi":upper()`, `s:match"%d+":len()`, `f{...}.x`, chained sugar calls) | **tested** | unit; in game phase AW (chained len `2`) |
+| last-slot expansion and non-last truncation, plain and colon | **tested** | unit |
+| statement form; a colon-sugar `gmatch` in a generic for | **tested** | unit; in game phase AW (counter `1`) |
+| ambiguity readings (newline, space, semicolon, block body, return, table field, parentheses, assignment follow) | **tested** | unit per reading |
+| receiver and sugar argument evaluated once | **tested** | unit: counting makers read back `1!` + `1`, argument counter `1` |
+| a suspension inside a sugar-called method | **tested** | unit: `Awaiting` silent, then the resumed pass prints exactly the replayed answer once |
+| refusals (number argument, argument-less colon) and nil-callee sugar errors | **tested** | unit: syntax errors and the usual runtime wording, each pinned |
+| phases V (events) through AV (colon calls) regression | **tested** | same default run, before AW |
+
+**Semantics adopted (each unit-tested):** one `sugar_arguments` helper
+takes the single string token or table constructor as the one argument;
+`name_expression`'s named-call lookahead now also fires on a string or
+`{` token after the (dotted) name path, so `print"hi"` and
+`string.upper"hi"` build the same `Expr::Call` a parenthesised call
+builds, named dispatch and write-back unchanged; the `postfix` loop
+takes a string/`{` suffix on a computed callee as an `Expr::CallValue`;
+slice 39's colon branch takes `(args)`, a sugar string or a sugar table
+in place of `(args)` and refuses anything else. Sugar nodes are the
+identical nodes, so last-slot expansion, statement form, table-builtin
+write-back and deterministic replay need no new case: a suspension
+inside a sugar-called method replays whole-pass like every other call,
+and nothing is snapshotted.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.39-callsugar.log`, sha256 `39c9352b8362dedacc424f0d68afe5d30c4e2134772967ef998dd06610d97776`).**
+```
+test result: FAILED. 424 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out
+RED_EXIT:101
+```
+Every failure is the absent surface (`expected LParen, found string …`,
+`expected RParen, found 'LBrace'` and siblings, plus the nil-sugar
+statement refusal). Green was not first-try: the first green run read
+429 passed with one failure in this slice's own new test — its
+`#{x = 1}` expectation of 1 was wrong (a keyed-only table's border is
+0, as upstream answers) — and the test shape alone was corrected
+(`callsugar-0.2.39-green1.log`, then green2 at **430 tests**, 424
+before + 6 new). The first forwarded ladder read `FMT_EXIT:1` and a
+clippy `single_element_loop` in the edited slice-39 test; the fmt step
+then ran scoped-local (`callsugar-0.2.39-fmt.log`, after its logged
+forwarded failure for that exact step) and the loop was rewritten
+without an allow, after which the forwarded ladder is clean
+(`callsugar-0.2.39-ladder.log`, sha256
+`3e9460e6e9a134bf603db4366dc81cc988664b44e891a7498151f3b227cf78fb` —
+the clean rerun overwrote the first ladder log in place; the fmt and
+clippy failures above are recorded from that first run):
+fmt --check 0, clippy `-D warnings` 0, **430 passed**, TEST_EXIT:0.
+`runtime.rs` sha256 `e13dca589c4772a60d7d3b43aebeeea98fa27c2212abe67bd01514f006c66ec3`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+sha256 `aa17868104179f844d58b35f907984abd7c8f8ac50109cc02a1ca0d7a9f07ca7`,
+phases A–AW, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.39`):
+```
+== AW: parenthesis-free call arguments — s:match "%d+", t:m{...}, plain sugar ==
+  the sugar colon match first element: 42
+  the sugar colon table element: 9
+  the plain named sugar call: hi
+  the plain sugar table call: 9
+  the suffix chained after sugar: 2
+  the plain sugar statement form: 1
+  the third computer unchanged by the sugar programs: nil
+PASS: … (+ EXIT:0)
+```
+Phases V through AV are green earlier in the same run.
+`SELFTEST=callsugar` expects `43` and ends
+`FAIL: the sugar colon match first element: expected [43], got [42] …` +
+`EXIT:1` at phase AW (`e2e-selftest-callsugar.log`, sha256
+`85e590078ff05a92f21abaa81ba562711862fba12417a623dbad689a10014d45`,
+copied to `../_shared/evidence/computercraft/`; V–AV green before it in
+that run). No screenshot leg was run (`--offscreen` chat/screen readouts
+only; the claim has no rendered output), so no visual check is claimed.
+The older `SELFTEST` legs were not re-run at 0.2.39; their logs remain
+the earlier runs and are not claimed here.
+
+**Delivered package 0.2.39:** **283,161 B**, sha256
+`0b980a988c1c13b6b5463ba09d6b2dc577316df4ddf2f9c804fa0cb7966558bc`, 186
+entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`callsugar-0.2.39-build.log`, forwarded). `check` exit 0
+(`computercraft 0.2.39 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`) and `fits` exit 0
+(`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin channel and
+`--build` naming the full pin sha), forwarded in
+`callsugar-0.2.39-check-fits.log`; `verify-sdk-package.py computercraft`
+exit 0 fresh (1/1; its tests line reads the stale evidence
+`sdk-test.log` (95), the same reading as slices 28–39 — the fresh count
+is the ladder log's 430) (`callsugar-0.2.39-verify-package.log`). The
+launcher build logged a forwarded `LAUNCHER_BUILD_EXIT:127` (remote
+cwd, `callsugar-0.2.39-launcher-build-fwd.log`); the scoped-local retry
+compiled clean (`Compiling computercraft (1 of 1)`, `computercraft
+0.2.39`, `callsugar-0.2.39-launcher-build.log`). Build coordinates for
+this slice: test/green runs, the final ladder, both package builds and
+check/fits ran forwarded (`BUILD_LOCAL` unset); `cargo fmt` (after its
+forwarded `FMT_EXIT:1`), the launcher build and both e2e legs ran
+scoped-local (`BUILD_LOCAL=1`, each after its logged forwarded failure
+for that exact step — `callsugar-0.2.39-e2e-fwd.log` for the e2e step —
+launcher/e2e parent-shell env precedent, with `SELFTEST` exported in
+the parent shell for the counterfactual), stated here rather than
+carried by blanket lease. The default e2e leg waited about an hour at
+the head of the slot queue before running; nothing was backgrounded by
+the slice itself.
+
+### Changelog for the update (append to the 0.2.38 record)
+
+> Changes in 0.2.39 — **parenthesis-free call arguments**. A call's
+> arguments can now be one string literal or one table constructor
+> without parentheses, for plain and colon calls alike: `s:match "%d+"`
+> prints 42, `t:m{x = 9}` passes the table as its one argument,
+> `print"hi"` and `(f)"hi"` call through the same named and computed
+> doors a parenthesised call uses, with chained suffixes, last-slot
+> expansion and statement form included. A number argument and an
+> argument-less colon stay syntax errors, as upstream refuses them. A
+> suspension inside a sugar-called method replays identically. Complete
+> CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **parenthesis-free call arguments (call sugar) — probe
-first, then implement `f"str"` and `f{...}` for plain and colon calls.**
-**Gap line:** slice 39 recorded `blocked(colon-call: bare-args)` —
-`s:match "%d+"` is a parse error — and the same restriction holds for
-plain calls (`call_arguments` takes only parentheses), while Lua 5.2
-§3.4.10 allows a call's arguments to be one string literal or one table
-constructor without parentheses. ROM code uses both forms
-(`print "..."`, `loadfile`-style table arguments), so the sugar is the
-remaining call-shape gap the colon slice exposed.
-**What the probe must decide:** where the sugar attaches — the
-dotted-callee lookahead in `name_expression`, the `(args)` postfix
-branch, and slice 39's colon branch — and the ambiguity rules Lua
-states (a string/table token directly after a callable prefix is its
-argument list, never a following statement), each shape minted with a
-unit test or kept `blocked` by symbol. The probe pins the exact first
-elements before minting.
-**Why it fits the tier (`deep`):** a parser sugar over the existing
-call doors is pure `runtime.rs` under deterministic replay, the same
-shape as slices 26–39; no new Horizon API is needed.
+**Family:** **library tables as values — probe first, then mint the
+bare `string`/`table`/`math`/`os`/`peripheral` names as table values a
+program can read, store and call through.**
+**Gap line:** slice 39 recorded `blocked(colon-call: library-receiver)`
+— `string:upper("x")` errors `attempt to index a nil value` because the
+bare library names stay `nil` in this subset (slice 27), where Lua reads
+the string library table and errors on the table self instead; the same
+nil is why `local s = string`, `print(string)` and a stored library
+reference cannot work today, and ROM code that captures a library
+locally (`local str = string`) hits it.
+**What the probe must decide:** which bare names can mint a per-pass
+table value whose fields answer through the same named doors the dotted
+reads use, how a colon call on the minted table passes the table as
+self (upstream's bad-self error wording), shadowing (a program's
+`local string = {...}` already shadows dotted reads, slices 27/38), and
+the value's lifetime under deterministic replay (re-minted per pass,
+never snapshotted, like the minted builtins of slice 27) — each name
+minted with a unit test or kept `blocked(library-value: part)` precisely.
+**Why it fits the tier (`deep`):** value minting over the existing named
+doors is pure `runtime.rs` under deterministic replay, the same shape
+as slices 27 and 36; no new Horizon API is needed.
 **In-game assertion:** the probe pins the exact first elements before
-minting; candidate shapes — `local s = "hello 42" print(s:match "%d+")`
-printing exactly `42`, and `local t = {m = function(self, a) return a.x
-end} print(t:m{x = 9})` printing exactly `9`, with a `SELFTEST=callsugar`
+minting; candidate shapes — `local s = string print(s.upper("hi"))`
+printing exactly `HI`, and `print(string.upper("hi"))` still printing
+exactly `HI` through the named door, with a `SELFTEST=libvalues`
 inverting the first element to `FAIL`/`EXIT:1` at the new phase, phases
-V–AV green in the same run. (`require`/`dofile` and the `os.run`
+V–AW green in the same run. (`require`/`dofile` and the `os.run`
 family stay `blocked(fs-loadfile)`; slices 34/35/36's
 `blocked(term-colour-screen)`, `blocked(term-cursor-blink)` and
 `blocked(term-redirect)` for `term.native`, slice 37's
@@ -4800,12 +4975,34 @@ and `blocked(coroutine-builtin-body)`, slice 32's
 `blocked(no-newindex-intermediate-index)` and
 `blocked(newindex-helper-rawset)`, and slice 28's
 `blocked(pcall-table-writeback)` and
-`blocked(invalid-order-detection)` stay recorded open, together with
-slice 39's `blocked(colon-call: library-receiver)`.)
+`blocked(invalid-order-detection)` stay recorded open.)
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.38, 281,012 B, sha256 `01fb4c65eeeae56821e5ba6aaf7e81186735b12a151c86ec6195b462f0378102`, 186 entries, at the pin
+**Current — 0.2.39, 283,161 B, sha256 `0b980a988c1c13b6b5463ba09d6b2dc577316df4ddf2f9c804fa0cb7966558bc`, 186 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-40 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `callsugar-probe-0.2.39.md` (the
+per-shape probe with the oracle values; `callsugar-oracle-0.2.39.lua`/`.log`
+beside it),
+`red-0.2.39-callsugar.log` (the runtime red run, `424 passed; 6 failed`, `RED_EXIT:101`),
+`callsugar-0.2.39-green2.log` (the green run, **430 passed**; `green1` read 429 passed + 1 failed on a wrong test expectation, corrected in the test shape alone),
+`callsugar-0.2.39-ladder.log` (fmt --check 0 after the scoped-local fmt step, clippy `-D warnings` 0, **430 passed**),
+`callsugar-0.2.39-build.log` (two lock-free builds `cmp`-identical),
+`callsugar-0.2.39-check-fits.log` (`check` 0 and `fits` 0, `--build` naming the full pin sha),
+`callsugar-0.2.39-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.39`; the forwarded launcher attempt's
+exit 127 is in `callsugar-0.2.39-launcher-build-fwd.log`, and the
+forwarded e2e step's logged failure is in `callsugar-0.2.39-e2e-fwd.log`),
+`callsugar-0.2.39-verify-package.log` (the fresh verify run, exit 0),
+and `e2e-default.log` (phases A–AW, G;
+phase AW printing exactly `42`, `9`, `hi`, `9`, `2`, `1`, `nil`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK/AL/AM/AN/AO/AP/AQ/AR/AS/AT/AU/AV green earlier in the same run) /
+`e2e-selftest-callsugar.log` (`FAIL` + `EXIT:1` at phase AW, expected
+`43`, got `42`) — the same selftest log is copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.39; `check-e2e-logs.py computercraft --strict` counts both copies (72 logs).
+
+**Previous — 0.2.38, 281,012 B, sha256 `01fb4c65eeeae56821e5ba6aaf7e81186735b12a151c86ec6195b462f0378102`, 186 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-39 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `coloncall-probe-0.2.38.md` (the
 per-shape probe with the oracle values; `coloncall-oracle-0.2.38.lua`/`.log`
