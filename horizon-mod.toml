@@ -269,8 +269,24 @@ name = "CC: Tweaked"
 # returned across a helper parameter stay copy-local
 # (blocked(pcall-table-writeback: call-return-alias: table-field:
 # ...)).
+# 0.2.47 carries that write-back through a nested call argument,
+# probe first: the call doors evaluate their argument lists with
+# provenance, so a callee's parameter registers from the nested
+# call's own return tracks (`local y = id(id(x)) table.sort(y)`
+# inside pcall sorts the caller's table), through double and triple
+# nests, nested-through-helper arguments, a helper returning a
+# nested call, multi-return expansion and truncation, computed and
+# method callees and a nested-call receiver, with partial mutations
+# persisting through an error and a suspension (after the alias or
+# inside the nested call) replaying exactly once; an equal-content
+# distinct inner table and a fresh-copy return on either side adopt
+# nothing. A nested call as the protected function's argument stays
+# copy-local (blocked(pcall-table-writeback: call-return-alias:
+# nested-call-arg: pcall-argument)), beside the direct-call-
+# argument, vararg and pcall-return shapes and the three
+# table-field parts.
 # The registry entry, the file name and the release must agree.
-version = "0.2.46"
+version = "0.2.47"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -589,8 +605,20 @@ through an error and a suspension replaying exactly once; a
 whole-field rebind untracks the field, and a wrong or
 equal-content field adopts nothing. A call return into a field, a
 computed key and a field returned across a helper parameter stay
-copy-local, blocked by symbol.
-Complete CCPL source inside the
+copy-local, blocked by symbol. At 0.2.47 the write-back also
+follows a tracked table through a nested call argument --
+`pcall(function(x) local y = id(id(x)) table.sort(y) end, t)`
+prints exactly 1, 2, 3 tab-separated from {3, 1, 2} -- through
+double and triple nests, a helper receiving the nested call, a
+helper returning a nested call, multi-return expansion and
+truncation, computed and method callees, a nested-call receiver
+and a nested call of a field read, with partial mutations
+persisting through an error and a suspension replaying exactly
+once; an equal-content distinct inner table and a fresh-copy
+return adopt nothing, slot-precisely. A nested call as the
+protected function's argument stays copy-local, blocked by
+symbol, beside the direct-call-argument, vararg and pcall-return
+shapes and the three table-field parts. Complete CCPL source inside the
 package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as

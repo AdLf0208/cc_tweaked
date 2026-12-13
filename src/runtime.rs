@@ -4855,7 +4855,11 @@ impl Machine<'_> {
     fn call_multi_inner(&mut self, expression: &Expr) -> FlowResult<Vec<Value>> {
         match expression {
             Expr::Call { callee, args } => {
-                let arguments = self.evaluate_list(args)?;
+                // Slice 48: evaluate the argument list with provenance
+                // so a nested call argument registers this callee's
+                // parameter from its own return tracks; the values are
+                // exactly `evaluate_list`'s.
+                let (arguments, arg_tracks) = self.evaluate_list_tracked(args)?;
                 // Slice 44: a `pcall` whose callee value is a table
                 // builtin or a function, with the mutated table passed
                 // as a plain-name argument, writes the mutation back to
@@ -4928,11 +4932,14 @@ impl Machine<'_> {
                     self.assign(callee, updated);
                     return Ok(answered);
                 }
-                // Slice 45: hand the tracked-slot registrations for
-                // the plain-name arguments to the callee's entry
-                // (cleared again if a builtin door never enters a
-                // Lua function).
-                self.pending_param_tracks = Some(self.pending_tracks_for_args(args));
+                // Slice 45/48: hand the tracked-slot registrations for
+                // the arguments to the callee's entry (cleared again
+                // if a builtin door never enters a Lua function). The
+                // per-value tracks come from the argument evaluation
+                // itself: a plain name or registered field contributes
+                // its slot's tracks, a nested call its returned
+                // tracks, slot-precisely and never by content.
+                self.pending_param_tracks = Some(Self::pending_tracks_from_values(&arg_tracks));
                 let called = self.call_named_multi(callee, &arguments);
                 self.pending_param_tracks = None;
                 let answered = called?;
@@ -4966,7 +4973,9 @@ impl Machine<'_> {
             }
             Expr::CallValue { callee, args } => {
                 let callee_value = self.evaluate(callee)?;
-                let arguments = self.evaluate_list(args)?;
+                // Slice 48: the computed-callee twin of the named
+                // door's tracked argument evaluation.
+                let (arguments, arg_tracks) = self.evaluate_list_tracked(args)?;
                 // The computed-callee twin of the named write-back above:
                 // `local f = table.sort; f(t)` mutates `t` exactly as the
                 // named call does, because the callee evaluated to the
@@ -5007,9 +5016,10 @@ impl Machine<'_> {
                     }
                     return Ok(answered);
                 }
-                // Slice 45: the computed-callee twin of the named
-                // door's pending registrations.
-                self.pending_param_tracks = Some(self.pending_tracks_for_args(args));
+                // Slice 45/48: the computed-callee twin of the named
+                // door's pending registrations, from the tracked
+                // argument evaluation above.
+                self.pending_param_tracks = Some(Self::pending_tracks_from_values(&arg_tracks));
                 let called = self.call_value_multi(callee_value, &arguments);
                 self.pending_param_tracks = None;
                 called
@@ -5025,10 +5035,19 @@ impl Machine<'_> {
                 // field builtin refuses it — discharging slice 39's
                 // blocked(colon-call: library-receiver).
                 let base_value = self.evaluate(base)?;
+                // Slice 48: capture the receiver's tracks from the
+                // base expression itself (a tracked plain name, a
+                // registered field, or a call's returned tracks)
+                // before the method lookup and the argument
+                // evaluation overwrite the publication.
+                let receiver_tracks = self.expr_value_tracks(base, &base_value);
                 let method = self.index_value(base_value.clone(), &Value::Str(name.clone()))?;
                 let mut arguments = Vec::with_capacity(args.len() + 1);
                 arguments.push(base_value);
-                arguments.extend(self.evaluate_list(args)?);
+                // Slice 48: tracked argument evaluation, as at the
+                // named and computed doors.
+                let (arg_values, arg_tracks) = self.evaluate_list_tracked(args)?;
+                arguments.extend(arg_values);
                 // The table-builtin write-back twin of the computed
                 // callee above: a minted table builtin called by colon
                 // (`lst:sort()`) mutates the receiver, which is argument
@@ -5045,29 +5064,15 @@ impl Machine<'_> {
                     }
                     return Ok(answered);
                 }
-                // Slice 45: the receiver is argument 0, the written
-                // arguments follow: register each plain name bound
-                // to a tracked slot at its shifted index.
+                // Slice 45/47/48: the receiver is argument 0 (its
+                // captured tracks: a tracked plain name, a registered
+                // field or a nested call's return), the written
+                // arguments follow at their shifted indices from the
+                // tracked evaluation.
                 {
-                    let mut pending = Vec::new();
-                    if let Expr::Name(receiver) = &**base
-                        && let Some(frame) = self.slot_frame(receiver)
-                    {
-                        for track in self.tracks_of_slot(&frame, receiver) {
-                            pending.push((0, track));
-                        }
-                    }
-                    // Slice 47: a registered-field receiver registers
-                    // its method's self parameter likewise.
-                    if matches!(&**base, Expr::Index { .. })
-                        && let Some((root, path)) = Self::literal_index_path(base)
-                        && let Some(frame) = self.slot_frame(&root)
-                    {
-                        for track in self.tracks_of_field(&frame, &root, &path) {
-                            pending.push((0, track));
-                        }
-                    }
-                    for (index, track) in self.pending_tracks_for_args(args) {
+                    let mut pending: Vec<(usize, usize)> =
+                        receiver_tracks.iter().map(|track| (0, *track)).collect();
+                    for (index, track) in Self::pending_tracks_from_values(&arg_tracks) {
                         pending.push((index + 1, track));
                     }
                     self.pending_param_tracks = Some(pending);
@@ -8361,34 +8366,20 @@ impl Machine<'_> {
         }
     }
 
-    /// The slice-45 pending registrations for an argument list: for
-    /// each plain-name argument bound to a tracked slot, one
-    /// `(argument index, track index)` pair per holding track.
-    fn pending_tracks_for_args(&self, args: &[Expr]) -> Vec<(usize, usize)> {
-        let mut pending = Vec::new();
-        if self.pcall_tracks.is_empty() {
-            return pending;
-        }
-        for (index, arg) in args.iter().enumerate() {
-            if let Expr::Name(src) = arg
-                && let Some(frame) = self.slot_frame(src)
-            {
-                for track in self.tracks_of_slot(&frame, src) {
-                    pending.push((index, track));
-                }
-            }
-            // Slice 47: a registered field argument registers the
-            // callee's parameter in the field's tracks.
-            if matches!(arg, Expr::Index { .. })
-                && let Some((root, path)) = Self::literal_index_path(arg)
-                && let Some(frame) = self.slot_frame(&root)
-            {
-                for track in self.tracks_of_field(&frame, &root, &path) {
-                    pending.push((index, track));
-                }
-            }
-        }
-        pending
+    /// Slice 48: the pending registrations for an evaluated argument
+    /// list, from the per-value tracks its tracked evaluation
+    /// returned: one `(value index, track index)` pair per track each
+    /// value arrived through. Indices align with the expanded value
+    /// list the callee receives, so a nested call in any slot
+    /// registers from its own returned tracks (plain names and
+    /// registered fields included, as slices 45/47 registered them
+    /// statically).
+    fn pending_tracks_from_values(tracks: &[Vec<usize>]) -> Vec<(usize, usize)> {
+        tracks
+            .iter()
+            .enumerate()
+            .flat_map(|(index, value_tracks)| value_tracks.iter().map(move |track| (index, *track)))
+            .collect()
     }
 
     fn assign(&mut self, name: &str, value: Value) {
@@ -16532,12 +16523,14 @@ mod tests {
             ),
             ["true\t3\t1\t2"]
         );
-        // id(id(x)): the outer argument is a call, not a plain name
+        // id(id(x)) is minted at slice 48 (see
+        // pcall_table_writeback_nested_call_arg); the nested call as
+        // the protected function's own argument stays copy-local
         // (blocked(pcall-table-writeback: call-return-alias:
-        // nested-call-arg)).
+        // nested-call-arg: pcall-argument)).
         assert_eq!(
             out(
-                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local y = id(id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(z) table.sort(z) end, id(id(t))) print(ok, t[1], t[2], t[3])"
             ),
             ["true\t3\t1\t2"]
         );
@@ -16736,6 +16729,197 @@ mod tests {
             65_536, 65_537, "hello", 3.0,
         )];
         let program = "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local e, c = os.pullEvent('modem_message') table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_nested_call_arg() {
+        // Slice 48: the pinned candidate — a nested call argument
+        // registers the outer callee's parameter from the inner
+        // call's own return tracks.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local y = id(id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Triple nest composes per level.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local y = id(id(id(x))) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Nested-through-helper argument: the helper sorts its
+        // parameter, which registers from the nested argument.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function s(u) table.sort(u) end local t = {3, 1, 2} local ok = pcall(function(x) s(id(id(x))) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A helper returning a nested call of its tracked parameter
+        // publishes those tracks to its receiver.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function h(y) return id(id(y)) end local t = {3, 1, 2} local ok = pcall(function(x) local y = h(x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A helper computing and sorting its own nested alias.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function h(y) local z = id(id(y)) table.sort(z) end local t = {3, 1, 2} local ok = pcall(function(x) h(x) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Precision bound: an equal-content distinct table as the
+        // inner argument registers nothing and stays unsorted.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local y = id(id({3, 1, 2})) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // Precision bound: a fresh-copy inner return breaks the
+        // alias, so the caller's table stays unsorted.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function copy(y) return {y[1], y[2], y[3]} end local t = {3, 1, 2} local ok = pcall(function(x) local y = id(copy(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // Precision bound: a fresh-copy outer return likewise.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function copy(y) return {y[1], y[2], y[3]} end local t = {3, 1, 2} local ok = pcall(function(x) local y = copy(id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // Partial mutations through the nested alias before an
+        // error persist through the catch, indexed and sorted alike.
+        assert_eq!(
+            out(
+                r#"local function id(y) return y end local t = {3, 1, 2} local ok, e = pcall(function(x) local y = id(id(x)) y[1] = 9 error("x") end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tx\t9\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                r#"local function id(y) return y end local t = {3, 1, 2} local ok, e = pcall(function(x) local y = id(id(x)) table.sort(y) error("x") end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tx\t1\t2\t3"]
+        );
+        // Multi-return expansion in the last argument slot: the
+        // second callee parameter picks the tracked table.
+        assert_eq!(
+            out(
+                "local function two(a, b) return b, a end local function pickb(a, b) table.sort(b) end local t = {3, 1, 2} local ok = pcall(function(x) pickb(two(x, {9})) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Truncation in a non-last slot takes only the first (fresh)
+        // value: the caller's table stays unsorted.
+        assert_eq!(
+            out(
+                "local function two(a, b) return b, a end local function picka(a) table.sort(a) end local t = {3, 1, 2} local ok = pcall(function(x) picka(two(x, {9}), 1) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // The computed-callee door registers identically.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local holder = {f = id} local t = {3, 1, 2} local ok = pcall(function(x) local y = (holder.f)(holder.f(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A nested call of a registered field read composes.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = id(id(box.v)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A plain-assignment receive of the nested call registers.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local y y = id(id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A method-call nested argument registers at its shifted
+        // index; a nested-call receiver registers as self.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local box = {s = function(self, u) table.sort(u) end} local t = {3, 1, 2} local ok = pcall(function(x) box:s(id(id(x))) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} t.m = function(self) table.sort(self) end local ok = pcall(function(x) (id(id(x))):m() end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Read-back through the alias, the parameter and the caller.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local y = id(id(x)) table.sort(y) print(y[1], x[1], t[1]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["1\t1\t1", "true\t1\t2\t3"]
+        );
+        // table.insert through the nested alias.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local y = id(id(x)) table.insert(y, 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_nested_call_arg_suspension_replays() {
+        // Slice 48: a suspension after the nested alias exists
+        // adopts nothing on the suspended pass and exactly once
+        // after replay re-derives the nested call and registration.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local y = id(id(x)) local e, c = os.pullEvent('modem_message') table.sort(y) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+        // A suspension inside the nested call itself replays the
+        // whole nested evaluation identically, exactly once.
+        let program = "local function ids(y) local e, c = os.pullEvent('modem_message') return y end local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local y = id(ids(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])";
         let (outcome, lines) = events_run(program, &[]);
         assert_eq!(
             outcome,
