@@ -44,7 +44,18 @@ through a stored copy stays copy-local
 out of nested blocks and loops and inside functions to their own
 labels under deterministic replay, with Lua's three syntax refusals —
 no visible label, a duplicate label, entering a local's scope —
-minted as syntax errors)
+minted as syntax errors), and
+table mutation through `pcall` (0.2.43: a mutating table-library call
+inside a protected call writes back to a plain-name table argument —
+`pcall(table.sort, t)` and a stored builtin value through `pcall`
+answer the statement-form write-back, a protected function sorting
+its first parameter adopts the mutated table back, a mutation made
+before an error persists through the catch, nested pcalls compose,
+and a suspension inside the protected mutation replays the
+write-back exactly once; mutation through an intermediate local or
+a helper's parameter stays
+`blocked(pcall-table-writeback: intermediate-local)` /
+`blocked(pcall-table-writeback: helper-param)`)
 — in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
@@ -294,6 +305,18 @@ scope has ended works, jumping into a scope a local is active in is a
 syntax error naming that local, as are a goto with no visible label
 (undefined, into a sibling or nested block, or across a function
 boundary) and a duplicate visible label; `runtime.rs` changes again;
+`0.2.43` is **slice 44 — table mutation through `pcall`** (§"Slice 44" below):
+a mutating table-library call inside a protected call writes back to a
+plain-name table argument — the closure-capture candidate
+(`pcall(function() table.sort(t) end)` printing exactly `1`, `2`, `3`
+tab-separated, already landing via the shared frame), the direct
+builtin (`pcall(table.sort, t)`) and stored-builtin forms through the
+new pcall intercept, a protected function sorting its first parameter
+adopting the mutated table back (including a mutation made before an
+error, which persists through the catch), nested pcalls composing,
+and a suspension inside the protected mutation replaying the
+write-back exactly once; mutation through an intermediate local or a
+helper's parameter stays blocked by symbol; `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -459,6 +482,12 @@ One block, one program, one observable:
    slice 42), `goto` and labels (0.2.42: forward and backward jumps,
    labels ending a block, jumps out of nested blocks and loops, a
    function's own labels, and the three syntax refusals; see slice 43),
+   table mutation through `pcall` (0.2.43: the closure-capture,
+   direct-builtin, stored-builtin and first-parameter forms write back
+   to a plain-name argument, a partial mutation before an error
+   persists, nested pcalls compose and a suspension replays the
+   write-back once; intermediate-local and helper-parameter shapes
+   stay `blocked(pcall-table-writeback: …)`; see slice 44),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -646,6 +675,7 @@ tick and in all four commands. The two screenshots are the proof.
 | Method calls (slice 39) | a bare literal receiver (`"hi":upper()`, `{...}:m()`) is accepted where Lua's grammar refuses it (only a parenthesised/prefixed form may take suffixes); a bare library receiver (`string:upper("x")`) passes the minted library table as self since 0.2.40 (slice 41, discharging slice 39's `blocked(colon-call: library-receiver)`) and errors on the table self as Lua does, while mutation through a stored copy stays copy-local (`blocked(libvalues: alias-mutation)`, the slice-13 owned-copy rule); parenthesis-free arguments (`s:match "%d+"`) were a parse error until 0.2.39 minted the sugar for plain and colon calls alike, and a bare literal callee sugar (`"hi" "x"`) is accepted by the same postfix superset where Lua syntax-errors it; a missing method errors `attempt to call a nil value` without Lua 5.4's `(method 'name')` suffix | a prefixed expression only (`("hi"):upper()`, `({…}):m()`, variables, index chains, call results); `string:upper("x")` errors calling 'upper' on bad self (string expected, got table); bare string/table call arguments are legal Lua |
 | Library values, the remaining names (slice 42) | a colon call on `term`'s no-argument reads (`term:getSize()`) answers the size although the table passes as self, because those reads ignore extra arguments exactly as their named doors always did, while `t:write` on a stored term and a colon `coroutine:create`/`c:resume`/`r:send` refuse the table self by their first-argument check; equality stays structural (a hand-built table with a minted library's fields compares equal where upstream identity says false) and mutation through a stored copy stays copy-local (`blocked(libvalues: alias-mutation)`, slice 41) | upstream's term wrapper functions take their declared arguments, so a colon self shifts them; upstream libraries are the one shared table, so alias mutation is visible through every reference |
 | Goto and labels (slice 43) | a label ending a block needs no following `;` (Lua 5.2.0's parser wanted a statement there; accepting the bare form is a superset, as the slice-24 hex-fraction leniency); statements after a `return` still parse (the subset's pre-existing rule for every construct), so a label placed there executes where Lua refuses the block; validation errors report line 1 because AST statements carry no lines (every chat-loaded program is one line). Chunk locals share the globals frame in this subset (pre-existing), so a backward goto over a chunk local that shadows a global cannot restore the overwritten global value — the local is dropped from the frame and reads nil where Lua reads the global | upstream needs the `;` form in 5.2.0, refuses any statement after `return`, reports true lines, and keeps chunk locals in registers distinct from globals |
+| Pcall write-back (slice 44) | the first-parameter adoption bridge cannot tell a mutation from a wholesale rebind of the protected function's first parameter, so `pcall(function(x) x = {9} end, t)` adopts `{9}` into `t` where upstream leaves `t` unchanged (slice 32's bridge reads the same way); a sort whose comparator errors after succeeding some comparisons leaves the caller's table unchanged (the slice-28 atomic clone) where Lua may leave a partial permutation; mutation through an intermediate local or a helper's parameter stays copy-local (`blocked(pcall-table-writeback: intermediate-local)` / `blocked(pcall-table-writeback: helper-param)`) | upstream's shared table shows every mutation through the protected call, a parameter rebind never reaches the caller, and a failed sort may leave any permutation Lua's sort reached |
 | The command computer's recipe | gold ingots around `minecraft:command_block` (26.3 has no `c:` tags) | the same shape with the `c:ingots/gold` tag |
 | Loot | self-drop with `survives_explosion` | the jar's table is gated on `computercraft:block_named` / `has_id` / `player_creative`, three custom conditions 26.3 does not have (recorded gap: a named/ID'd computer keeps its label upstream) |
 | Recipe | stone ×7 + `minecraft:redstone` + `minecraft:glass_pane` | the same shape with `c:dusts/redstone` and `c:glass_panes` (26.3 ships no `c:` tags) |
@@ -677,7 +707,11 @@ recorded above, not by reproducing a broken behaviour.
   intermediates stay raw `blocked(no-newindex-intermediate-index)` and a
   helper-mediated rawset inside a `__newindex` function is not adopted
   `blocked(newindex-helper-rawset)`, see slice 32),
-  `pcall`/`error` (0.2.22 done), string library (0.2.26 done:
+  `pcall`/`error` (0.2.22 done; table mutation through `pcall` writes
+  back in 0.2.43, see slice 44 — the intermediate-local and
+  helper-parameter shapes stay
+  `blocked(pcall-table-writeback: intermediate-local)` and
+  `blocked(pcall-table-writeback: helper-param)`), string library (0.2.26 done:
   `upper`/`lower`/`len`/`sub`/`rep`/`reverse`/`byte`/`char` and a `format`
   subset; `find`/`match`/`gmatch`/`gsub` done in 0.2.37, see slice 38;
   method-call colon syntax done in 0.2.38, see slice 39 (its
@@ -688,7 +722,10 @@ recorded above, not by reproducing a broken behaviour.
   the remaining bare names (`term`/`coroutine`/`rednet`) minted in
   0.2.41, see slice 42),
   table library (0.2.27 done: `insert`/`remove`/`concat`/
-  `pack`/`unpack`/`move`/`sort` over value tables, see slice 28),
+  `pack`/`unpack`/`move`/`sort` over value tables, see slice 28;
+  slice 28's `blocked(pcall-table-writeback)` discharged for the
+  closure, direct-builtin, stored-builtin and first-parameter forms
+  in 0.2.43, see slice 44),
   math library (0.2.28 done: floor/ceil/abs/min/max, sqrt/exp/log, trig
   and hyperbolic functions, deg/rad, modf/frexp/ldexp/fmod, pi/huge
   constants and a seeded random stream, see slice 29; the `%` operator's
@@ -5587,34 +5624,229 @@ carried by blanket lease.
 > inside the package.
 
 
+## Slice 44 (0.2.43) — table mutation through `pcall`
+
+**The gap line it comes from** (slice 43's `## Next slice`): *"table
+mutation through `pcall` — probe first, then mint it or keep
+`blocked(pcall-table-writeback)` precisely"* (slice 28, 0.2.27: a
+mutating table-library call writes back to a plain-name argument at
+statement level, but the same call through `pcall` did not land on the
+caller's table). The probe is
+`../_shared/evidence/computercraft/repin-11cd443/pcallwriteback-probe-0.2.43.md`
+(sha256 `29cde455543139206f53c5fc7814d8c8452240e3ba7fdbeed4d64e2e085164cb`;
+oracle `pcallwriteback-oracle-0.2.43.lua`/`.log` beside it, stock Lua
+5.4.9, exit 0, sha256
+`345bbf84c74396d234e9bad2022129aabb14f7b7d9a5425f8cf1c047d08bf4bf` /
+`f7b2162a9898b42b2b25ba298fc3d9dab0783edde6dd1c12fafd65b66634ea2e`;
+CC's Cobalt is Lua 5.2, and the shared-table reference semantics for
+`pcall`/`table.*` are the same shape). The pinned first element,
+verbatim from slice 43's Next slice: `local t = {3, 1, 2}
+pcall(function() table.sort(t) end) print(t[1], t[2], t[3])` prints
+exactly `1`, `2`, `3` tab-separated.
+
+**Probe first (recorded measurement).** The closure-capture form
+already landed at 0.2.42 (shared `Rc` frames: the statement write-back
+inside the protected function assigns into the caller's frame, pinned
+by slice 28's own unit test), as did its partial-mutation-before-error
+and nested twins. What was lost is the value-door form: `pcall` calls
+through `call_value_multi`, which dropped a table builtin's internal
+write-back, and a protected function's parameter is a fresh-frame
+copy. The oracle (shared tables) sorts/mutates in every shape —
+closure, direct builtin, stored builtin, parameter alias, intermediate
+local, helper parameter — persists a mutation made before an error,
+and leaves the element set intact through a comparator error. Minted
+here: the direct/stored builtin forms (the pcall intercept in
+`call_multi` maps the builtin's write-back tuple onto the pcall
+argument expression one slot later) and the first-parameter form
+(slice 32's adoption bridge armed by the intercept when the argument
+is a plain-name table, adopting on an error answer too, never on a
+suspension). Left blocked precisely: mutation through an intermediate
+local (`blocked(pcall-table-writeback: intermediate-local)`) and
+through a helper's parameter
+(`blocked(pcall-table-writeback: helper-param)`), both unit-pinned
+unsorted. The plain local-alias and direct-call parameter shapes stay
+under the general owned-copy rule (`blocked(libvalues: alias-mutation)`),
+not pcall-specific. Recorded deviation: the bridge adopts a wholesale
+first-parameter rebind too (upstream does not), pinned by unit test;
+a comparator error after some successful comparisons leaves the table
+unchanged here (slice 28's atomic clone) where Lua may leave a
+partial permutation.
+
+**Coverage of the pcall-writeback slice**
+
+| family | state | how |
+|---|---|---|
+| closure-capture sort (the pinned candidate) | **tested** | unit: `true<TAB>1<TAB>2<TAB>3` (already landing, re-pinned); in game phase BA: exactly `1<TAB>2<TAB>3` |
+| `pcall(table.sort, t)` direct builtin | **tested** | unit: sorted write-back; in game phase BA: `true<TAB>1<TAB>2<TAB>3` |
+| stored builtin `local s = table.sort pcall(s, t)` | **tested** | unit: sorted write-back |
+| `pcall(table.insert, t, 9)` | **tested** | unit: `true<TAB>3<TAB>9` |
+| parameter-alias sort `pcall(function(x) table.sort(x) end, t)` | **tested** | unit: sorted write-back; in game phase BA: `true<TAB>1<TAB>2<TAB>3` |
+| error after partial mutation (closure and parameter forms) | **tested** | unit: `false<TAB>x<TAB>9<TAB>1<TAB>2` both forms; in game phase BA (parameter): exactly that line |
+| sort comparator error through pcall | **tested** | unit: `false<TAB>cmp<TAB>3<TAB>1<TAB>2` (atomic clone, slice 28) |
+| nested pcall (closure, parameter chain, inner partial error) | **tested** | unit per shape; in game phase BA (parameter chain): `true<TAB>1<TAB>2<TAB>3` |
+| suspension inside the protected mutation | **tested** | unit: closure sort with a suspending comparator, parameter sort after a suspending pull, and direct-builtin sort with a suspending comparator each suspend silent (`Awaiting{modem_message}`) then replay to exactly `true<TAB>1<TAB>2<TAB>3` with no adoption on the suspended pass |
+| wholesale first-parameter rebind | **deviation recorded** | unit: `pcall(function(x) x = {9} end, t)` adopts (caller's table becomes `{9}`); upstream leaves it unchanged |
+| intermediate local `local y = x table.sort(y)` | **blocked(pcall-table-writeback: intermediate-local)** | unit: pinned unsorted `true<TAB>3<TAB>1<TAB>2` |
+| helper parameter `g(x)` sorting inside `g` | **blocked(pcall-table-writeback: helper-param)** | unit: pinned unsorted |
+| phases V (events) through AZ (goto) regression | **tested** | same default run, before BA |
+
+**Semantics adopted (each unit-tested):** `call_multi` intercepts a
+named `pcall` that no program defined: a minted table builtin callee
+runs `table_builtin_multi` on the arguments after the callee and
+writes its `(index, mutated)` tuple back to the plain-name expression
+one pcall slot later (an `Abort::Error` answers `false` plus the
+message with no write-back — the clone is discarded, slice 28's
+atomicity; a suspension propagates uncatchably for replay); a
+function callee with a plain-name table first argument arms slice
+32's `captured_first_param` bridge around `call_function` and adopts
+a differing returned first parameter to that name on both the success
+and the error answer, while a suspension adopts nothing and
+propagates. Nested intercepts save/restore the capture flag, so
+bridges compose through parameter chains. Everything else — a
+non-name table expression, a `__call` table callee, a wrapped thread,
+a program-defined `pcall` — falls through to the plain `pcall` door
+with copy semantics.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.43-pcallwriteback.log`, sha256 `43e9792f33430cb2c93be8b3950a9cd8c3a7bdcaef8ac97c2a3cc0fdb8b22c75`).**
+```
+test result: FAILED. 455 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+Every failure is a new slice-44 test (`left ["true<TAB>3<TAB>1<TAB>2"]`
+against the sorted oracle reading). Green
+(`pcallwriteback-0.2.43-green2.log`, sha256
+`df15da7722aeb75d4833ff9f34bc45e293422d70fcadd3d82339a82a2aba4b05`):
+**459 passed** (455 + 4 new), TEST_EXIT:0 (green1 read 458 + 1 failed
+on the rebind test's own wrong expectation — the adopted `{9}`
+replaces the whole table — corrected in the test shape alone). The
+forwarded ladder first read `FMT_EXIT:1` and clippy
+`collapsible-if` 1 (both logs overwritten by the clean rerun; the
+findings are recorded here): fmt ran scoped-local for that exact
+step (`pcallwriteback-0.2.43-fmt.log`, sha256
+`fd4d1a1b94a21b4db07ab366a2e579d2eaeef9a03eadf413559d57a0ae781c48`,
+FMT_APPLY_EXIT:0), the collapsible-if was fixed in the intercept, and
+the forwarded ladder is clean (`pcallwriteback-0.2.43-ladder.log`,
+sha256 `eb1a49f1ab7a73664f67def82d0a823cc5df1ad7d37c93c7d70682a7ac019f79`):
+fmt --check 0, clippy `-D warnings` 0, **459 passed**, TEST_EXIT:0.
+`runtime.rs` sha256 `83c30f711540ee3fe049bdf7f0f38ed83c9bc884a2900a06b2d928982d3ef613`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+sha256 `b05cc3c1013b2215b8c8c1f3a050c0a653452b0cb6cc5c9f54876048a977f9b2`,
+phases A–BA, G; the launcher build logged `Compiling computercraft
+(1 of 1)`, `computercraft 0.2.43`):
+```
+== BA: table mutation through pcall — closure, direct builtin, parameter alias, partial mutation, nested ==
+  the pcall closure-capture sort: 1<TAB>2<TAB>3
+  the pcall direct-builtin sort write-back: true<TAB>1<TAB>2<TAB>3
+  the pcall parameter-alias sort write-back: true<TAB>1<TAB>2<TAB>3
+  the pcall parameter partial mutation before the error: false<TAB>x<TAB>9<TAB>1<TAB>2
+  the nested pcall parameter-chain sort write-back: true<TAB>1<TAB>2<TAB>3
+  the third computer unchanged by the pcall-writeback programs: nil
+```
+Phases V through AZ are green earlier in the same run; the candidate
+line was re-read byte-exactly from the log (real tab characters, not
+the two-character escape). `SELFTEST=pcallwriteback` expects the
+unsorted `3<TAB>2<TAB>1` for the first program and ends
+`FAIL: the pcall closure-capture sort: expected [3<TAB>2<TAB>1], got [1<TAB>2<TAB>3] …` +
+`EXIT:1` at phase BA
+(`e2e-selftest-pcallwriteback.log`, sha256
+`cf237b879ba53c970f1e22f9fc42ca4ab597ffbbcf44265ce5f6a56c9d6b5734`,
+copied to `../_shared/evidence/computercraft/`; V–AZ green before it
+in that run). One scoped-local attempt first exited 127 on a launcher
+script path mistake relative to the port directory (corrected to the
+campaign-root path, the slices 40–43 pattern); the rerun is the clean
+full pass whose log is cited above. No screenshot leg was run
+(`--offscreen` chat/screen readouts only; the claim has no rendered
+output), so no visual check is claimed. The older `SELFTEST` legs
+were not re-run at 0.2.43; their logs remain the earlier runs and are
+not claimed here.
+
+**Delivered package 0.2.43:** **299,460 B**, sha256
+`5057b378f7943f2db990dc7fef8508176c036cc08d25bbdcf8d36a3d951d9bf5`, 186
+entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`pcallwriteback-0.2.43-build.log`, sha256
+`5182a2041665c8edae4c2bf4122e0fdc742b6014475dd6a23fab1f6a9692ae82`,
+forwarded). `check` exit 0 (`computercraft 0.2.43 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`) and `fits` exit 0
+(`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin channel and
+`--build` naming the full pin sha), forwarded in
+`pcallwriteback-0.2.43-check-fits.log` (sha256
+`dfbe8d305ca98408108ab0241a5f25e89c4671ad9cc5fa390d80054be05659b7`);
+`verify-sdk-package.py computercraft` exit 0 fresh (1/1; runtime
+byte-identical `83c30f711540`; its tests line reads the stale
+evidence `sdk-test.log` (95), the same reading as slices 28–43 —
+the fresh count is the ladder log's 459)
+(`pcallwriteback-0.2.43-verify-package.log`, sha256
+`efb8695a20457e69aea1d2024e2355b7caaa9eed0f71d4aa64347094bed4c630`).
+The launcher build logged a forwarded `LAUNCHER_BUILD_EXIT:127`
+(remote cwd, `pcallwriteback-0.2.43-launcher-build-fwd.log`, sha256
+`b800ca81dc72099015aa9a2179afd27e260a31764b12ae429dae958608c506b0`);
+the scoped-local retry compiled clean (`Compiling computercraft
+(1 of 1)`, `computercraft 0.2.43`, `LAUNCHER_BUILD_EXIT:0`,
+`pcallwriteback-0.2.43-launcher-build.log`, sha256
+`85a643240d7ec664ca03c7a59468f9b1ae874f46b0bc7f23dada478ee21c8347`).
+Build coordinates for this slice: the red test lease, both green test
+leases, the ladder leases, both package-build leases and check/fits
+ran forwarded (`BUILD_LOCAL` unset); `cargo fmt` (after its forwarded
+`FMT_EXIT:1`), the launcher build and both e2e legs ran scoped-local
+(`BUILD_LOCAL=1`, each after its logged forwarded failure for that
+exact step — `pcallwriteback-0.2.43-e2e-fwd.log`, sha256
+`2c2c4f3fd17373764a1e1c014f4b3228d61b520f11d43ad0194ae5883fb3ec22`,
+for the e2e step: forwarded "missing GAME" `EXIT:1` —
+launcher/e2e parent-shell env precedent, with the launcher env
+evaluated in the parent shell and `SELFTEST` exported in the parent
+shell for the counterfactual), stated here rather than carried by
+blanket lease.
+
+### Changelog for the update (append to the 0.2.42 record)
+
+> Changes in 0.2.43 — **table mutation through pcall**.
+> A mutating table-library call inside a protected call now writes
+> back to a plain-name table argument: pcall(function() table.sort(t)
+> end) prints exactly 1, 2, 3 tab-separated from {3, 1, 2},
+> pcall(table.sort, t) and a stored builtin value through pcall sort
+> the caller's table, a protected function sorting its first
+> parameter adopts the mutated table back, a mutation made before an
+> error inside the protected call persists through the catch, nested
+> pcalls compose, and a suspension inside the protected mutation
+> replays the write-back exactly once. Mutation through an
+> intermediate local or a helper's parameter stays blocked by symbol.
+> Complete CCPL source inside the package.
+
+
 ## Next slice
 
-**Family:** **table mutation through `pcall` — probe first, then mint
-it or keep `blocked(pcall-table-writeback)` precisely.**
-**Gap line:** slice 28 (0.2.27) recorded that a mutation made through
-`pcall` does not write back (`blocked(pcall-table-writeback)`),
-carried open in every Next slice since: a mutating table-library call
-(`sort`/`insert`/`remove`) writes back to a plain-name argument at
-statement level, but the same call inside a protected function does
-not land on the caller's table in this subset, where upstream's
-shared table would show it mutated.
-**What the probe must decide:** whether the write-back reaches a
-plain-name argument resolved through the protected call's captured
-frames (statement form inside the `pcall` function, an upvalue
-variant, a comparator-driven sort), whether a suspension inside the
-protected mutation replays the write-back exactly once, and whether
-an error mid-mutation stays atomic — each shape minted with a unit
-test or kept `blocked(pcall-table-writeback)` precisely.
+**Family:** **table mutation through `pcall` via intermediate locals
+and helper parameters — probe first, then mint it or keep
+`blocked(pcall-table-writeback: intermediate-local)` /
+`blocked(pcall-table-writeback: helper-param)` precisely.**
+**Gap line:** slice 44 (0.2.43) minted the closure, direct-builtin,
+stored-builtin and first-parameter forms and left two shapes blocked
+by symbol, both unit-pinned unsorted against the oracle's shared
+table: a protected function that binds the table to an intermediate
+local before mutating it
+(`pcall(function(x) local y = x table.sort(y) end, t)`), and a
+protected function that hands its parameter to a helper which sorts
+its own parameter (`local function g(y) table.sort(y) end
+pcall(function(x) g(x) end, t)`).
+**What the probe must decide:** whether a write-back can be tracked
+through a same-pass local alias and through one helper call without
+adopting unrelated tables (the rebind deviation of slice 44 bounds
+the design), whether a partial mutation before an error still
+persists through those shapes, and whether a suspension inside the
+aliased mutation replays exactly once — each shape minted with a
+unit test or kept blocked by its precise symbol.
 **Why it fits the tier (`deep`):** pure `runtime.rs` call and
-write-back plumbing under deterministic replay, the slice-26/27/28
+write-back plumbing under deterministic replay, the slice-32/44
 pattern; no new Horizon API is needed.
 **In-game assertion:** the probe pins the exact first element before
-minting; candidate shape — `local t = {3, 1, 2} pcall(function()
-table.sort(t) end) print(t[1], t[2], t[3])` printing exactly `1`,
-`2`, `3` tab-separated, with `SELFTEST=pcallwriteback` inverting it
-(to the unsorted `3`, `2`, `1`) to `FAIL`/`EXIT:1` at the new phase,
-phases V–AZ green in the same run. (`require`/`dofile` and the
-`os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+minting; candidate shape — `local t = {3, 1, 2} pcall(function(x)
+local y = x table.sort(y) end, t) print(t[1], t[2], t[3])` printing
+exactly `1`, `2`, `3` tab-separated, with `SELFTEST=pcallalias`
+inverting it (to the unsorted `3`, `2`, `1`) to `FAIL`/`EXIT:1` at
+the new phase, phases V–BA green in the same run.
+(`require`/`dofile` and the `os.run` family stay
+`blocked(fs-loadfile)`; slice 41/42's
 `blocked(libvalues: alias-mutation)` stays recorded open, with
 slices 34/35/36's term blocks, slice 37's
 `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
@@ -5625,7 +5857,30 @@ slice 33's coroutine blocks, slice 32's
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.42, 296,857 B, sha256 `f22e82382c7c32ee8b8bf14068f7510a2c756ed36705aa74d8b0b8b32c7dbe9c`, 186 entries, at the pin
+**Current — 0.2.43, 299,460 B, sha256 `5057b378f7943f2db990dc7fef8508176c036cc08d25bbdcf8d36a3d951d9bf5`, 186 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-44 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `pcallwriteback-probe-0.2.43.md` (the
+per-shape probe with the oracle values; `pcallwriteback-oracle-0.2.43.lua`/`.log`
+beside it, exit 0),
+`red-0.2.43-pcallwriteback.log` (the runtime red run, `455 passed; 4 failed`, `TEST_EXIT:101`),
+`pcallwriteback-0.2.43-green2.log` (the green run, **459 passed**; `green1` read 458 passed + 1 failed on the rebind test's own wrong expectation, corrected in the test shape alone),
+`pcallwriteback-0.2.43-ladder.log` (fmt --check 0 after the scoped-local fmt step, clippy `-D warnings` 0, **459 passed**; the clean rerun overwrote the first ladder log in place, whose `FMT_EXIT:1` and clippy collapsible-if are recorded in Slice 44),
+`pcallwriteback-0.2.43-build.log` (two lock-free builds `cmp`-identical),
+`pcallwriteback-0.2.43-check-fits.log` (`check` 0 and `fits` 0, `--build` naming the full pin sha),
+`pcallwriteback-0.2.43-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.43`; the forwarded launcher attempt's
+exit 127 is in `pcallwriteback-0.2.43-launcher-build-fwd.log`, and the
+forwarded e2e step's logged failure is in `pcallwriteback-0.2.43-e2e-fwd.log`),
+`pcallwriteback-0.2.43-verify-package.log` (the fresh verify run, exit 0),
+and `e2e-default.log` (phases A–BA, G;
+phase BA printing exactly `1`, `2`, `3` tab-separated (the closure candidate), `true` then sorted for the direct-builtin and parameter-alias sorts, `false`, `x`, `9`, `1`, `2` for the parameter partial mutation, sorted for the nested parameter chain, `nil`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK/AL/AM/AN/AO/AP/AQ/AR/AS/AT/AU/AV/AW/AX/AY/AZ green earlier in the same run) /
+`e2e-selftest-pcallwriteback.log` (`FAIL` + `EXIT:1` at phase BA, expected
+the unsorted `3`, `2`, `1`, got `1`, `2`, `3`) — the same selftest log is copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.43; `check-e2e-logs.py computercraft --strict` counts both copies (80 logs).
+
+**Previous — 0.2.42, 296,857 B, sha256 `f22e82382c7c32ee8b8bf14068f7510a2c756ed36705aa74d8b0b8b32c7dbe9c`, 186 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-43 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `goto-probe-0.2.42.md` (the
 per-shape probe with the oracle values; `goto-oracle-0.2.42.lua`/`.log` and

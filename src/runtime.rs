@@ -4677,6 +4677,18 @@ impl Machine<'_> {
         match expression {
             Expr::Call { callee, args } => {
                 let arguments = self.evaluate_list(args)?;
+                // Slice 44: a `pcall` whose callee value is a table
+                // builtin or a function, with the mutated table passed
+                // as a plain-name argument, writes the mutation back to
+                // that name (the slice-28 statement-form rule carried
+                // through the protected call). A program-defined `pcall`
+                // shadows the builtin and keeps the plain door.
+                if callee == "pcall"
+                    && self.resolved_callee("pcall").is_none()
+                    && let Some(answered) = self.pcall_writeback(&arguments, args)?
+                {
+                    return Ok(answered);
+                }
                 // Slice 28 write-back, generalising slice 26's below: when
                 // the callee resolves directly to a minted table builtin
                 // (a `table.*` name with no program-defined root, or a
@@ -4918,12 +4930,12 @@ impl Machine<'_> {
             | BuiltinFunction::TableUnpack
             | BuiltinFunction::TableMove
             | BuiltinFunction::TableSort => {
-                // Through this door (a value call, `pcall`, …) there is no
-                // target argument expression to write a mutation back to,
-                // so the internal write-back is dropped, exactly as
-                // slice 26's `setmetatable` through `pcall` keeps copy
-                // semantics. Direct calls are intercepted in `call_multi`
-                // before they reach here and keep their write-back.
+                // Through this door (a value call, a metamethod, …) there
+                // is no target argument expression to write a mutation
+                // back to, so the internal write-back is dropped.
+                // Direct calls are intercepted in `call_multi` before
+                // they reach here and keep their write-back, as does a
+                // `pcall` of a table builtin since slice 44.
                 Ok(self.table_builtin_multi(builtin, arguments)?.0)
             }
             BuiltinFunction::MathFloor
@@ -8585,6 +8597,105 @@ impl Machine<'_> {
                 aborted @ Abort::Suspend { .. } | aborted @ Abort::Halt | aborted @ Abort::Yield(_),
             ) => Err(aborted),
         }
+    }
+
+    /// Slice 44: the write-back twin of [`Self::pcall`], for the two
+    /// callee shapes whose mutation has a plain-name home in the `pcall`
+    /// argument list. `None` falls through to the plain door.
+    ///
+    /// A minted table builtin (`pcall(table.sort, t)`, or a stored
+    /// `table.sort` value) answers its internal write-back tuple at
+    /// builtin-argument index `i`; the pcall argument one slot later is
+    /// that same table's expression, and a plain name there takes the
+    /// mutated copy back, exactly as the statement form does. A function
+    /// callee with a plain-name table first argument rides slice 32's
+    /// first-parameter adoption bridge: the protected call's first
+    /// parameter is recorded at its exit (the outermost call finishes
+    /// last, so nested pcalls compose), and a differing table is adopted
+    /// back to the name — on an error answer too, because a mutation
+    /// made before the error persists upstream. A suspension is never
+    /// adopted: it propagates for deterministic replay, which re-derives
+    /// the call and adopts exactly once. Any other argument shape (a
+    /// non-name table expression, a `__call` table, a wrapped thread)
+    /// keeps copy semantics — see the probe in `notes.md` for the
+    /// shapes left `blocked(pcall-table-writeback: …)`.
+    fn pcall_writeback(
+        &mut self,
+        arguments: &[Value],
+        expressions: &[Expr],
+    ) -> FlowResult<Option<Vec<Value>>> {
+        let Some(callee) = arguments.first() else {
+            return Ok(None);
+        };
+        if let Value::Builtin(builtin) = callee
+            && is_table_builtin(*builtin)
+        {
+            let builtin = *builtin;
+            self.tick()?;
+            return match self.table_builtin_multi(builtin, arguments.get(1..).unwrap_or(&[])) {
+                Ok((answered, writeback)) => {
+                    if let Some((index, value)) = writeback
+                        && let Some(Expr::Name(name)) = expressions.get(index + 1)
+                    {
+                        self.assign(name, value);
+                    }
+                    let mut out = vec![Value::Bool(true)];
+                    out.extend(answered);
+                    Ok(Some(out))
+                }
+                Err(Abort::Error(error)) => Ok(Some(vec![
+                    Value::Bool(false),
+                    Value::Str(error.message().to_owned()),
+                ])),
+                Err(
+                    aborted @ Abort::Suspend { .. }
+                    | aborted @ Abort::Halt
+                    | aborted @ Abort::Yield(_),
+                ) => Err(aborted),
+            };
+        }
+        if let Value::Function(function) = callee
+            && let Some(Expr::Name(name)) = expressions.get(1)
+            && matches!(arguments.get(1), Some(Value::Table(_)))
+        {
+            let function = (**function).clone();
+            let name = name.clone();
+            let original = arguments[1].clone();
+            let was_capturing = self.capture_first_param;
+            self.capture_first_param = true;
+            self.captured_first_param = None;
+            let called = self.call_function(&function, arguments.get(1..).unwrap_or(&[]));
+            self.capture_first_param = was_capturing;
+            let adopted = self.captured_first_param.take();
+            let adopt = |machine: &mut Self| {
+                if let Some(Value::Table(table)) = adopted
+                    && Value::Table(table.clone()) != original
+                {
+                    machine.assign(&name, Value::Table(table));
+                }
+            };
+            return match called {
+                Ok(values) => {
+                    adopt(self);
+                    let mut out = vec![Value::Bool(true)];
+                    out.extend(values);
+                    Ok(Some(out))
+                }
+                Err(Abort::Error(error)) => {
+                    adopt(self);
+                    Ok(Some(vec![
+                        Value::Bool(false),
+                        Value::Str(error.message().to_owned()),
+                    ]))
+                }
+                Err(
+                    aborted @ Abort::Suspend { .. }
+                    | aborted @ Abort::Halt
+                    | aborted @ Abort::Yield(_),
+                ) => Err(aborted),
+            };
+        }
+        Ok(None)
     }
 
     // ---------------------------------------------------------- coroutines
@@ -14885,11 +14996,12 @@ mod tests {
             out("local u = {t = {3, 1, 2}} table.sort(u.t) print(u.t[1], u.t[2])"),
             ["3\t1"]
         );
-        // Through pcall there is no target expression, so a mutating value
-        // call's mutation is lost (blocked(pcall-table-writeback), pinned).
+        // Through pcall the slice-44 intercept writes the mutation back
+        // to the plain-name argument (see
+        // `pcall_table_writeback_direct_and_stored_builtin`).
         assert_eq!(
             out("local t = {3, 1, 2} local ok = pcall(table.sort, t) print(ok, t[1], t[2], t[3])"),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
         // Wrapped in a closure the write-back lands, as the notes direct.
         assert_eq!(
@@ -14898,6 +15010,180 @@ mod tests {
             ),
             ["true\t1\t2\t3"]
         );
+    }
+
+    #[test]
+    fn pcall_table_writeback_direct_and_stored_builtin() {
+        // Slice 44: `pcall(table.sort, t)` writes the mutated copy back to
+        // the plain-name argument, exactly as the statement form does.
+        assert_eq!(
+            out("local t = {3, 1, 2} local ok = pcall(table.sort, t) print(ok, t[1], t[2], t[3])"),
+            ["true\t1\t2\t3"]
+        );
+        // A stored builtin value through pcall takes the same door.
+        assert_eq!(
+            out(
+                "local s = table.sort local t = {3, 1, 2} local ok = pcall(s, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The other mutating builtins write back too (insert here).
+        assert_eq!(
+            out("local t = {1, 2} local ok = pcall(table.insert, t, 9) print(ok, #t, t[3])"),
+            ["true\t3\t9"]
+        );
+        // A comparator error stays atomic through pcall: the clone is
+        // discarded and the caller's table is unchanged (slice 28).
+        assert_eq!(
+            out(
+                r#"local t = {3, 1, 2} local ok, e = pcall(table.sort, t, function(a, b) error("cmp") end) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tcmp\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_param_alias_and_partial_mutation() {
+        // Slice 44: a protected function sorting its first parameter
+        // writes the mutated table back to a plain-name argument.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) table.sort(x) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A mutation made before the error persists through the catch,
+        // the oracle's reading for a shared table.
+        assert_eq!(
+            out(
+                r#"local t = {3, 1, 2} local ok, e = pcall(function(x) x[1] = 9 error("x") end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tx\t9\t1\t2"]
+        );
+        // The closure-capture twin already landed before this slice
+        // (shared frame): pinned here beside its param form.
+        assert_eq!(
+            out(
+                r#"local t = {3, 1, 2} local ok, e = pcall(function() t[1] = 9 error("x") end) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tx\t9\t1\t2"]
+        );
+        // Deviation (recorded): the adoption bridge cannot tell a
+        // mutation from a wholesale first-parameter rebind, so the
+        // rebind adopts too (the caller's table becomes {9}); upstream
+        // leaves the caller's table alone.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) x = {9} end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t9\tnil\tnil"]
+        );
+        // Blocked parts, pinned: an intermediate local is a second copy,
+        // and a helper's parameter is not the dispatched function's.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local y = x table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function g(y) table.sort(y) end local t = {3, 1, 2} local ok = pcall(function(x) g(x) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_nested() {
+        // The closure twin lands on the shared frame already.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function() local inner = pcall(function() table.sort(t) end) return inner end) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Bridges compose: inner adoption writes the outer parameter,
+        // outer adoption writes the caller's plain name.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local inner = pcall(function(y) table.sort(y) end, x) return inner end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Inner partial mutation then error: the inner catch adopts,
+        // the outer call goes on with the mutated table (oracle 4c).
+        assert_eq!(
+            out(
+                r#"local t = {3, 1, 2} local ok, e = pcall(function(x) local inner, msg = pcall(function(y) y[1] = 9 error("inner") end, x) return inner, msg end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["true\tfalse\t9\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_suspension_replays() {
+        // A suspending comparator inside a closure sort through pcall:
+        // the pass suspends uncatchably, replay re-derives one sort.
+        let closure_program = "local seen = false local t = {3, 1, 2} local ok = pcall(function() table.sort(t, function(a, b) if not seen then seen = true local e, c = os.pullEvent('modem_message') end return a < b end) end) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(closure_program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(closure_program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+
+        // A suspension before a parameter sort: no adoption on the
+        // suspended pass, exactly one adoption after replay.
+        let param_program = "local t = {3, 1, 2} local ok = pcall(function(x) local e, c = os.pullEvent('modem_message') table.sort(x) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(param_program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(param_program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+
+        // The direct builtin door with a suspending comparator.
+        let direct_program = "local seen = false local t = {3, 1, 2} local ok = pcall(table.sort, t, function(a, b) if not seen then seen = true local e, c = os.pullEvent('modem_message') end return a < b end) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(direct_program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(direct_program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
     }
 
     #[test]

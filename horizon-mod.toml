@@ -227,8 +227,18 @@ name = "CC: Tweaked"
 # are minted as syntax errors: no visible label (undefined, into a nested
 # or sibling block, or across a function boundary), a duplicate visible
 # label, and a goto that jumps into the scope of a local.
+# 0.2.43 is table mutation through pcall, probe first: a mutating
+# table-library call inside a protected call writes back to a plain-name
+# table argument — `pcall(table.sort, t)` and a stored builtin value
+# through pcall answer the slice-28 statement-form write-back, a
+# protected function sorting its first parameter adopts the mutated
+# table back (including a mutation made before an error, which persists
+# through the catch), nested pcalls compose, and a suspension inside the
+# protected mutation replays the write-back exactly once. A mutation
+# through an intermediate local or a helper's parameter stays
+# blocked(pcall-table-writeback: intermediate-local / helper-param).
 # The registry entry, the file name and the release must agree.
-version = "0.2.42"
+version = "0.2.43"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -508,6 +518,18 @@ leaves nested blocks and loops (and `repeat` without evaluating its
 pass, so a suspension replays the same jump. A goto with no visible
 label, a duplicate label, and a goto jumping into a local's scope are
 syntax errors, as upstream refuses them.
+At 0.2.43 a mutation made through pcall writes back: the subset's
+pcall now carries the slice-28 statement-form rule through the
+protected call, so `local t = {3, 1, 2} pcall(function() table.sort(t)
+end) print(t[1], t[2], t[3])` prints exactly 1, 2, 3 tab-separated,
+`pcall(table.sort, t)` and a protected function sorting its first
+parameter write the mutated table back to the plain-name argument as
+well, a mutation made before an error inside the protected call
+persists through the catch, nested pcalls compose, and a suspension
+inside the protected mutation replays the write-back exactly once.
+A mutation through an intermediate local or a helper's parameter
+stays blocked(pcall-table-writeback: intermediate-local /
+helper-param).
 Complete CCPL source inside the
 package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
