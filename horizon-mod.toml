@@ -185,8 +185,19 @@ name = "CC: Tweaked"
 # oracle's lpattern.c quirk), and gsub's string, table and function
 # replacements under the byte budget. Positions count chars like slice
 # 27's sub/byte; the matcher stops at a step cap Lua does not have.
+# 0.2.38 is method-call colon syntax, probe first: `s:match(pat)` and
+# friends desugar onto the computed-call door — the base is evaluated
+# once, the method is read through the same index door a dotted read
+# takes (string library, table fields, __index in both forms) and the
+# base is passed as the first argument, including chained calls,
+# call-result receivers, last-slot multi-return expansion, statement
+# form, table-builtin write-back (`lst:sort()`) and method definitions
+# (`function t:m() ... end` with its implicit self). Bare-library
+# receivers stay blocked(colon-call: library-receiver) (the bare names
+# have no value in this subset) and parenthesis-free call arguments stay
+# blocked(colon-call: bare-args), as for plain calls.
 # The registry entry, the file name and the release must agree.
-version = "0.2.37"
+version = "0.2.38"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -433,8 +444,14 @@ templates (percent-zero and percent-one through percent-nine), table
 lookups and function answers under the byte budget — over character
 classes, sets, quantifiers, anchors, back-references, balanced matches
 and frontiers, with Lua's malformed-pattern errors. Positions count
-chars like the rest of the string library. Complete CCPL source
-inside the package."""
+chars like the rest of the string library. At 0.2.38 the subset has
+method-call colon syntax: `s:match(pat)`, `str:gsub(pat, repl)` and
+table methods call with the receiver as the first argument (evaluated
+once), through the string library, table fields and __index alike,
+with last-slot expansion, statement form and method definitions
+(`function t:m() ... end`); a bare library receiver and
+parenthesis-free arguments stay blocked by symbol. Complete CCPL
+source inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as
 # LICENSE; LICENSE-NOTICE.md records where every notice was read. Copyleft-style, rank 1:

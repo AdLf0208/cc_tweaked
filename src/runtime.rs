@@ -1275,6 +1275,18 @@ enum Expr {
         callee: Box<Expr>,
         args: Vec<Expr>,
     },
+    /// A method call (`s:match("%d+")`, `t:m(x)`): syntactic sugar for
+    /// reading field `name` from the base and calling it with the base
+    /// itself as the first argument (Lua 5.2 §3.4.10). The base is
+    /// evaluated exactly once, at call time (see `call_multi`); a textual
+    /// desugar onto `CallValue` would evaluate a side-effecting base
+    /// twice. Arguments without parentheses (`s:match "%d+"`) are not in
+    /// this subset, as for plain calls.
+    MethodCall {
+        base: Box<Expr>,
+        name: String,
+        args: Vec<Expr>,
+    },
     /// A function value: `function(params) body end`. Evaluating it captures
     /// the defining scope chain (see [`LuaFunction`]).
     Function {
@@ -1616,8 +1628,8 @@ impl Parser {
         }
         if self.eat_keyword(Keyword::Function) {
             // `function name(...) … end` and `function t.f(...) … end` are an
-            // assignment of a function value; a colon (method) definition is not
-            // in the subset.
+            // assignment of a function value; `function t.f:m(...) … end` is
+            // the method form handled just below.
             let mut target = Expr::Name(self.name()?);
             while self.eat(Symbol::Dot) {
                 let field = self.name()?;
@@ -1626,10 +1638,26 @@ impl Parser {
                     key: Box::new(Expr::Str(field)),
                 };
             }
-            if self.check(Symbol::Colon) {
-                return Err(self.error("method definitions are not in this port's Lua subset"));
+            // A colon suffix (`function t:m() … end`) names the method
+            // field on the dotted base and inserts `self` as the first
+            // parameter, Lua's sugar for `t.m = function(self, …) … end`.
+            let method = if self.eat(Symbol::Colon) {
+                Some(self.name()?)
+            } else {
+                None
+            };
+            if let Some(field) = &method {
+                target = Expr::Index {
+                    base: Box::new(target),
+                    key: Box::new(Expr::Str(field.clone())),
+                };
             }
-            let value = self.function_tail()?;
+            let mut value = self.function_tail()?;
+            if method.is_some()
+                && let Expr::Function { params, .. } = &mut value
+            {
+                params.insert(0, "self".to_owned());
+            }
             return Ok(Stmt::Assign {
                 targets: vec![target],
                 values: vec![value],
@@ -1664,7 +1692,10 @@ impl Parser {
         }
         if targets.len() == 1 {
             let target = targets.into_iter().next().expect("exactly one target");
-            if matches!(target, Expr::Call { .. } | Expr::CallValue { .. }) {
+            if matches!(
+                target,
+                Expr::Call { .. } | Expr::CallValue { .. } | Expr::MethodCall { .. }
+            ) {
                 return Ok(Stmt::Call(target));
             }
         }
@@ -1800,6 +1831,20 @@ impl Parser {
                 let args = self.call_arguments()?;
                 base = Expr::CallValue {
                     callee: Box::new(base),
+                    args,
+                };
+            } else if self.eat(Symbol::Colon) {
+                // The method-call suffix (`s:match(pat)`): a name after
+                // the colon, then parenthesised arguments like every
+                // call in this subset. The loop then continues, so
+                // chained calls and suffixes after the call bind exactly
+                // as upstream reads them.
+                let name = self.name()?;
+                self.expect(Symbol::LParen)?;
+                let args = self.call_arguments()?;
+                base = Expr::MethodCall {
+                    base: Box::new(base),
+                    name,
                     args,
                 };
             } else {
@@ -3758,7 +3803,12 @@ impl Machine<'_> {
                 resolved.extend(self.vararg_values()?);
                 continue;
             }
-            if last && matches!(expression, Expr::Call { .. } | Expr::CallValue { .. }) {
+            if last
+                && matches!(
+                    expression,
+                    Expr::Call { .. } | Expr::CallValue { .. } | Expr::MethodCall { .. }
+                )
+            {
                 resolved.extend(self.call_multi(expression)?);
                 continue;
             }
@@ -3926,6 +3976,41 @@ impl Machine<'_> {
                     return Ok(answered);
                 }
                 self.call_value_multi(callee_value, &arguments)
+            }
+            Expr::MethodCall { base, name, args } => {
+                // Lua's sugar, evaluated honestly: the base is evaluated
+                // once, the method is read from it through the ordinary
+                // index door (the string library, table fields, `__index`
+                // in both forms), the argument list is evaluated, and
+                // the base value becomes the first argument. A bare
+                // library name (`string:upper(...)`) has no value here
+                // (slice 27), so it refuses in `index_value` exactly as
+                // a nil receiver does: blocked(colon-call:
+                // library-receiver).
+                let base_value = self.evaluate(base)?;
+                let method = self.index_value(base_value.clone(), &Value::Str(name.clone()))?;
+                let mut arguments = Vec::with_capacity(args.len() + 1);
+                arguments.push(base_value);
+                arguments.extend(self.evaluate_list(args)?);
+                // The table-builtin write-back twin of the computed
+                // callee above: a minted table builtin called by colon
+                // (`lst:sort()`) mutates the receiver, which is argument
+                // 0 here; a plain-name receiver takes the mutated copy
+                // back exactly as `table.sort(lst)` does.
+                if let Value::Builtin(builtin) = &method
+                    && is_table_builtin(*builtin)
+                {
+                    let builtin = *builtin;
+                    self.tick()?;
+                    let (answered, writeback) = self.table_builtin_multi(builtin, &arguments)?;
+                    if let Some((0, value)) = writeback
+                        && let Expr::Name(receiver) = &**base
+                    {
+                        self.assign(receiver, value);
+                    }
+                    return Ok(answered);
+                }
+                self.call_value_multi(method, &arguments)
             }
             Expr::Vararg => self.vararg_values(),
             other => Ok(vec![self.evaluate(other)?]),
@@ -8329,7 +8414,10 @@ impl Machine<'_> {
                         && let TableField::Positional(expression) = field
                         && matches!(
                             expression,
-                            Expr::Call { .. } | Expr::CallValue { .. } | Expr::Vararg
+                            Expr::Call { .. }
+                                | Expr::CallValue { .. }
+                                | Expr::MethodCall { .. }
+                                | Expr::Vararg
                         )
                     {
                         for value in self.call_multi(expression)? {
@@ -8479,7 +8567,7 @@ impl Machine<'_> {
                     .next()
                     .unwrap_or(Value::Nil))
             }
-            Expr::CallValue { .. } => {
+            Expr::CallValue { .. } | Expr::MethodCall { .. } => {
                 // A single-value context (an operand, an index, a non-last
                 // explist slot): the call's values truncate to the first,
                 // or `nil` when it returns none.
@@ -12554,6 +12642,189 @@ mod tests {
         let (outcome, lines) = events_run(program, &events);
         assert_eq!(outcome, Outcome::Done);
         assert_eq!(lines, ["HI\tel\t65536"]);
+    }
+
+    // ------------------------------------------------------------- colon calls
+
+    #[test]
+    fn colon_call_on_strings_is_the_pinned_first_element() {
+        // The brief's pinned element, verbatim shape.
+        assert_eq!(out(r#"local s = "hello 42" print(s:match("%d+"))"#), ["42"]);
+        assert_eq!(out(r#"local s = "hello" print(s:upper())"#), ["HELLO"]);
+        // Parenthesised and bare literal receivers (the bare form is the
+        // subset's postfix superset, as for `.`/`[`/`(`, see the probe).
+        assert_eq!(
+            out(r#"print(("hello"):upper(), "hi":upper())"#),
+            ["HELLO\tHI"]
+        );
+        // Chained colon calls: each result is the next receiver.
+        assert_eq!(
+            out(r#"local s = "hello 42" print(s:upper():lower(), s:match("%d+"):len())"#),
+            ["hello 42\t2"]
+        );
+        // The ROM shape: gmatch called by colon drives a generic for.
+        assert_eq!(
+            out(r#"local s = "a1 b22" for w in s:gmatch("%a%d*") do print(w) end"#),
+            ["a1", "b22"]
+        );
+    }
+
+    #[test]
+    fn colon_call_on_tables_chains_and_metamethods() {
+        // A table method receives the table itself first.
+        assert_eq!(
+            out(
+                r#"local t = {tag = "T", m = function(self, x) return self.tag .. x end} print(t:m("!"))"#
+            ),
+            ["T!"]
+        );
+        // Index chains: dotted, bracketed, and a string held in a field.
+        assert_eq!(
+            out(
+                r#"local a = {b = {tag = "B", m = function(self) return self.tag end}} local arr = {{tag = "A1", m = function(self) return self.tag end}} local h = {s = "hello 42"} print(a.b:m(), arr[1]:m(), h.s:match("%d+"))"#
+            ),
+            ["B\tA1\t42"]
+        );
+        // A call result is the receiver, evaluated exactly once: a
+        // textual double evaluation would print 1 then 2 here.
+        assert_eq!(
+            out(
+                r#"local calls = 0 local function maker() calls = calls + 1 return {n = calls, m = function(self) return self.n end} end print(maker():m(), calls)"#
+            ),
+            ["1\t1"]
+        );
+        // Methods answered through __index, in both forms.
+        assert_eq!(
+            out(
+                r#"local base = {m = function(self) return "via:" .. self.tag end} local p = setmetatable({tag = "P"}, {__index = base}) print(p:m()) local q = setmetatable({tag = "Q"}, {__index = function(_, k) if k == "m" then return function(s2) return "fn:" .. s2.tag end end end}) print(q:m())"#
+            ),
+            ["via:P", "fn:Q"]
+        );
+        // A callable table as the method value keeps __call semantics,
+        // with the receiver passed through as its first argument.
+        assert_eq!(
+            out(
+                r#"local t = {tag = "C", m = setmetatable({}, {__call = function(_, who) return who.tag end})} print(t:m())"#
+            ),
+            ["C"]
+        );
+    }
+
+    #[test]
+    fn colon_call_precedence_and_expansion() {
+        // The suffix binds inside the operand: unary/binary see the
+        // call's result, and further suffixes continue the chain.
+        assert_eq!(
+            out(
+                r#"local s = "hello 42" local t = {n = function(self) return 5 end, m = function(self) return {10, 20} end} print("x" .. s:upper(), #s:upper(), s:match("%d+") == "42", -t:n(), 1 + t:n(), t:m()[2])"#
+            ),
+            ["xHELLO 42\t8\ttrue\t-5\t6\t20"]
+        );
+        // Last-slot expansion like every call: assignment, print, and a
+        // table constructor's last field; non-last slots truncate.
+        assert_eq!(
+            out(
+                r#"local tp = {pair = function(self) return 1, 2 end} local x, y = tp:pair() print(x, y) print(tp:pair()) print(tp:pair(), 9) local t = {tp:pair()} print(#t, t[1], t[2])"#
+            ),
+            ["1\t2", "1\t2", "1\t9", "2\t1\t2"]
+        );
+        // Statement form: the returns are discarded, the call still runs.
+        assert_eq!(
+            out(
+                r#"local cnt = 0 local ts = {m = function(self) cnt = cnt + 1 return 1, 2 end} ts:m() print(cnt)"#
+            ),
+            ["1"]
+        );
+    }
+
+    #[test]
+    fn method_definitions_insert_self() {
+        assert_eq!(
+            out(
+                r#"local def = {tag = "D"} function def:m(x) return self.tag .. x end print(def:m("?")) local outer = {inner = {tag = "I"}} function outer.inner:m() return self.tag end print(outer.inner:m())"#
+            ),
+            ["D?", "I"]
+        );
+        // A vararg method: self is the first parameter, the pack follows.
+        assert_eq!(
+            out(r#"local def = {} function def:v(...) return ... end print(def:v(1, 2))"#),
+            ["1\t2"]
+        );
+    }
+
+    #[test]
+    fn colon_call_errors_and_blocked_shapes() {
+        for (program, needle) in [
+            (
+                r#"local n = nil print(n:m())"#,
+                "attempt to index a nil value",
+            ),
+            (r#"print((42):m())"#, "attempt to index a number value"),
+            (
+                r#"local t = {} print(t:nope())"#,
+                "attempt to call a nil value",
+            ),
+            (r#"print(("x"):nope())"#, "attempt to call a nil value"),
+            // blocked(colon-call: library-receiver): the bare name
+            // `string` has no value in this subset (slice 27), so there
+            // is no receiver to read a method from.
+            (
+                r#"print(string:upper("x"))"#,
+                "attempt to index a nil value",
+            ),
+            (
+                r#"local n = nil function n:m() end"#,
+                "attempt to index a nil value",
+            ),
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Runtime { message, .. } if message.contains(needle)),
+                "unexpected error for {program}: {error}"
+            );
+        }
+        // blocked(colon-call: bare-args): plain calls in this subset take
+        // only parenthesised arguments, and a colon call likewise; a
+        // colon with no call at all is a syntax error too.
+        for program in [
+            r#"local s = "x42" print(s:match "%d+")"#,
+            r#"local s = "x" local f = s:match"#,
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Syntax { .. }),
+                "unexpected error for {program}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn colon_call_table_builtin_writeback_and_replay() {
+        // A minted table builtin stored as a field: colon passes the
+        // receiver as its first argument, and the mutation writes back
+        // to the plain-name receiver like the named call does.
+        assert_eq!(
+            out(
+                r#"local lst = {3, 1, 2} lst.sort = table.sort lst:sort() print(lst[1], lst[2], lst[3])"#
+            ),
+            ["1\t2\t3"]
+        );
+        // A suspension inside a method body replays identically: the
+        // base read and the method call are re-derived on the resumed
+        // pass, never snapshotted.
+        let program = "local t = {x = \"hi\", m = function(self) local e, c = os.pullEvent('modem_message') return self.x .. c end} print(t:m())";
+        let (outcome, lines) = events_run(program, &[]);
+        assert!(matches!(outcome, Outcome::Awaiting { .. }));
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["hi65536"]);
     }
 
     // ------------------------------------------------------------- table library
