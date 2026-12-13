@@ -600,6 +600,8 @@ pub fn run_events_with(
         rng_state: RANDOM_DEFAULT_SEED,
         capture_first_param: false,
         captured_first_param: None,
+        pcall_tracks: Vec::new(),
+        pending_param_tracks: None,
         coroutine_stack: Vec::new(),
         next_thread_id: 1,
         redirect: RedirectTarget::Native,
@@ -3993,6 +3995,20 @@ fn is_term_builtin(builtin: BuiltinFunction) -> bool {
     )
 }
 
+/// Slice 45: one armed `pcall` write-back track. While a protected
+/// call runs, the slots holding copies of the caller's plain-name
+/// table are registered here by `(frame, name)` identity; every
+/// assignment to a registered slot is a mutation event whose value
+/// becomes `snapshot` and synchronises every registered slot (the
+/// owned-copy stand-in for the one shared table). A plain-name
+/// rebind to a non-tracked value untracks the slot (the snapshot of
+/// earlier mutations survives). Transient like `vararg_stack`: a
+/// suspension abandons the pass and replay re-derives the track.
+struct PcallTrack {
+    slots: Vec<(Frame, String)>,
+    snapshot: Option<Value>,
+}
+
 struct Machine<'a> {
     terminal: &'a mut Terminal,
     world: &'a mut dyn World,
@@ -4037,6 +4053,19 @@ struct Machine<'a> {
     /// `capture_first_param` was set. Nested calls finish first, so when
     /// the dispatched metamethod returns this holds *its* parameter.
     captured_first_param: Option<Value>,
+    /// Slice 45: the live `pcall` write-back tracks, innermost last
+    /// (stack discipline: nested pcalls push and pop their own).
+    /// Transient to one pass like `captured_first_param`.
+    pcall_tracks: Vec<PcallTrack>,
+    /// Slice 45: the tracked (parameter index, track index) pairs for
+    /// the very next `call_function` entry, set by the call doors
+    /// that know their argument expressions and consumed at that
+    /// entry. `Some` (even empty) suppresses the content-match
+    /// fallback at that entry; `None` means no door set it, so the
+    /// fallback registers a parameter whose table equals a live
+    /// tracked slot's current value (metamethod, coroutine and
+    /// iterator entries, where no argument expression exists).
+    pending_param_tracks: Option<Vec<(usize, usize)>>,
     /// Where `print` and the `term.*` builtins write (slice 36):
     /// transient to one pass, starting native; `term.redirect` swaps it
     /// and replay re-derives the swap from the chunk text.
@@ -4747,7 +4776,14 @@ impl Machine<'_> {
                     self.assign(callee, updated);
                     return Ok(answered);
                 }
-                let answered = self.call_named_multi(callee, &arguments)?;
+                // Slice 45: hand the tracked-slot registrations for
+                // the plain-name arguments to the callee's entry
+                // (cleared again if a builtin door never enters a
+                // Lua function).
+                self.pending_param_tracks = Some(self.pending_tracks_for_args(args));
+                let called = self.call_named_multi(callee, &arguments);
+                self.pending_param_tracks = None;
+                let answered = called?;
                 // Slice 26 write-back: tables are values here, so the
                 // `setmetatable` builtin attaches to a copy and answers it;
                 // the statement form `setmetatable(t, mt)` discards that
@@ -4819,7 +4855,12 @@ impl Machine<'_> {
                     }
                     return Ok(answered);
                 }
-                self.call_value_multi(callee_value, &arguments)
+                // Slice 45: the computed-callee twin of the named
+                // door's pending registrations.
+                self.pending_param_tracks = Some(self.pending_tracks_for_args(args));
+                let called = self.call_value_multi(callee_value, &arguments);
+                self.pending_param_tracks = None;
+                called
             }
             Expr::MethodCall { base, name, args } => {
                 // Lua's sugar, evaluated honestly: the base is evaluated
@@ -4854,7 +4895,26 @@ impl Machine<'_> {
                     }
                     return Ok(answered);
                 }
-                self.call_value_multi(method, &arguments)
+                // Slice 45: the receiver is argument 0, the written
+                // arguments follow: register each plain name bound
+                // to a tracked slot at its shifted index.
+                {
+                    let mut pending = Vec::new();
+                    if let Expr::Name(receiver) = &**base
+                        && let Some(frame) = self.slot_frame(receiver)
+                    {
+                        for track in self.tracks_of_slot(&frame, receiver) {
+                            pending.push((0, track));
+                        }
+                    }
+                    for (index, track) in self.pending_tracks_for_args(args) {
+                        pending.push((index + 1, track));
+                    }
+                    self.pending_param_tracks = Some(pending);
+                }
+                let called = self.call_value_multi(method, &arguments);
+                self.pending_param_tracks = None;
+                called
             }
             Expr::Vararg => self.vararg_values(),
             other => Ok(vec![self.evaluate(other)?]),
@@ -7085,10 +7145,39 @@ impl Machine<'_> {
         match statement {
             Stmt::Local { names, values } => {
                 let resolved = self.evaluate_list(values)?;
+                // Slice 45: a local initialised from a plain name
+                // bound to a tracked slot joins its tracks. The
+                // source slots are read before any insert, as Lua
+                // brings the new locals into scope only after the
+                // whole explist.
+                let sources: Vec<Option<(Frame, String)>> = if self.pcall_tracks.is_empty() {
+                    vec![None; names.len()]
+                } else {
+                    names
+                        .iter()
+                        .enumerate()
+                        .map(|(index, _)| match values.get(index) {
+                            Some(Expr::Name(src)) => {
+                                self.slot_frame(src).map(|frame| (frame, src.clone()))
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                };
                 for (index, name) in names.iter().enumerate() {
                     let value = resolved.get(index).cloned().unwrap_or(Value::Nil);
                     if let Some(scope) = self.scopes.last() {
                         scope.borrow_mut().insert(name.clone(), value);
+                    }
+                }
+                if let Some(scope) = self.scopes.last().cloned() {
+                    for (index, name) in names.iter().enumerate() {
+                        if let Some((src_frame, src_name)) = &sources[index] {
+                            let tracks = self.tracks_of_slot(src_frame, src_name);
+                            if !tracks.is_empty() {
+                                self.register_slot_in_tracks(scope.clone(), name, &tracks);
+                            }
+                        }
                     }
                 }
             }
@@ -7119,6 +7208,29 @@ impl Machine<'_> {
                 let resolved = self.evaluate_list(values)?;
                 for (index, target) in targets.iter().enumerate() {
                     let value = resolved.get(index).cloned().unwrap_or(Value::Nil);
+                    // Slice 45: a plain-name target rebinds its slot.
+                    // From a tracked name it joins the tracks; from
+                    // anything else it leaves them (its snapshot of
+                    // earlier mutations survives in the track).
+                    if !self.pcall_tracks.is_empty()
+                        && let Expr::Name(name) = target
+                        && let Some(frame) = self
+                            .slot_frame(name)
+                            .or_else(|| self.scopes.first().cloned())
+                    {
+                        let rhs_tracks = match values.get(index) {
+                            Some(Expr::Name(src)) => self
+                                .slot_frame(src)
+                                .map(|src_frame| self.tracks_of_slot(&src_frame, src))
+                                .unwrap_or_default(),
+                            _ => Vec::new(),
+                        };
+                        if rhs_tracks.is_empty() {
+                            self.untrack_slot(&frame, name);
+                        } else {
+                            self.register_slot_in_tracks(frame, name, &rhs_tracks);
+                        }
+                    }
                     self.assign_target(target, value)?;
                 }
             }
@@ -7411,15 +7523,23 @@ impl Machine<'_> {
             slot.clone()
         };
         self.set_index_value(&mut root_value, &keys, value)?;
-        let mut scope = frame.borrow_mut();
-        let Some(slot) = scope.get_mut(&root) else {
-            return Err(LuaError::runtime(
-                self.line,
-                format!("attempt to index a nil value (global '{root}')"),
-            )
-            .into());
-        };
-        *slot = root_value;
+        // Slice 45: remember the written root for the track hook
+        // below before it moves into the slot.
+        let tracked_root = (!self.pcall_tracks.is_empty()).then(|| root_value.clone());
+        {
+            let mut scope = frame.borrow_mut();
+            let Some(slot) = scope.get_mut(&root) else {
+                return Err(LuaError::runtime(
+                    self.line,
+                    format!("attempt to index a nil value (global '{root}')"),
+                )
+                .into());
+            };
+            *slot = root_value;
+        }
+        if let Some(tracked_root) = tracked_root {
+            self.note_tracked_assign(&frame, &root, &tracked_root);
+        }
         Ok(())
     }
 
@@ -7531,16 +7651,107 @@ impl Machine<'_> {
         }
     }
 
-    fn assign(&mut self, name: &str, value: Value) {
-        for scope in self.scopes.iter().rev() {
-            let mut frame = scope.borrow_mut();
-            if let Some(slot) = frame.get_mut(name) {
-                *slot = value;
-                return;
+    /// The frame holding `name` in the nearest scope, if any: the
+    /// slice-45 slot identity for a plain name.
+    fn slot_frame(&self, name: &str) -> Option<Frame> {
+        self.scopes
+            .iter()
+            .rev()
+            .find(|scope| scope.borrow().contains_key(name))
+            .cloned()
+    }
+
+    /// The indices of the live tracks holding `(frame, name)`.
+    fn tracks_of_slot(&self, frame: &Frame, name: &str) -> Vec<usize> {
+        self.pcall_tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| {
+                track.slots.iter().any(|(slot_frame, slot_name)| {
+                    Rc::ptr_eq(slot_frame, frame) && slot_name == name
+                })
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Registers `(frame, name)` in each named track (slice 45).
+    fn register_slot_in_tracks(&mut self, frame: Frame, name: &str, tracks: &[usize]) {
+        for &index in tracks {
+            if let Some(track) = self.pcall_tracks.get_mut(index)
+                && !track.slots.iter().any(|(slot_frame, slot_name)| {
+                    Rc::ptr_eq(slot_frame, &frame) && slot_name == name
+                })
+            {
+                track.slots.push((frame.clone(), name.to_owned()));
             }
         }
-        if let Some(globals) = self.scopes.first() {
-            globals.borrow_mut().insert(name.to_owned(), value);
+    }
+
+    /// Removes `(frame, name)` from every track (slice 45 rebind):
+    /// the track's snapshot of earlier mutations survives.
+    fn untrack_slot(&mut self, frame: &Frame, name: &str) {
+        for track in &mut self.pcall_tracks {
+            track.slots.retain(|(slot_frame, slot_name)| {
+                !(Rc::ptr_eq(slot_frame, frame) && slot_name == name)
+            });
+        }
+    }
+
+    /// One mutation event on a tracked slot (slice 45): the value
+    /// becomes the track's snapshot and every tracked slot is
+    /// synchronised to it, so the owned copies read as the one
+    /// shared table they stand for inside the protected call.
+    fn note_tracked_assign(&mut self, frame: &Frame, name: &str, value: &Value) {
+        for track in &mut self.pcall_tracks {
+            if track
+                .slots
+                .iter()
+                .any(|(slot_frame, slot_name)| Rc::ptr_eq(slot_frame, frame) && slot_name == name)
+            {
+                track.snapshot = Some(value.clone());
+                let slots = track.slots.clone();
+                for (slot_frame, slot_name) in slots {
+                    slot_frame.borrow_mut().insert(slot_name, value.clone());
+                }
+            }
+        }
+    }
+
+    /// The slice-45 pending registrations for an argument list: for
+    /// each plain-name argument bound to a tracked slot, one
+    /// `(argument index, track index)` pair per holding track.
+    fn pending_tracks_for_args(&self, args: &[Expr]) -> Vec<(usize, usize)> {
+        let mut pending = Vec::new();
+        if self.pcall_tracks.is_empty() {
+            return pending;
+        }
+        for (index, arg) in args.iter().enumerate() {
+            if let Expr::Name(src) = arg
+                && let Some(frame) = self.slot_frame(src)
+            {
+                for track in self.tracks_of_slot(&frame, src) {
+                    pending.push((index, track));
+                }
+            }
+        }
+        pending
+    }
+
+    fn assign(&mut self, name: &str, value: Value) {
+        let frame = self
+            .slot_frame(name)
+            .or_else(|| self.scopes.first().cloned());
+        if let Some(frame) = frame {
+            let tracked_value = (!self.pcall_tracks.is_empty()).then(|| value.clone());
+            frame.borrow_mut().insert(name.to_owned(), value);
+            // Slice 45: an assignment to a tracked slot is a
+            // mutation event for its track (statement-form table
+            // builtins, rawset/setmetatable doors and plain indexed
+            // roots all land here).
+            if let Some(tracked_value) = tracked_value {
+                self.note_tracked_assign(&frame, name, &tracked_value);
+            }
         }
     }
 
@@ -7611,6 +7822,52 @@ impl Machine<'_> {
             for (index, param) in function.params.iter().enumerate() {
                 let value = arguments.get(index).cloned().unwrap_or(Value::Nil);
                 frame.insert(param.clone(), value);
+            }
+        }
+        // Slice 45: register this call's parameters in the live
+        // pcall tracks. A pending list set by the calling door (or by
+        // `pcall_writeback` for the protected function itself) is
+        // slot-precise; with none set, a parameter whose table
+        // equals a live tracked slot's current value in the caller's
+        // scopes registers by content — the only door left for
+        // metamethod, coroutine and iterator entries, which have no
+        // argument expressions. Computed before the scope swap,
+        // while the caller's scopes are still the live ones.
+        {
+            let pending = self.pending_param_tracks.take();
+            let registrations: Vec<(usize, usize)> = match pending {
+                Some(list) => list,
+                None => {
+                    let mut found = Vec::new();
+                    for (track_index, track) in self.pcall_tracks.iter().enumerate() {
+                        for (param_index, _) in function.params.iter().enumerate() {
+                            let Some(argument) = arguments.get(param_index) else {
+                                continue;
+                            };
+                            if !matches!(argument, Value::Table(_)) {
+                                continue;
+                            }
+                            let live_match = track.slots.iter().any(|(slot_frame, slot_name)| {
+                                self.scopes
+                                    .iter()
+                                    .any(|scope| Rc::ptr_eq(scope, slot_frame))
+                                    && slot_frame.borrow().get(slot_name) == Some(argument)
+                            });
+                            if live_match {
+                                found.push((param_index, track_index));
+                            }
+                        }
+                    }
+                    found
+                }
+            };
+            for (param_index, track_index) in registrations {
+                if matches!(arguments.get(param_index), Some(Value::Table(_)))
+                    && let Some(param) = function.params.get(param_index)
+                {
+                    let param = param.clone();
+                    self.register_slot_in_tracks(params_frame.clone(), &param, &[track_index]);
+                }
             }
         }
         // The vararg pack is the evaluated argument list past the named
@@ -8608,17 +8865,19 @@ impl Machine<'_> {
     /// builtin-argument index `i`; the pcall argument one slot later is
     /// that same table's expression, and a plain name there takes the
     /// mutated copy back, exactly as the statement form does. A function
-    /// callee with a plain-name table first argument rides slice 32's
-    /// first-parameter adoption bridge: the protected call's first
-    /// parameter is recorded at its exit (the outermost call finishes
-    /// last, so nested pcalls compose), and a differing table is adopted
-    /// back to the name — on an error answer too, because a mutation
-    /// made before the error persists upstream. A suspension is never
-    /// adopted: it propagates for deterministic replay, which re-derives
-    /// the call and adopts exactly once. Any other argument shape (a
-    /// non-name table expression, a `__call` table, a wrapped thread)
-    /// keeps copy semantics — see the probe in `notes.md` for the
-    /// shapes left `blocked(pcall-table-writeback: …)`.
+    /// callee with a plain-name table first argument rides slice 45's
+    /// tracked-slot registry (see [`PcallTrack`]): mutations through
+    /// the parameter, an intermediate local, a plain-assignment
+    /// alias or a helper's parameter snapshot onto the caller's
+    /// name — on an error answer too, because a mutation made
+    /// before the error persists upstream. Nested pcalls stack
+    /// their tracks, so they compose. A suspension is never
+    /// adopted: it propagates for deterministic replay, which
+    /// re-derives the call and adopts exactly once. Any other
+    /// argument shape (a non-name table expression, a `__call`
+    /// table, a wrapped thread) keeps copy semantics — see the
+    /// probe in `notes.md` for the shapes left
+    /// `blocked(pcall-table-writeback: …)`.
     fn pcall_writeback(
         &mut self,
         arguments: &[Value],
@@ -8661,14 +8920,55 @@ impl Machine<'_> {
             let function = (**function).clone();
             let name = name.clone();
             let original = arguments[1].clone();
+            // Slice 45: arm a tracked-slot registry for this call,
+            // seeded with the caller's plain-name slot. The
+            // protected function's parameters bound to that same
+            // slot (the first, and any repeat of the name) register
+            // precisely through the pending list; intermediate
+            // locals, plain-assignment aliases and helper parameters
+            // join the track inside the call. The slice-32
+            // first-parameter capture stays armed for the
+            // `__newindex` bridge it serves, but adoption here reads
+            // the track's snapshot, so a wholesale parameter rebind
+            // (which untracks its slot) no longer adopts.
+            let origin_frame = self
+                .slot_frame(&name)
+                .or_else(|| self.scopes.first().cloned());
+            let track_index = self.pcall_tracks.len();
+            self.pcall_tracks.push(PcallTrack {
+                slots: origin_frame
+                    .clone()
+                    .map(|frame| vec![(frame, name.clone())])
+                    .unwrap_or_default(),
+                snapshot: None,
+            });
+            let mut pending = vec![(0, track_index)];
+            if let Some(origin_frame) = &origin_frame {
+                for (index, expression) in expressions.iter().enumerate().skip(2) {
+                    if let Expr::Name(arg_name) = expression
+                        && arg_name == &name
+                        && let Some(frame) = self.slot_frame(arg_name)
+                        && Rc::ptr_eq(&frame, origin_frame)
+                    {
+                        pending.push((index - 1, track_index));
+                    }
+                }
+            }
             let was_capturing = self.capture_first_param;
             self.capture_first_param = true;
             self.captured_first_param = None;
+            self.pending_param_tracks = Some(pending);
             let called = self.call_function(&function, arguments.get(1..).unwrap_or(&[]));
+            self.pending_param_tracks = None;
             self.capture_first_param = was_capturing;
-            let adopted = self.captured_first_param.take();
+            let _ = self.captured_first_param.take();
+            let snapshot = if self.pcall_tracks.len() > track_index {
+                self.pcall_tracks.remove(track_index).snapshot
+            } else {
+                None
+            };
             let adopt = |machine: &mut Self| {
-                if let Some(Value::Table(table)) = adopted
+                if let Some(Value::Table(table)) = snapshot.clone()
                     && Value::Table(table.clone()) != original
                 {
                     machine.assign(&name, Value::Table(table));
@@ -15068,29 +15368,29 @@ mod tests {
             ),
             ["false\tx\t9\t1\t2"]
         );
-        // Deviation (recorded): the adoption bridge cannot tell a
-        // mutation from a wholesale first-parameter rebind, so the
-        // rebind adopts too (the caller's table becomes {9}); upstream
-        // leaves the caller's table alone.
+        // Slice 45: a wholesale first-parameter rebind no longer
+        // adopts — the tracked-slot registry untracks on rebind, so
+        // the caller's table keeps the oracle's reading (slice 44's
+        // recorded deviation is fixed).
         assert_eq!(
             out(
                 "local t = {3, 1, 2} local ok = pcall(function(x) x = {9} end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t9\tnil\tnil"]
+            ["true\t3\t1\t2"]
         );
-        // Blocked parts, pinned: an intermediate local is a second copy,
-        // and a helper's parameter is not the dispatched function's.
+        // Slice 45: the two shapes slice 44 left blocked now write
+        // back through the tracked-slot registry.
         assert_eq!(
             out(
                 "local t = {3, 1, 2} local ok = pcall(function(x) local y = x table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
         assert_eq!(
             out(
                 "local function g(y) table.sort(y) end local t = {3, 1, 2} local ok = pcall(function(x) g(x) end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
     }
 
@@ -15182,6 +15482,176 @@ mod tests {
             "a suspended pass prints nothing: {lines:?}"
         );
         let (outcome, lines) = events_run(direct_program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_alias_chain_and_rebind() {
+        // Slice 45: an alias chain x -> y -> z writes back.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local y = x local z = y table.sort(z) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A plain-assignment alias (declared nil first) writes back.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local y y = x table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Mutate through the alias, then rebind it: the mutation the
+        // oracle's shared table shows persists.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local y = x table.sort(y) y = {9} end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Rebind the alias first, then mutate the rebind: the
+        // caller's table is untouched, as upstream.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local y = x y = {9, 0} table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A helper that rebinds its own parameter likewise leaves
+        // the caller's table alone.
+        assert_eq!(
+            out(
+                "local function g(y) y = {9, 0} table.sort(y) end local t = {3, 1, 2} local ok = pcall(function(x) g(x) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_helper_param() {
+        // Slice 45: one helper level, two levels, a helper-local and
+        // a second-parameter helper all write back.
+        assert_eq!(
+            out(
+                "local function h(y) table.sort(y) end local function g(y) h(y) end local t = {3, 1, 2} local ok = pcall(function(x) g(x) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function g(y) local z = y table.sort(z) end local t = {3, 1, 2} local ok = pcall(function(x) g(x) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function g(a, y) table.sort(y) end local t = {3, 1, 2} local ok = pcall(function(x) g(0, x) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Mutate through an alias, then sort through a helper on the
+        // parameter: tracked slots stay synchronised, so the helper
+        // sorts {9, 1, 2} exactly as the shared table does.
+        assert_eq!(
+            out(
+                "local function g(y) table.sort(y) end local t = {3, 1, 2} local ok = pcall(function(x) local y = x y[1] = 9 g(x) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t9"]
+        );
+        // An unrelated helper argument adopts nothing — different
+        // content, and (slice 45's precise pending registration)
+        // identical content in a distinct table.
+        assert_eq!(
+            out(
+                "local function g(y) table.sort(y) end local t = {3, 1, 2} local ok = pcall(function(x) local u = {9, 8, 7} g(u) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function g(y) table.sort(y) end local t = {3, 1, 2} local ok = pcall(function(x) local u = {3, 1, 2} g(u) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // Blocked part, pinned: an alias that leaves through a call
+        // return (`local y = id(x)`) is a fresh copy — no slot rule
+        // reaches it (blocked(pcall-table-writeback: helper-param)).
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local y = id(x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_alias_partial_error_and_nested() {
+        // Slice 45: partial mutations before the error persist
+        // through an intermediate local and through a helper.
+        assert_eq!(
+            out(
+                r#"local t = {3, 1, 2} local ok, e = pcall(function(x) local y = x y[1] = 9 error("x") end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tx\t9\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                r#"local function g(y) y[1] = 9 error("x") end local t = {3, 1, 2} local ok, e = pcall(function(x) g(x) end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tx\t9\t1\t2"]
+        );
+        // A nested pcall whose protected function sorts through an
+        // intermediate local composes with the outer bridge.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local inner = pcall(function(y) local z = y table.sort(z) end, x) return inner end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_alias_suspension_replays() {
+        // Slice 45: a suspension before an alias sort adopts nothing
+        // on the suspended pass and exactly once after replay; the
+        // helper twin suspends inside the helper before its sort.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let alias_program = "local t = {3, 1, 2} local ok = pcall(function(x) local e, c = os.pullEvent('modem_message') local y = x table.sort(y) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(alias_program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(alias_program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+
+        let helper_program = "local function g(y) local e, c = os.pullEvent('modem_message') local z = y table.sort(z) end local t = {3, 1, 2} local ok = pcall(function(x) g(x) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(helper_program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(helper_program, &events);
         assert_eq!(outcome, Outcome::Done);
         assert_eq!(lines, ["true\t1\t2\t3"]);
     }

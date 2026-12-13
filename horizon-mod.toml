@@ -237,8 +237,17 @@ name = "CC: Tweaked"
 # protected mutation replays the write-back exactly once. A mutation
 # through an intermediate local or a helper's parameter stays
 # blocked(pcall-table-writeback: intermediate-local / helper-param).
+# 0.2.44 carries that write-back through intermediate locals and
+# helper parameters, probe first: a tracked-slot registry follows the
+# plain-name table through same-pass local aliases (chains included),
+# plain-assignment aliases, one or more helper calls (any parameter
+# position), nested pcalls and a suspension replay, adopting partial
+# mutations on the error answer too; a wholesale rebind of a tracked
+# slot breaks its alias and adopts nothing (fixing slice 44's recorded
+# rebind deviation). An alias that leaves through a call return stays
+# copy-local (blocked(pcall-table-writeback: helper-param)).
 # The registry entry, the file name and the release must agree.
-version = "0.2.43"
+version = "0.2.44"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -527,9 +536,15 @@ parameter write the mutated table back to the plain-name argument as
 well, a mutation made before an error inside the protected call
 persists through the catch, nested pcalls compose, and a suspension
 inside the protected mutation replays the write-back exactly once.
-A mutation through an intermediate local or a helper's parameter
-stays blocked(pcall-table-writeback: intermediate-local /
-helper-param).
+At 0.2.44 the write-back also follows a plain-name table through an
+intermediate local (`pcall(function(x) local y = x table.sort(y)
+end, t)`), an alias chain, a plain-assignment alias and a helper's
+parameter (one or more calls deep, any parameter position), nested
+pcalls composing and a suspension replaying exactly once, with
+partial mutations persisting through the catch; a wholesale rebind
+of the parameter or an alias adopts nothing, as upstream. An alias
+that leaves through a call return stays copy-local
+(blocked(pcall-table-writeback: helper-param)).
 Complete CCPL source inside the
 package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
