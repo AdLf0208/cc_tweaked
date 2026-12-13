@@ -648,6 +648,7 @@ enum Keyword {
     False,
     For,
     Function,
+    Goto,
     If,
     In,
     Local,
@@ -688,6 +689,7 @@ enum Symbol {
     RBracket,
     Semi,
     Colon,
+    DoubleColon,
     Comma,
     Dot,
     Ellipsis,
@@ -815,6 +817,7 @@ impl Lexer<'_> {
             "false" => Some(Keyword::False),
             "for" => Some(Keyword::For),
             "function" => Some(Keyword::Function),
+            "goto" => Some(Keyword::Goto),
             "if" => Some(Keyword::If),
             "in" => Some(Keyword::In),
             "local" => Some(Keyword::Local),
@@ -1107,7 +1110,16 @@ impl Lexer<'_> {
             b'[' => Symbol::LBracket,
             b']' => Symbol::RBracket,
             b';' => Symbol::Semi,
-            b':' => Symbol::Colon,
+            b':' => {
+                // `::` is one token (a label's brackets, slice 43); a lone
+                // `:` stays the method-call colon.
+                if self.peek() == Some(b':') {
+                    self.bump();
+                    Symbol::DoubleColon
+                } else {
+                    Symbol::Colon
+                }
+            }
             b',' => Symbol::Comma,
             b'.' => {
                 if self.peek() == Some(b'.') {
@@ -1244,6 +1256,16 @@ enum Stmt {
     /// distinct flow signal from `Return` (see [`Flow`]); a `break` that
     /// escapes a function body or the chunk is a runtime error.
     Break,
+    /// `goto <label>`: unwinds as [`Flow::Goto`] to the block holding the
+    /// label (see [`Machine::exec_block`]); visibility and the
+    /// must-not-enter-a-local's-scope rule are refused at parse time by
+    /// `validate_goto_labels`, as Lua refuses them.
+    Goto(String),
+    /// `::<label>::`: a no-op statement execution resumes after on a goto
+    /// to it. A label may be a block's last statement (the `continue`
+    /// idiom); the following `;` Lua programs often write is eaten by the
+    /// block parser like every other empty statement.
+    Label(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1412,6 +1434,7 @@ impl Parser {
         if !matches!(self.peek(), Token::Eof) {
             return Err(self.error(&format!("expected end of chunk, found {}", self.describe())));
         }
+        validate_goto_labels(&chunk)?;
         Ok(chunk)
     }
 
@@ -1665,6 +1688,16 @@ impl Parser {
         }
         if self.eat_keyword(Keyword::Break) {
             return Ok(Stmt::Break);
+        }
+        if self.eat_keyword(Keyword::Goto) {
+            let name = self.name()?;
+            return Ok(Stmt::Goto(name));
+        }
+        if self.check(Symbol::DoubleColon) {
+            self.advance();
+            let name = self.name()?;
+            self.expect(Symbol::DoubleColon)?;
+            return Ok(Stmt::Label(name));
         }
         if self.check_keyword(Keyword::Until) {
             return Err(self.error("'until' without a 'repeat'"));
@@ -2062,6 +2095,310 @@ impl Parser {
             }
             _ => Err(self.error(&format!("unexpected symbol near {}", self.describe()))),
         }
+    }
+}
+
+// ------------------------------------------------- goto/label validation
+//
+// Lua refuses three goto shapes at compile time, and this pass mirrors
+// its parser's label stack over the finished AST (the parser itself has
+// no scope state to thread through `block()`): a goto with no visible
+// label (undefined, in a sibling or nested block, or across a function
+// boundary either way), a duplicate visible label, and a goto that
+// jumps into the scope of a local — some local active at the label that
+// is not active at the goto, named in the error (oracle-pinned: equal
+// active counts with different locals still refuse). Statements carry
+// no line numbers, so these errors report line 1, as every program this
+// port loads through chat is a single line.
+
+#[derive(Debug, Clone)]
+struct GotoLabel {
+    name: String,
+    /// The locals active where the label stands, by declaration site.
+    active: Vec<(u64, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct GotoPending {
+    name: String,
+    active: Vec<(u64, String)>,
+}
+
+#[derive(Debug, Default)]
+struct GotoBlock {
+    labels: Vec<GotoLabel>,
+    pending: Vec<GotoPending>,
+}
+
+#[derive(Debug)]
+struct GotoValidator {
+    next_local: u64,
+    active: Vec<(u64, String)>,
+    labels: Vec<GotoLabel>,
+    blocks: Vec<GotoBlock>,
+}
+
+fn goto_syntax(message: String) -> LuaError {
+    LuaError::syntax(1, message)
+}
+
+fn check_goto_scope(
+    name: &str,
+    goto_active: &[(u64, String)],
+    label: &GotoLabel,
+) -> Result<(), LuaError> {
+    for (id, local) in &label.active {
+        if !goto_active.iter().any(|(active, _)| active == id) {
+            return Err(goto_syntax(format!(
+                "<goto {name}> at line 1 jumps into the scope of local '{local}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_goto_labels(chunk: &[Stmt]) -> Result<(), LuaError> {
+    let mut validator = GotoValidator {
+        next_local: 0,
+        active: Vec::new(),
+        labels: Vec::new(),
+        blocks: Vec::new(),
+    };
+    validator.walk_block(chunk)
+}
+
+impl GotoValidator {
+    fn declare(&mut self, name: &str) {
+        let id = self.next_local;
+        self.next_local += 1;
+        self.active.push((id, name.to_owned()));
+    }
+
+    fn walk_block(&mut self, chunk: &[Stmt]) -> Result<(), LuaError> {
+        let saved = self.active.len();
+        self.blocks.push(GotoBlock::default());
+        let mut result = Ok(());
+        for statement in chunk {
+            if let Err(error) = self.walk_statement(statement) {
+                result = Err(error);
+                break;
+            }
+        }
+        if result.is_ok() {
+            result = self.exit_block();
+            self.active.truncate(saved);
+        }
+        result
+    }
+
+    /// Patches this block's pending gotos against the labels it defined,
+    /// propagates the rest to the enclosing block, and pops the block's
+    /// labels from the visible stack. An unresolved goto leaving the
+    /// outermost block of a function has no visible label.
+    fn exit_block(&mut self) -> Result<(), LuaError> {
+        let frame = self.blocks.pop().expect("a block frame");
+        for pending in &frame.pending {
+            match frame.labels.iter().find(|label| label.name == pending.name) {
+                Some(label) => check_goto_scope(&pending.name, &pending.active, label)?,
+                None => match self.blocks.last_mut() {
+                    Some(parent) => parent.pending.push(pending.clone()),
+                    None => {
+                        return Err(goto_syntax(format!(
+                            "no visible label '{}' for <goto> at line 1",
+                            pending.name
+                        )));
+                    }
+                },
+            }
+        }
+        let names: Vec<&str> = frame
+            .labels
+            .iter()
+            .map(|label| label.name.as_str())
+            .collect();
+        self.labels
+            .retain(|label| !names.contains(&label.name.as_str()));
+        Ok(())
+    }
+
+    fn walk_expressions(&mut self, expressions: &[Expr]) -> Result<(), LuaError> {
+        for expression in expressions {
+            self.walk_expression(expression)?;
+        }
+        Ok(())
+    }
+
+    fn walk_statement(&mut self, statement: &Stmt) -> Result<(), LuaError> {
+        match statement {
+            Stmt::Local { names, values } => {
+                self.walk_expressions(values)?;
+                for name in names {
+                    self.declare(name);
+                }
+            }
+            Stmt::LocalFunction { name, function } => {
+                self.declare(name);
+                self.walk_expression(function)?;
+            }
+            Stmt::Assign { targets, values } => {
+                self.walk_expressions(targets)?;
+                self.walk_expressions(values)?;
+            }
+            Stmt::Call(expression) => self.walk_expression(expression)?,
+            Stmt::If {
+                branches,
+                otherwise,
+            } => {
+                for (condition, body) in branches {
+                    self.walk_expression(condition)?;
+                    self.walk_block(body)?;
+                }
+                if let Some(body) = otherwise {
+                    self.walk_block(body)?;
+                }
+            }
+            Stmt::While { condition, body } => {
+                self.walk_expression(condition)?;
+                self.walk_block(body)?;
+            }
+            Stmt::Repeat { condition, body } => {
+                self.walk_block(body)?;
+                self.walk_expression(condition)?;
+            }
+            Stmt::For {
+                name,
+                start,
+                limit,
+                step,
+                body,
+            } => {
+                self.walk_expressions(&[start.clone(), limit.clone()])?;
+                if let Some(step) = step {
+                    self.walk_expression(step)?;
+                }
+                self.declare(name);
+                let result = self.walk_block(body);
+                self.active.pop();
+                result?;
+            }
+            Stmt::GenericFor {
+                names,
+                values,
+                body,
+            } => {
+                self.walk_expressions(values)?;
+                for name in names {
+                    self.declare(name);
+                }
+                let result = self.walk_block(body);
+                for _ in names {
+                    self.active.pop();
+                }
+                result?;
+            }
+            Stmt::Do(body) => self.walk_block(body)?,
+            Stmt::Return(values) => self.walk_expressions(values)?,
+            Stmt::Break => {}
+            Stmt::Label(name) => {
+                if self.labels.iter().any(|label| &label.name == name) {
+                    return Err(goto_syntax(format!(
+                        "label '{name}' already defined on line 1"
+                    )));
+                }
+                let definition = GotoLabel {
+                    name: name.clone(),
+                    active: self.active.clone(),
+                };
+                self.labels.push(definition.clone());
+                self.blocks
+                    .last_mut()
+                    .expect("a block frame")
+                    .labels
+                    .push(definition);
+            }
+            Stmt::Goto(name) => {
+                if let Some(label) = self
+                    .labels
+                    .iter()
+                    .find(|label| &label.name == name)
+                    .cloned()
+                {
+                    let active = self.active.clone();
+                    check_goto_scope(name, &active, &label)?;
+                } else {
+                    self.blocks
+                        .last_mut()
+                        .expect("a block frame")
+                        .pending
+                        .push(GotoPending {
+                            name: name.clone(),
+                            active: self.active.clone(),
+                        });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_expression(&mut self, expression: &Expr) -> Result<(), LuaError> {
+        match expression {
+            Expr::Function { params, body, .. } => {
+                // A function boundary resets label visibility and the
+                // active locals (its parameters are its first locals):
+                // a goto inside may only land on its own labels.
+                let saved_labels = core::mem::take(&mut self.labels);
+                let saved_blocks = core::mem::take(&mut self.blocks);
+                let saved_active = core::mem::take(&mut self.active);
+                for param in params {
+                    self.declare(param);
+                }
+                let result = self.walk_block(body);
+                self.labels = saved_labels;
+                self.blocks = saved_blocks;
+                self.active = saved_active;
+                result?
+            }
+            Expr::Not(inner) | Expr::Negate(inner) | Expr::Length(inner) => {
+                self.walk_expression(inner)?
+            }
+            Expr::Binary { left, right, .. } => {
+                self.walk_expression(left)?;
+                self.walk_expression(right)?;
+            }
+            Expr::Call { args, .. } => self.walk_expressions(args)?,
+            Expr::CallValue { callee, args } => {
+                self.walk_expression(callee)?;
+                self.walk_expressions(args)?;
+            }
+            Expr::MethodCall { base, args, .. } => {
+                self.walk_expression(base)?;
+                self.walk_expressions(args)?;
+            }
+            Expr::Table(fields) => {
+                for field in fields {
+                    match field {
+                        TableField::Positional(value) | TableField::Named(_, value) => {
+                            self.walk_expression(value)?;
+                        }
+                        TableField::Keyed(key, value) => {
+                            self.walk_expression(key)?;
+                            self.walk_expression(value)?;
+                        }
+                    }
+                }
+            }
+            Expr::Index { base, key } => {
+                self.walk_expression(base)?;
+                self.walk_expression(key)?;
+            }
+            Expr::Nil
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::Str(_)
+            | Expr::Name(_)
+            | Expr::Vararg => {}
+        }
+        Ok(())
     }
 }
 
@@ -3537,12 +3874,16 @@ enum Flow {
     Normal,
     Return(Vec<Value>),
     Break,
-}
-
-impl Flow {
-    fn is_normal(&self) -> bool {
-        matches!(self, Flow::Normal)
-    }
+    /// `goto <label>` (slice 43): caught only by the block that directly
+    /// holds the label (see [`Machine::exec_block`]), which resumes after
+    /// it; every other construct propagates it — loops do not catch it
+    /// (a goto out of a loop exits it without the loop's own ending, a
+    /// goto out of `repeat` without evaluating `until`), and a goto
+    /// reaching a function-call boundary or the chunk top is refused
+    /// `no visible label`, exactly as `break` is refused there. Like
+    /// `Break` it is transient to one pass and never snapshotted, so
+    /// deterministic replay re-derives the same jump.
+    Goto(String),
 }
 
 /// Where `print` and the `term.*` builtins write (slice 36): the
@@ -4184,20 +4525,77 @@ impl Machine<'_> {
     fn run(&mut self, chunk: &[Stmt]) -> FlowResult<()> {
         match self.exec_block(chunk)? {
             Flow::Break => Err(LuaError::runtime(self.line, "<break> outside loop").into()),
+            // Parse validation refuses an unresolved goto; this is the
+            // same defence in depth `break` gets at this boundary.
+            Flow::Goto(name) => Err(LuaError::runtime(
+                self.line,
+                format!("no visible label '{name}' for <goto>"),
+            )
+            .into()),
             _ => Ok(()),
         }
     }
 
     /// Runs statements in the current scope; the first statement that ends
     /// the block (`return` carrying its value, or `break`) decides the flow.
+    /// A `goto` whose label is a direct statement of this chunk is caught
+    /// here and resumes after the label — forward over the skipped
+    /// statements, backward around the block again (the step budget stops
+    /// a label-only loop, as it stops every other) — dropping the locals
+    /// declared between the goto and the label from the current frame
+    /// first: a backward jump leaves those locals' scope (a stale value
+    /// must not read at the label where Lua reads the outer name), and a
+    /// forward jump over a nested block's locals never inserted them.
+    /// A goto to any other label propagates to the enclosing block.
     fn exec_block(&mut self, chunk: &[Stmt]) -> FlowResult<Flow> {
-        for statement in chunk {
-            let flow = self.execute(statement)?;
-            if !flow.is_normal() {
-                return Ok(flow);
+        let mut index = 0;
+        while index < chunk.len() {
+            let flow = self.execute(&chunk[index])?;
+            match flow {
+                Flow::Normal => index += 1,
+                Flow::Goto(name) => {
+                    let Some(position) = chunk.iter().position(
+                        |statement| matches!(statement, Stmt::Label(label) if label == &name),
+                    ) else {
+                        return Ok(Flow::Goto(name));
+                    };
+                    if position < index {
+                        self.drop_locals_declared_between(chunk, position + 1, index);
+                    } else if position > index + 1 {
+                        self.drop_locals_declared_between(chunk, index + 1, position - 1);
+                    }
+                    index = position + 1;
+                }
+                flow => return Ok(flow),
             }
         }
         Ok(Flow::Normal)
+    }
+
+    /// Removes the names declared by `local` statements in
+    /// `chunk[first..=last]` from the current frame (see
+    /// [`Self::exec_block`]'s goto handling).
+    fn drop_locals_declared_between(&mut self, chunk: &[Stmt], first: usize, last: usize) {
+        if first > last || first >= chunk.len() {
+            return;
+        }
+        let Some(frame) = self.scopes.last() else {
+            return;
+        };
+        let mut frame = frame.borrow_mut();
+        for statement in &chunk[first..=last.min(chunk.len() - 1)] {
+            match statement {
+                Stmt::Local { names, .. } => {
+                    for name in names {
+                        frame.remove(name);
+                    }
+                }
+                Stmt::LocalFunction { name, .. } => {
+                    frame.remove(name);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Evaluates an expression list in order, keeping every answer: Lua's
@@ -6737,7 +7135,9 @@ impl Machine<'_> {
                         // The innermost loop catches `break` and ends; the
                         // statements after the loop still run.
                         Flow::Break => break,
-                        flow @ Flow::Return(_) => return Ok(flow),
+                        // A goto propagates past the loop to its label's
+                        // block; only `break` is caught here.
+                        flow @ (Flow::Return(_) | Flow::Goto(_)) => return Ok(flow),
                     }
                 }
             }
@@ -6761,6 +7161,12 @@ impl Machine<'_> {
                         Ok(Flow::Break) => {
                             self.scopes.pop();
                             break;
+                        }
+                        // A goto out of the body exits the loop without
+                        // evaluating `until`, like `break` does.
+                        Ok(flow @ Flow::Goto(_)) => {
+                            self.scopes.pop();
+                            return Ok(flow);
                         }
                         Ok(flow @ Flow::Return(_)) => {
                             self.scopes.pop();
@@ -6819,7 +7225,7 @@ impl Machine<'_> {
                 }
                 self.scopes.pop();
                 // This loop caught the `break`, so it ends normally here;
-                // only a `return` propagates past the loop.
+                // only a `return` or a `goto` propagates past the loop.
                 return Ok(match ended {
                     Flow::Break => Flow::Normal,
                     flow => flow,
@@ -6887,7 +7293,7 @@ impl Machine<'_> {
                 }
                 self.scopes.pop();
                 // This loop caught the `break`, so it ends normally here;
-                // only a `return` propagates past the loop.
+                // only a `return` or a `goto` propagates past the loop.
                 return Ok(match ended {
                     Flow::Break => Flow::Normal,
                     flow => flow,
@@ -6902,6 +7308,8 @@ impl Machine<'_> {
                 return Ok(Flow::Return(returned));
             }
             Stmt::Break => return Ok(Flow::Break),
+            Stmt::Goto(name) => return Ok(Flow::Goto(name.clone())),
+            Stmt::Label(_) => {}
         }
         Ok(Flow::Normal)
     }
@@ -7233,6 +7641,14 @@ impl Machine<'_> {
             // of its own must not unwind into the caller's loop: the call
             // boundary refuses it, exactly as Lua parses it away.
             Flow::Break => Err(LuaError::runtime(self.line, "<break> outside loop").into()),
+            // As with `break` above: parse validation refuses a goto to a
+            // label outside the function, and this boundary is the defence
+            // in depth — a goto never unwinds into a caller.
+            Flow::Goto(name) => Err(LuaError::runtime(
+                self.line,
+                format!("no visible label '{name}' for <goto>"),
+            )
+            .into()),
             Flow::Return(values) => Ok(values),
             Flow::Normal => Ok(Vec::new()),
         }
@@ -9769,6 +10185,191 @@ mod tests {
         );
         assert_eq!(outcome, Outcome::Done);
         assert_eq!(lines, ["1", "2", "3"]);
+    }
+
+    // --------------------------------------------------------------- goto
+
+    #[test]
+    fn goto_forward_skip_prints_exactly_ok() {
+        assert_eq!(
+            out("goto skip print(\"bad\") ::skip:: print(\"ok\")"),
+            ["ok"]
+        );
+    }
+
+    #[test]
+    fn goto_backward_loop_counts_to_three() {
+        assert_eq!(
+            out("local n = 0 ::top:: n = n + 1 if n < 3 then goto top end print(n)"),
+            ["3"]
+        );
+    }
+
+    #[test]
+    fn goto_label_at_the_end_of_a_block_or_the_chunk() {
+        assert_eq!(
+            out("do goto skip print(\"bad\") ::skip:: end print(\"ok\")"),
+            ["ok"]
+        );
+        assert_eq!(out("goto skip print(\"bad\") ::skip::"), [] as [&str; 0]);
+        // The `continue` idiom: a label as the last statement of a loop body.
+        assert_eq!(
+            out(
+                "local n = 0 while n < 3 do n = n + 1 if n == 2 then goto continue end \
+                 print(n) ::continue:: end print(\"done\")"
+            ),
+            ["1", "3", "done"]
+        );
+    }
+
+    #[test]
+    fn goto_out_of_nested_blocks_and_loops() {
+        assert_eq!(
+            out("do do goto out print(\"bad\") end print(\"bad2\") end ::out:: print(\"ok\")"),
+            ["ok"]
+        );
+        assert_eq!(
+            out("if true then goto out end print(\"bad\") ::out:: print(\"ok\")"),
+            ["ok"]
+        );
+        assert_eq!(
+            out("while true do goto out end ::out:: print(\"ok\")"),
+            ["ok"]
+        );
+        assert_eq!(
+            out("for i = 1, 3 do goto out end ::out:: print(\"ok\")"),
+            ["ok"]
+        );
+    }
+
+    #[test]
+    fn goto_forward_to_an_end_label_inside_a_loop_body() {
+        assert_eq!(
+            out(
+                "for i = 1, 3 do if i == 2 then goto skip end print(i) ::skip:: print(\"s\" .. i) end"
+            ),
+            ["1", "s1", "s2", "3", "s3"]
+        );
+    }
+
+    #[test]
+    fn goto_over_a_nested_block_or_loop_whose_locals_have_ended() {
+        assert_eq!(
+            out("goto skip do local x = 1 print(x) end ::skip:: print(\"ok\")"),
+            ["ok"]
+        );
+        assert_eq!(
+            out("goto skip for i = 1, 3 do print(i) end ::skip:: print(\"ok\")"),
+            ["ok"]
+        );
+    }
+
+    #[test]
+    fn goto_forward_into_a_locals_scope_is_refused() {
+        let error = err("goto skip local x = 1 ::skip:: print(\"ok\", x)");
+        assert!(
+            matches!(&error, LuaError::Syntax { message, .. }
+                if message.contains("<goto skip>") && message.contains("jumps into the scope of local 'x'")),
+            "unexpected error: {error}"
+        );
+        // Equal active counts do not save a different local: `b` is active
+        // at the label, `a` was the active one at the goto (oracle-pinned).
+        let error = err("do local a = 1 goto skip end local b = 2 ::skip:: print(\"ok\")");
+        assert!(
+            matches!(&error, LuaError::Syntax { message, .. }
+                if message.contains("jumps into the scope of local 'b'")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn goto_backward_over_a_local_drops_the_stale_local() {
+        // The second pass prints at the label, where `x` is not yet in scope
+        // again: it must read the global, not the first pass's local.
+        assert_eq!(
+            out(
+                "x = \"g\" do local n = 0 ::top:: print(x) local x = \"l\" n = n + 1 \
+                 if n < 2 then goto top end end"
+            ),
+            ["g", "g"]
+        );
+    }
+
+    #[test]
+    fn goto_inside_a_function_to_its_own_label_returns() {
+        assert_eq!(
+            out(
+                "local function f() goto skip print(\"bad\") ::skip:: return \"ok\" end print(f())"
+            ),
+            ["ok"]
+        );
+    }
+
+    #[test]
+    fn goto_with_no_visible_label_is_refused() {
+        for program in [
+            "goto nowhere print(\"x\")",
+            "goto inside do ::inside:: print(\"ok\") end",
+            "do ::a:: print(\"first\") end do goto a end print(\"after\")",
+            "::outer:: local function f() goto outer end f() print(\"after\")",
+            "goto inside local function f() ::inside:: return \"x\" end print(f())",
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Syntax { message, .. }
+                    if message.contains("no visible label")),
+                "program {program:?}: unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_labels_are_refused() {
+        for program in [
+            "::a:: print(\"1\") ::a:: print(\"2\")",
+            "::a:: do ::a:: print(\"inner\") end print(\"outer\")",
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Syntax { message, .. }
+                    if message.contains("label 'a' already defined")),
+                "program {program:?}: unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn goto_out_of_repeat_skips_until_evaluation() {
+        // `cond()` errors if it runs on the jumping pass; it must never run there.
+        assert_eq!(
+            out("local n = 0 local jumped = false \
+                 local function cond() if jumped then error(\"until-ran\") end return n >= 3 end \
+                 repeat n = n + 1 if n == 2 then jumped = true goto out end print(n) \
+                 until cond() ::out:: print(\"ok\", n)"),
+            ["1", "ok\t2"]
+        );
+    }
+
+    #[test]
+    fn a_goto_around_a_suspension_replays_identically() {
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        // Suspension after the goto: replay re-executes the jump and the
+        // skipped print never lands, exactly once.
+        let (outcome, lines) = events_run(
+            "goto skip print(\"bad\") ::skip:: local e = os.pullEvent('modem_message') print(\"ok\")",
+            &events,
+        );
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["ok"]);
+        // Suspension before the goto: the replayed pass jumps the same way.
+        let (outcome, lines) = events_run(
+            "local e = os.pullEvent('modem_message') goto skip print(\"bad\") ::skip:: print(\"ok\")",
+            &events,
+        );
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["ok"]);
     }
 
     // --------------------------------------------------------------- repeat

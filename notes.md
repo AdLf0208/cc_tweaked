@@ -39,7 +39,12 @@ channel constants — so `local t = term` stores the library, a stored
 coroutine table resumes with its plain-name write-back and a stored
 rednet receive suspends and replays like the named call; mutation
 through a stored copy stays copy-local
-(`blocked(libvalues: alias-mutation)`))
+(`blocked(libvalues: alias-mutation)`)), and Lua 5.2 `goto` and labels
+(0.2.42: `goto <label>` and `::<label>::` jump forward and backward,
+out of nested blocks and loops and inside functions to their own
+labels under deterministic replay, with Lua's three syntax refusals —
+no visible label, a duplicate label, entering a local's scope —
+minted as syntax errors)
 — in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
@@ -278,6 +283,17 @@ the first-argument check (term's no-argument reads ignore it), and a
 field assignment materialises the library as the global; mutation
 through a stored copy stays copy-local
 (`blocked(libvalues: alias-mutation)`); `runtime.rs` changes again;
+`0.2.42` is **slice 43 — Lua 5.2 `goto` and labels** (§"Slice 43" below):
+`goto <label>` and `::<label>::` are probe-first minted — forward and
+backward jumps within a block, jumps out of nested blocks and loops
+(out of `repeat` without evaluating `until`), labels ending a block
+(the `continue` idiom, with or without a following `;`) and jumps
+inside a function to its own labels, all as a transient per-pass flow
+signal deterministic replay re-derives; jumping over a local whose
+scope has ended works, jumping into a scope a local is active in is a
+syntax error naming that local, as are a goto with no visible label
+(undefined, into a sibling or nested block, or across a function
+boundary) and a duplicate visible label; `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -440,7 +456,9 @@ One block, one program, one observable:
    and replays), enumerate by `pairs` (29/6/12 keys), refuse a colon
    self at the first-argument check and materialise on a field
    assignment; mutation through a stored copy stays copy-local; see
-   slice 42),
+   slice 42), `goto` and labels (0.2.42: forward and backward jumps,
+   labels ending a block, jumps out of nested blocks and loops, a
+   function's own labels, and the three syntax refusals; see slice 43),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -627,6 +645,7 @@ tick and in all four commands. The two screenshots are the proof.
 | String patterns (slice 38) | positions count chars and classes are the C-locale ASCII classes over chars, so a non-ASCII char is in no positive class and a complement matches once per char instead of per byte; the matcher stops at a step cap (1,000,000 attempts) Lua does not have; `gmatch`'s iterator is a closure calling the program-visible `string.find`/`string.match` doors (slice 36's precedent), so redefining the global `string` table shadows it; a `gsub` replacement `%1` with no captures errors (the Lua 5.2 manual reading — the 5.4 oracle substitutes the whole match, recorded in the probe and not adopted) | upstream patterns are byte-wise with no step cap, gmatch state lives in upvalues immune to shadowing, and Lua 5.4 reads a captureless `%1` as the whole match |
 | Method calls (slice 39) | a bare literal receiver (`"hi":upper()`, `{...}:m()`) is accepted where Lua's grammar refuses it (only a parenthesised/prefixed form may take suffixes); a bare library receiver (`string:upper("x")`) passes the minted library table as self since 0.2.40 (slice 41, discharging slice 39's `blocked(colon-call: library-receiver)`) and errors on the table self as Lua does, while mutation through a stored copy stays copy-local (`blocked(libvalues: alias-mutation)`, the slice-13 owned-copy rule); parenthesis-free arguments (`s:match "%d+"`) were a parse error until 0.2.39 minted the sugar for plain and colon calls alike, and a bare literal callee sugar (`"hi" "x"`) is accepted by the same postfix superset where Lua syntax-errors it; a missing method errors `attempt to call a nil value` without Lua 5.4's `(method 'name')` suffix | a prefixed expression only (`("hi"):upper()`, `({…}):m()`, variables, index chains, call results); `string:upper("x")` errors calling 'upper' on bad self (string expected, got table); bare string/table call arguments are legal Lua |
 | Library values, the remaining names (slice 42) | a colon call on `term`'s no-argument reads (`term:getSize()`) answers the size although the table passes as self, because those reads ignore extra arguments exactly as their named doors always did, while `t:write` on a stored term and a colon `coroutine:create`/`c:resume`/`r:send` refuse the table self by their first-argument check; equality stays structural (a hand-built table with a minted library's fields compares equal where upstream identity says false) and mutation through a stored copy stays copy-local (`blocked(libvalues: alias-mutation)`, slice 41) | upstream's term wrapper functions take their declared arguments, so a colon self shifts them; upstream libraries are the one shared table, so alias mutation is visible through every reference |
+| Goto and labels (slice 43) | a label ending a block needs no following `;` (Lua 5.2.0's parser wanted a statement there; accepting the bare form is a superset, as the slice-24 hex-fraction leniency); statements after a `return` still parse (the subset's pre-existing rule for every construct), so a label placed there executes where Lua refuses the block; validation errors report line 1 because AST statements carry no lines (every chat-loaded program is one line). Chunk locals share the globals frame in this subset (pre-existing), so a backward goto over a chunk local that shadows a global cannot restore the overwritten global value — the local is dropped from the frame and reads nil where Lua reads the global | upstream needs the `;` form in 5.2.0, refuses any statement after `return`, reports true lines, and keeps chunk locals in registers distinct from globals |
 | The command computer's recipe | gold ingots around `minecraft:command_block` (26.3 has no `c:` tags) | the same shape with the `c:ingots/gold` tag |
 | Loot | self-drop with `survives_explosion` | the jar's table is gated on `computercraft:block_named` / `has_id` / `player_creative`, three custom conditions 26.3 does not have (recorded gap: a named/ID'd computer keeps its label upstream) |
 | Recipe | stone ×7 + `minecraft:redstone` + `minecraft:glass_pane` | the same shape with `c:dusts/redstone` and `c:glass_panes` (26.3 ships no `c:` tags) |
@@ -698,7 +717,12 @@ recorded above, not by reproducing a broken behaviour.
   per-monitor state is 0.2.34 done: the same methods behind
   `peripheral.call` with multi-value reads, the advanced flag behind
   `isColor` and the stored text-scale pair, see slice 35), `#` on tables,
-  `goto`, long strings / hex literals / decimal escapes (0.2.23 done).
+  `goto`/`::<label>::` (0.2.42 done, see slice 43 — forward and backward
+  jumps, end-of-block labels, jumps out of blocks and loops and inside
+  functions, and the no-visible-label, duplicate-label and
+  jumps-into-a-local's-scope syntax refusals minted; no
+  `blocked(goto: ...)` remains), long strings / hex literals / decimal
+  escapes (0.2.23 done).
 - **Peripherals and the world — the asking half is DONE (slice 3, 0.2.3); the
   monitor answering half is DONE (slice 4, 0.2.4); the disk drive and floppy are
   DONE (slice 5, 0.2.5); the speaker is DONE (slice 6, 0.2.6).** What is left of
@@ -5373,48 +5397,258 @@ carried by blanket lease.
 > (blocked(libvalues: alias-mutation)). Complete CCPL source
 > inside the package.
 
+## Slice 43 (0.2.42) — Lua 5.2 `goto` and labels
+
+**The gap line it comes from** (slice 42's `## Next slice`): *"Lua 5.2
+`goto` and labels — probe first, then mint `goto <label>` and
+`::<label>::` in the subset a program can jump with. Gap line: the Gaps
+language-features bullet still lists `goto` among the unimplemented Lua
+forms — the lexer/parser has no `goto` keyword and no label syntax, so a
+CC program using the idiomatic labelled-exit shape cannot run, where
+Lua 5.2 (and CC's Cobalt) parse and execute it."* The probe is
+`../_shared/evidence/computercraft/repin-11cd443/goto-probe-0.2.42.md`
+(sha256 `d1d30c077acdb2e406e4d8299d156e333b0ace833b0674ffbc250a5f107fda46`;
+oracle scripts and logs beside it, stock Lua 5.4.9 on this box, exit 0,
+sha256 `2c66e9bf30d557a30768780cf72a50b79a2b59618961e150282e1abbe3eefcde`
+and `dee09f3896cec9e776a1e995cf2e30453860f7b3acf3fb55ce928e3d7d1e4a7b`,
+second pass `6af5d02fe5c5357bae3de774cd5c488afcfaf82a63f0adf214ce19700c6a1aab`
+and `761e59699f9b50fe4147b032a87548c8849f093cce6f66d4a1b165baa03f70cd`;
+CC's Cobalt is Lua 5.2, and the goto grammar and scope-entry rule are
+the shared 5.2/5.4 shape). The pinned first element, verbatim from
+slice 42's Next slice: `goto skip print("bad") ::skip:: print("ok")`
+prints exactly `ok`.
+
+**Probe first (recorded measurement).** Forward and backward jumps, a
+label at the end of a `do`/`if`/`while`/function block or the chunk
+(with and without a following `;`), jumps out of nested blocks and
+loops, a goto out of `repeat` (which must not evaluate `until` on the
+jumping pass — the first oracle case evaluated it on pass one by
+construction and was replaced by a flagged-condition case in pass
+two), jumps inside a function to its own labels, jumping over a nested
+block or loop whose locals' scopes have ended, and backward jumps over
+a local (leaving its scope) all run in the oracle and are minted. The
+scope-entry rule is measured precisely: a goto is refused iff some
+local active at the label is not active at the goto, the error naming
+that local — equal active counts with different locals still refuse
+(the `a`/`b` case), as do forward jumps over a local in the same block,
+from a nested block, inside a loop body and inside a `repeat` body.
+No visible label (undefined, into a nested or sibling block, across a
+function boundary either way) and duplicate visible labels (same block
+or nested shadowing) are compile errors in the oracle and are minted
+as the same syntax errors. No shape is left `blocked(goto: part)`.
+
+**Coverage of the goto slice**
+
+| family | state | how |
+|---|---|---|
+| forward skip (the pinned element) | **tested** | unit: prints exactly `ok`; in game phase AZ (`ok`) |
+| backward jumps and loops | **tested** | unit: counts to 3; in game phase AZ (`3`) |
+| label at the end of a block or the chunk; the `continue` idiom | **tested** | unit: `do` block, chunk end, `while` body prints 1, 3, done; in game phase AZ (`1\|3\|done`) |
+| jumps out of nested blocks and loops (`do`, `if`, `while`, numeric `for`) | **tested** | unit per shape; in game phase AZ (goto out of a `while` prints `ok`) |
+| forward to an end label inside a loop body | **tested** | unit: skip prints `s2` without the body print |
+| jumping over a nested block or loop whose locals ended | **tested** | unit per shape |
+| jumping into a local's scope (same block; equal-count different locals) | **tested (refused)** | unit: syntax errors naming `'x'` and `'b'` |
+| backward over a local (scope left; no stale read) | **tested** | unit: the label-side read answers the outer `g` on both passes, never the dropped local |
+| goto inside a function to its own label | **tested** | unit: returns `ok`; in game phase AZ (`ok`) |
+| no visible label (undefined, into nested, sibling, both function directions) | **tested (refused)** | unit: syntax error per shape |
+| duplicate visible labels (same block, nested shadow) | **tested (refused)** | unit: syntax error per shape |
+| goto out of `repeat` skips `until`; forward over a body local refused | **tested** | unit: the flagged condition that errors if evaluated never runs on the jumping pass, prints 1 then `ok` 2 |
+| suspension around a goto | **tested** | unit: suspending after the goto and before it both replay to exactly `ok` once (`bad` never lands) |
+| phases V (events) through AY (libvalues2) regression | **tested** | same default run, before AZ |
+
+**Semantics adopted (each unit-tested):** the lexer takes `goto` as a
+keyword and `::` as one symbol (a lone `:` stays the method colon);
+`Stmt::Goto`/`Stmt::Label` join the AST (`Label` is a no-op a jump
+resumes after). A parse-time validation pass over the AST mirrors
+Lua's label stack — per function, a visible-label stack, per-block
+pending-goto lists patched at block exit and propagated outward, and
+the active locals by declaration site — refusing with Lua's own
+wording `no visible label 'x' for <goto> at line 1`, `label 'x' already
+defined on line 1` and the jumps-into-the-scope error naming the local
+(line 1 always: AST statements carry no lines, and every chat-loaded
+program is one line). Execution adds a transient `Flow::Goto` signal:
+`exec_block` catches a goto whose label is a direct statement of its
+chunk and resumes after the label, dropping locals declared between
+label and goto from the current frame first (a backward jump leaves
+their scope; a forward jump over them never inserted them); loops
+propagate it (only `break` is caught), `repeat` propagates it without
+evaluating `until`, and a goto reaching a function boundary or the
+chunk top is refused `no visible label` — the defence in depth behind
+validation, exactly as `break` is refused there. The signal is never
+snapshotted, so suspension abandons the pass and replay re-derives
+the same jump. Recorded leniencies (deviations table): a bare label
+ending a block needs no `;`, statements after `return` still parse as
+they always have in this subset, and chunk locals share the globals
+frame (pre-existing), so a backward goto over a chunk local shadowing
+a global drops it rather than restoring the overwritten value.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.42-goto.log`, sha256 `760ab2760d591bd5a0b5b37b98b19467579fe4bed912af10cfc68acd519ab4da`).**
+```
+test result: FAILED. 442 passed; 13 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+Every failure is the absent surface (`expected a call or an
+assignment, found 'skip'` — `goto` read as a plain name). Green
+(`goto-0.2.42-green1.log`, sha256 `c94485caeac418d860ae219099bf8eb60d79066470b6b7c0822ead6de1b6b124`):
+**455 passed** (442 + 13 new), TEST_EXIT:0. The first forwarded
+ladder read `FMT_EXIT:1` (clippy 0, 455 passed in that run); the fmt
+step then ran scoped-local for that exact step
+(`goto-0.2.42-fmt.log`, sha256
+`88f1fe2e13512b0df60ebe75866baec3966319d61522238a1c3ff5673d77ecec`,
+FMT_APPLY_EXIT:0), after which the forwarded ladder is clean
+(`goto-0.2.42-ladder.log`, sha256
+`8bdb321fdba26172617119cf93a9bbcc2799ba9316311dfbb66dfb8507fcb758`
+— the clean rerun overwrote the first ladder log in place; the first
+run's `FMT_EXIT:1` is recorded from that run): fmt --check 0, clippy
+`-D warnings` 0, **455 passed**, TEST_EXIT:0. `runtime.rs` sha256
+`4f3fc58a2fa175c503c7e071d65ae78b4e27166aad079060e014732549b15bac`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+sha256 `65a4088c057e554ce87033b49edd45fb95a006d9247432c98f5454e8d8cd0592`,
+phases A–AZ, G; the launcher build logged `Compiling computercraft
+(1 of 1)`, `computercraft 0.2.42`):
+```
+== AZ: goto and labels — forward/backward jumps, end-of-block labels, loops and functions ==
+  the forward goto skip: ok
+  the backward goto loop: 3
+  the end-of-block label continue idiom: 1|3|done
+  the goto inside a function to its own label: ok
+  the goto out of a loop to an outer label: ok
+  the third computer unchanged by the goto programs: nil
+```
+Phases V through AY are green earlier in the same run.
+`SELFTEST=goto` expects `bad` for the first program and ends
+`FAIL: the forward goto skip: expected [bad], got [ok] …` +
+`EXIT:1` at phase AZ
+(`e2e-selftest-goto.log`, sha256
+`69ae2279da977e4d2679ff345acf730ad769b92ed7e779539834a9558b3ebc6a`,
+copied to `../_shared/evidence/computercraft/`; V–AY green before
+it in that run). One scoped-local e2e attempt first exited 127 on a
+harness path mistake (the script named relative to the campaign
+root); corrected to the port-relative script path the same leg then
+ran. One further default attempt reached phase AZ green and then
+failed at phase G (a hand-placed command computer facing north
+instead of east, a yaw-timing flake in untouched placement code); the
+rerun above is the clean full pass. No screenshot leg was run
+(`--offscreen` chat/screen readouts only; the claim has no rendered
+output), so no visual check is claimed. The older `SELFTEST` legs
+were not re-run at 0.2.42; their logs remain the earlier runs and are
+not claimed here.
+
+**Delivered package 0.2.42:** **296,857 B**, sha256
+`f22e82382c7c32ee8b8bf14068f7510a2c756ed36705aa74d8b0b8b32c7dbe9c`, 186
+entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`goto-0.2.42-build.log`, sha256
+`0ff502a106f6db2af3deda0e15ffdc54c7a1e6cc44ded06573764eed9e8f9eea`,
+forwarded). `check` exit 0 (`computercraft 0.2.42 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`) and `fits` exit 0
+(`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin channel
+and `--build` naming the full pin sha), forwarded in
+`goto-0.2.42-check-fits.log` (sha256
+`0d16483c980edef07e4c4510b7801d83be5593c9eac8c0db537ad2d341cde422`);
+`verify-sdk-package.py computercraft` exit 0 fresh (1/1; runtime
+byte-identical `4f3fc58a2fa1`; its tests line reads the stale
+evidence `sdk-test.log` (95), the same reading as slices 28–42 —
+the fresh count is the ladder log's 455)
+(`goto-0.2.42-verify-package.log`, sha256
+`1c6b8dcbfce002e9edd42dbf2f43ec36aaba7962949e4ed32326f2a767c0e55f`).
+The launcher build logged a forwarded `LAUNCHER_BUILD_EXIT:127`
+(remote cwd, `goto-0.2.42-launcher-build-fwd.log`, sha256
+`770611af21bbea801159c7f73517a50de1302fa4a4c4a0c38ccc78d872a7f215`);
+the scoped-local retry compiled clean (`Compiling computercraft
+(1 of 1)`, `computercraft 0.2.42`, `LAUNCHER_BUILD_EXIT:0`,
+`goto-0.2.42-launcher-build.log`, sha256
+`5da3fb54cabc1fe3aa8df62bb1406b2692072fee9d252f99b0f35dc575434aa8`).
+Build coordinates for this slice: the red test lease, the green test
+lease, the final ladder, both package-build leases and check/fits
+ran forwarded (`BUILD_LOCAL` unset); `cargo fmt` (after its
+forwarded `FMT_EXIT:1`), the launcher build and both e2e legs ran
+scoped-local (`BUILD_LOCAL=1`, each after its logged forwarded
+failure for that exact step — `goto-0.2.42-e2e-fwd.log`, sha256
+`945dc7dbd73aaf98764bdf21de61b920b8951535da2717b735aa76e8c716252e`,
+for the e2e step: forwarded "missing GAME" `EXIT:1` —
+launcher/e2e parent-shell env precedent, with the launcher env
+evaluated in the parent shell and `SELFTEST` exported in the
+parent shell for the counterfactual), stated here rather than
+carried by blanket lease.
+
+### Changelog for the update (append to the 0.2.41 record)
+
+> Changes in 0.2.42 — **Lua 5.2 goto and labels**.
+> The subset now takes goto with a label: goto skip jumps forward
+> over the skipped print, a backward goto loops, a label at the end
+> of a loop body is the continue idiom, a goto leaves nested blocks
+> and loops (out of repeat without evaluating until), and a function
+> jumps to its own labels — all transient per pass, so a suspension
+> replays the same jump. Jumping over a local whose scope has ended
+> works; jumping into a scope a local is active in, a goto with no
+> visible label, and a duplicate label are syntax errors naming the
+> local or label, as upstream refuses them. Complete CCPL source
+> inside the package.
+
 
 ## Next slice
 
-**Family:** **Lua 5.2 `goto` and labels — probe first, then mint
-`goto <label>` and `::<label>::` in the subset a program can jump
-with.**
-**Gap line:** the Gaps language-features bullet still lists `goto`
-among the unimplemented Lua forms — the lexer/parser has no `goto`
-keyword and no label syntax, so a CC program using the idiomatic
-labelled-exit shape cannot run, where Lua 5.2 (and CC's Cobalt)
-parse and execute it.
-**What the probe must decide:** forward and backward jumps within a
-block and across nested blocks; a label at the end of a block;
-jumping over a local declaration (Lua 5.2 refuses a goto that enters
-the scope of a local, and a jump past a local's scope end); `goto`
-inside loops and functions wanting the same flow-signal discipline
-as `break`/`return` (transient per pass, replay-identical, refused
-across a function boundary); interaction with `repeat … until` body
-scope and with a suspension between the goto and its label — each
-shape minted with a unit test or kept `blocked(goto: part)`
-precisely.
-**Why it fits the tier (`deep`):** pure `runtime.rs` parser and
-evaluator flow control under deterministic replay, the established
-slice-17/18 pattern; no new Horizon API is needed.
+**Family:** **table mutation through `pcall` — probe first, then mint
+it or keep `blocked(pcall-table-writeback)` precisely.**
+**Gap line:** slice 28 (0.2.27) recorded that a mutation made through
+`pcall` does not write back (`blocked(pcall-table-writeback)`),
+carried open in every Next slice since: a mutating table-library call
+(`sort`/`insert`/`remove`) writes back to a plain-name argument at
+statement level, but the same call inside a protected function does
+not land on the caller's table in this subset, where upstream's
+shared table would show it mutated.
+**What the probe must decide:** whether the write-back reaches a
+plain-name argument resolved through the protected call's captured
+frames (statement form inside the `pcall` function, an upvalue
+variant, a comparator-driven sort), whether a suspension inside the
+protected mutation replays the write-back exactly once, and whether
+an error mid-mutation stays atomic — each shape minted with a unit
+test or kept `blocked(pcall-table-writeback)` precisely.
+**Why it fits the tier (`deep`):** pure `runtime.rs` call and
+write-back plumbing under deterministic replay, the slice-26/27/28
+pattern; no new Horizon API is needed.
 **In-game assertion:** the probe pins the exact first element before
-minting; candidate shape — `goto skip print("bad") ::skip:: print("ok")`
-printing exactly `ok`, with `SELFTEST=goto` inverting it (to `bad`)
-to `FAIL`/`EXIT:1` at the new phase, phases V–AY green in the same
-run. (`require`/`dofile` and the `os.run` family stay
-`blocked(fs-loadfile)`; slice 41/42's
+minting; candidate shape — `local t = {3, 1, 2} pcall(function()
+table.sort(t) end) print(t[1], t[2], t[3])` printing exactly `1`,
+`2`, `3` tab-separated, with `SELFTEST=pcallwriteback` inverting it
+(to the unsorted `3`, `2`, `1`) to `FAIL`/`EXIT:1` at the new phase,
+phases V–AZ green in the same run. (`require`/`dofile` and the
+`os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
 `blocked(libvalues: alias-mutation)` stays recorded open, with
 slices 34/35/36's term blocks, slice 37's
 `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
 slice 33's coroutine blocks, slice 32's
 `blocked(no-newindex-intermediate-index)` and
 `blocked(newindex-helper-rawset)`, and slice 28's
-`blocked(pcall-table-writeback)` and
 `blocked(invalid-order-detection)`.)
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.41, 291,387 B, sha256 `2f96d65c98538163821985f6b779184c7cd28357f5c2c5a8e2f49c2cbb5f6be2`, 186 entries, at the pin
+**Current — 0.2.42, 296,857 B, sha256 `f22e82382c7c32ee8b8bf14068f7510a2c756ed36705aa74d8b0b8b32c7dbe9c`, 186 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-43 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `goto-probe-0.2.42.md` (the
+per-shape probe with the oracle values; `goto-oracle-0.2.42.lua`/`.log` and
+`goto-oracle2-0.2.42.lua`/`.log` beside it, exit 0),
+`red-0.2.42-goto.log` (the runtime red run, `442 passed; 13 failed`, `TEST_EXIT:101`),
+`goto-0.2.42-green1.log` (the green run, **455 passed**),
+`goto-0.2.42-ladder.log` (fmt --check 0 after the scoped-local fmt step, clippy `-D warnings` 0, **455 passed**; the clean rerun overwrote the first ladder log in place, whose `FMT_EXIT:1` is recorded in Slice 43),
+`goto-0.2.42-build.log` (two lock-free builds `cmp`-identical),
+`goto-0.2.42-check-fits.log` (`check` 0 and `fits` 0, `--build` naming the full pin sha),
+`goto-0.2.42-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.42`; the forwarded launcher attempt's
+exit 127 is in `goto-0.2.42-launcher-build-fwd.log`, and the
+forwarded e2e step's logged failure is in `goto-0.2.42-e2e-fwd.log`),
+`goto-0.2.42-verify-package.log` (the fresh verify run, exit 0),
+and `e2e-default.log` (phases A–AZ, G;
+phase AZ printing exactly `ok`, `3`, `1|3|done`, `ok`, `ok`, `nil`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK/AL/AM/AN/AO/AP/AQ/AR/AS/AT/AU/AV/AW/AX/AY green earlier in the same run) /
+`e2e-selftest-goto.log` (`FAIL` + `EXIT:1` at phase AZ, expected
+`bad`, got `ok`) — the same selftest log is copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.42; `check-e2e-logs.py computercraft --strict` counts both copies (78 logs).
+
+**Previous — 0.2.41, 291,387 B, sha256 `2f96d65c98538163821985f6b779184c7cd28357f5c2c5a8e2f49c2cbb5f6be2`, 186 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-42 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `libvalues2-probe-0.2.41.md` (the
 per-shape probe with the oracle values; `libvalues2-oracle-0.2.41.lua`/`.log`

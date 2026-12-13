@@ -219,8 +219,16 @@ name = "CC: Tweaked"
 # table resumes with its plain-name write-back, and a stored rednet
 # receive suspends and replays like the named call. Mutation through a
 # stored copy stays copy-local (blocked(libvalues: alias-mutation)).
+# 0.2.42 is Lua 5.2 goto and labels, probe first: `goto <label>` and
+# `::<label>::` jump forward and backward within a block, out of nested
+# blocks and loops (out of `repeat` without evaluating `until`), and
+# inside a function to its own labels, under deterministic replay; a
+# label may end a block (the continue idiom). Lua's compile-time refusals
+# are minted as syntax errors: no visible label (undefined, into a nested
+# or sibling block, or across a function boundary), a duplicate visible
+# label, and a goto that jumps into the scope of a local.
 # The registry entry, the file name and the release must agree.
-version = "0.2.41"
+version = "0.2.42"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -492,6 +500,14 @@ the modem network through the stored table — a stored receive suspending
 and replaying exactly as the named call does — with rednet's three
 channel constants reading as values. Mutation through a stored copy of
 any library stays copy-local (blocked(libvalues: alias-mutation)).
+At 0.2.42 the subset has Lua 5.2 `goto` and labels: `goto skip
+print("bad") ::skip:: print("ok")` prints exactly ok, a backward goto
+loops, a label at the end of a loop body is the continue idiom, a goto
+leaves nested blocks and loops (and `repeat` without evaluating its
+`until`), and a function jumps to its own labels — all transient per
+pass, so a suspension replays the same jump. A goto with no visible
+label, a duplicate label, and a goto jumping into a local's scope are
+syntax errors, as upstream refuses them.
 Complete CCPL source inside the
 package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
