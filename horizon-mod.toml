@@ -253,11 +253,24 @@ name = "CC: Tweaked"
 # plain-assignment slot that receives it, per-value and slot-precise
 # (an equal-content distinct table and a fresh-copy return adopt
 # nothing), with partial mutations before an error persisting and a
-# suspension replaying exactly once. The table-field, nested-call,
+# suspension replaying exactly once. The nested-call,
 # direct-call-argument, vararg and pcall-return shapes stay
 # copy-local (blocked(pcall-table-writeback: call-return-alias: ...)).
+# 0.2.46 carries that write-back through a same-frame table field,
+# probe first: constructor-field provenance (`box = {v = x}`) and
+# field-assignment provenance register the field path below the
+# root slot, so a sort, insert or direct index mutation through
+# `box.v` (nested paths included), a helper parameter receiving the
+# field, and a local alias read from the field all adopt onto the
+# tracked slot, with partial mutations persisting through an error
+# and a suspension replaying exactly once; a whole-field rebind
+# untracks the field and a wrong or equal-content field adopts
+# nothing. A call return into a field, a computed key and a field
+# returned across a helper parameter stay copy-local
+# (blocked(pcall-table-writeback: call-return-alias: table-field:
+# ...)).
 # The registry entry, the file name and the release must agree.
-version = "0.2.45"
+version = "0.2.46"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -563,8 +576,20 @@ value), a plain-assignment receive and a return-of-call, with
 partial mutations before an error persisting through the catch and
 a suspension replaying exactly once; an equal-content distinct
 table and a fresh-copy return adopt nothing, slot-precisely. The
-table-field, nested-call, direct-call-argument, vararg and
-pcall-return shapes stay copy-local, blocked by symbol.
+nested-call, direct-call-argument, vararg and pcall-return shapes
+stay copy-local, blocked by symbol.
+At 0.2.46 the write-back also follows a tracked table into a
+same-frame table field -- `pcall(function(x) local box = {v = x}
+table.sort(box.v) end, t)` prints exactly 1, 2, 3 tab-separated
+from {3, 1, 2} -- through constructor-field and field-assignment
+provenance, nested field paths, a helper parameter receiving the
+field, a local alias read from the field and direct index
+mutations through the field, with partial mutations persisting
+through an error and a suspension replaying exactly once; a
+whole-field rebind untracks the field, and a wrong or
+equal-content field adopts nothing. A call return into a field, a
+computed key and a field returned across a helper parameter stay
+copy-local, blocked by symbol.
 Complete CCPL source inside the
 package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]

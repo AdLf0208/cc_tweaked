@@ -4007,8 +4007,25 @@ fn is_term_builtin(builtin: BuiltinFunction) -> bool {
 /// rebind to a non-tracked value untracks the slot (the snapshot of
 /// earlier mutations survives). Transient like `vararg_stack`: a
 /// suspension abandons the pass and replay re-derives the track.
+/// Slice 47: constructor-field provenances — (path from a root
+/// table, track indices) per tracked leaf.
+type FieldProvenances = Vec<(Vec<Value>, Vec<usize>)>;
+
+/// Slice 47: provenances pending registration for new locals —
+/// (local name, path, track indices).
+type LocalFieldRegistrations = Vec<(String, Vec<Value>, Vec<usize>)>;
+
 struct PcallTrack {
     slots: Vec<(Frame, String)>,
+    /// Slice 47: same-frame table fields whose value originated from
+    /// a tracked slot (constructor provenance `box = {v = x}`, a
+    /// field assignment `box.v = x`, nested constructors): the root
+    /// slot, and the literal key path from the root table to the
+    /// tracked table. A mutation through such a field (a table
+    /// builtin written back to it, or an index assignment below it)
+    /// snapshots onto this track exactly like a plain tracked slot;
+    /// a whole-field rebind untracks it. Transient like `slots`.
+    fields: Vec<(Frame, String, Vec<Value>)>,
     snapshot: Option<Value>,
 }
 
@@ -4766,6 +4783,16 @@ impl Machine<'_> {
                 .slot_frame(name)
                 .map(|frame| self.tracks_of_slot(&frame, name))
                 .unwrap_or_default(),
+            // Slice 47: a registered field read carries the field's
+            // tracks (a local alias, a same-frame closure's return).
+            Expr::Index { .. } if matches!(value, Value::Table(_)) => {
+                Self::literal_index_path(expression)
+                    .and_then(|(root, path)| {
+                        self.slot_frame(&root)
+                            .map(|frame| self.tracks_of_field(&frame, &root, &path))
+                    })
+                    .unwrap_or_default()
+            }
             Expr::Call { .. } | Expr::CallValue { .. } | Expr::MethodCall { .. } => self
                 .last_call_return_tracks
                 .first()
@@ -4854,9 +4881,11 @@ impl Machine<'_> {
                     self.tick()?;
                     let (answered, writeback) = self.table_builtin_multi(builtin, &arguments)?;
                     if let Some((index, value)) = writeback
-                        && let Some(Expr::Name(name)) = args.get(index)
+                        && let Some(target) = args.get(index)
                     {
-                        self.assign(name, value);
+                        // Slice 47: an indexed field target inside a
+                        // protected call takes the mutated table too.
+                        self.writeback_table_arg(target, value)?;
                     }
                     return Ok(answered);
                 }
@@ -4948,9 +4977,9 @@ impl Machine<'_> {
                     self.tick()?;
                     let (answered, writeback) = self.table_builtin_multi(builtin, &arguments)?;
                     if let Some((index, value)) = writeback
-                        && let Some(Expr::Name(name)) = args.get(index)
+                        && let Some(target) = args.get(index)
                     {
-                        self.assign(name, value);
+                        self.writeback_table_arg(target, value)?;
                     }
                     return Ok(answered);
                 }
@@ -5011,10 +5040,8 @@ impl Machine<'_> {
                     let builtin = *builtin;
                     self.tick()?;
                     let (answered, writeback) = self.table_builtin_multi(builtin, &arguments)?;
-                    if let Some((0, value)) = writeback
-                        && let Expr::Name(receiver) = &**base
-                    {
-                        self.assign(receiver, value);
+                    if let Some((0, value)) = writeback {
+                        self.writeback_table_arg(base, value)?;
                     }
                     return Ok(answered);
                 }
@@ -5027,6 +5054,16 @@ impl Machine<'_> {
                         && let Some(frame) = self.slot_frame(receiver)
                     {
                         for track in self.tracks_of_slot(&frame, receiver) {
+                            pending.push((0, track));
+                        }
+                    }
+                    // Slice 47: a registered-field receiver registers
+                    // its method's self parameter likewise.
+                    if matches!(&**base, Expr::Index { .. })
+                        && let Some((root, path)) = Self::literal_index_path(base)
+                        && let Some(frame) = self.slot_frame(&root)
+                    {
+                        for track in self.tracks_of_field(&frame, &root, &path) {
                             pending.push((0, track));
                         }
                     }
@@ -7320,6 +7357,22 @@ impl Machine<'_> {
                         })
                         .collect()
                 };
+                // Slice 47: constructor-field provenances for the
+                // new locals, read from the pre-insert scopes (a
+                // leaf naming the new local still denotes the outer
+                // slot, as Lua evaluates the explist first).
+                let mut field_registrations: LocalFieldRegistrations = Vec::new();
+                if !self.pcall_tracks.is_empty() {
+                    for (index, name) in names.iter().enumerate() {
+                        if let Some(constructor) = values.get(index) {
+                            let mut found: FieldProvenances = Vec::new();
+                            self.constructor_field_tracks(constructor, &[], &mut found);
+                            for (path, tracks) in found {
+                                field_registrations.push((name.clone(), path, tracks));
+                            }
+                        }
+                    }
+                }
                 for (index, name) in names.iter().enumerate() {
                     let value = resolved.get(index).cloned().unwrap_or(Value::Nil);
                     if let Some(scope) = self.scopes.last() {
@@ -7350,6 +7403,10 @@ impl Machine<'_> {
                                     Expr::Call { .. }
                                         | Expr::CallValue { .. }
                                         | Expr::MethodCall { .. }
+                                        // Slice 47: a read of a registered
+                                        // field registers the new local in
+                                        // the field's tracks likewise.
+                                        | Expr::Index { .. }
                                 )
                             )
                             && let Some(tracks) = value_tracks.get(index)
@@ -7357,6 +7414,17 @@ impl Machine<'_> {
                         {
                             let tracks = tracks.clone();
                             self.register_slot_in_tracks(scope.clone(), name, &tracks);
+                        }
+                    }
+                    // Slice 47: constructor fields whose value is a
+                    // table register their path below the new local.
+                    for (name, path, tracks) in &field_registrations {
+                        let stands_at_path = scope
+                            .borrow()
+                            .get(name)
+                            .and_then(|root| Self::get_at_path(root, path));
+                        if matches!(stands_at_path, Some(Value::Table(_))) {
+                            self.register_field_in_tracks(scope.clone(), name, path, tracks);
                         }
                     }
                 }
@@ -7424,6 +7492,11 @@ impl Machine<'_> {
                                 .slot_frame(src)
                                 .map(|src_frame| self.tracks_of_slot(&src_frame, src))
                                 .unwrap_or_default(),
+                            // Slice 47: a registered-field read keeps
+                            // its tracks into a plain-name target.
+                            Some(field_read @ Expr::Index { .. }) => {
+                                self.expr_static_tracks(field_read)
+                            }
                             _ if from_call && matches!(value, Value::Table(_)) => {
                                 value_tracks.get(index).cloned().unwrap_or_default()
                             }
@@ -7435,7 +7508,66 @@ impl Machine<'_> {
                             self.register_slot_in_tracks(frame, name, &rhs_tracks);
                         }
                     }
+                    // Slice 47: an indexed target at or below a
+                    // registered field decides its registration by
+                    // provenance: a constructor right-hand side
+                    // re-registers its tracked leaves below the
+                    // target path, a tracked plain-name or
+                    // field-read right-hand side registers the
+                    // target field itself, anything else untracks
+                    // what stood at or below the path (a mutation
+                    // *through* a field, target below it, leaves the
+                    // field's registration untouched and snapshots
+                    // in `assign_target`).
+                    let mut field_registration: Option<(String, FieldProvenances)> = None;
+                    // A plain-name target is the empty path below its
+                    // own root: a constructor right-hand side registers
+                    // its fields there, and a tracked name right-hand
+                    // side is filtered by the root-tracked guard in
+                    // `register_field_in_tracks`.
+                    let indexed_target = match target {
+                        Expr::Name(name) => Some((name.clone(), Vec::new())),
+                        Expr::Index { .. } => Self::literal_index_path(target),
+                        _ => None,
+                    };
+                    if !self.pcall_tracks.is_empty()
+                        && let Some((root, path)) = indexed_target
+                    {
+                        let registrations: FieldProvenances = match values.get(index) {
+                            Some(constructor @ Expr::Table(_)) => {
+                                let mut found = Vec::new();
+                                self.constructor_field_tracks(constructor, &path, &mut found);
+                                found
+                            }
+                            Some(rhs) => {
+                                let tracks = self.expr_static_tracks(rhs);
+                                if tracks.is_empty() || !matches!(value, Value::Table(_)) {
+                                    Vec::new()
+                                } else {
+                                    vec![(path.clone(), tracks)]
+                                }
+                            }
+                            None => Vec::new(),
+                        };
+                        if let Some(frame) = self.slot_frame(&root) {
+                            self.untrack_fields_under(&frame, &root, &path);
+                        }
+                        field_registration = Some((root, registrations));
+                    }
                     self.assign_target(target, value)?;
+                    if let Some((root, registrations)) = field_registration
+                        && let Some(frame) = self.slot_frame(&root)
+                    {
+                        let root_value = frame.borrow().get(&root).cloned();
+                        for (path, tracks) in registrations {
+                            let stands_at_path = root_value
+                                .as_ref()
+                                .and_then(|root| Self::get_at_path(root, &path));
+                            if matches!(stands_at_path, Some(Value::Table(_))) {
+                                self.register_field_in_tracks(frame.clone(), &root, &path, &tracks);
+                            }
+                        }
+                    }
                 }
             }
             Stmt::Call(expression) => {
@@ -7754,6 +7886,29 @@ impl Machine<'_> {
         }
         if let Some(tracked_root) = tracked_root {
             self.note_tracked_assign(&frame, &root, &tracked_root);
+            // Slice 47: an index assignment below a registered field
+            // (`box.v[1] = …`) mutates the tracked table through the
+            // field: the table now at the field path becomes the
+            // track's snapshot. A whole-field assignment (keys equal
+            // to the path) is a rebind, decided by the assignment
+            // statement's registration, not here.
+            let mut field_notes: Vec<(usize, Value)> = Vec::new();
+            for (track_index, track) in self.pcall_tracks.iter().enumerate() {
+                for (field_frame, field_root, field_path) in &track.fields {
+                    if Rc::ptr_eq(field_frame, &frame)
+                        && field_root == &root
+                        && field_path.len() < keys.len()
+                        && keys[..field_path.len()] == field_path[..]
+                        && let Some(inner) = Self::get_at_path(&tracked_root, field_path)
+                        && matches!(inner, Value::Table(_))
+                    {
+                        field_notes.push((track_index, inner));
+                    }
+                }
+            }
+            for (track_index, inner) in field_notes {
+                self.sync_track_snapshot(track_index, &inner);
+            }
         }
         Ok(())
     }
@@ -7913,23 +8068,296 @@ impl Machine<'_> {
         }
     }
 
+    /// Slice 47: the literal key path of an indexed expression
+    /// rooted at a plain name (`box.w.v`) — `Some((root, keys))` —
+    /// when every key is a string or number literal. A computed key
+    /// (`box[k]`) registers nothing
+    /// (`blocked(pcall-table-writeback: call-return-alias:
+    /// table-field: computed-key)`).
+    fn literal_index_path(expression: &Expr) -> Option<(String, Vec<Value>)> {
+        let mut keys = Vec::new();
+        let mut at = expression;
+        loop {
+            match at {
+                Expr::Name(name) => {
+                    keys.reverse();
+                    return Some((name.clone(), keys));
+                }
+                Expr::Index { base, key } => {
+                    keys.push(match &**key {
+                        Expr::Str(text) => Value::Str(text.clone()),
+                        Expr::Number(number) => Value::Number(*number),
+                        _ => return None,
+                    });
+                    at = base;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// The live track indices holding the field at `path` below the
+    /// root slot `(frame, root)` (slice 47).
+    fn tracks_of_field(&self, frame: &Frame, root: &str, path: &[Value]) -> Vec<usize> {
+        self.pcall_tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| {
+                track
+                    .fields
+                    .iter()
+                    .any(|(field_frame, field_root, field_path)| {
+                        Rc::ptr_eq(field_frame, frame) && field_root == root && field_path == path
+                    })
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The tracks an expression's value provably arrived through
+    /// without evaluating anything: a tracked plain name's slots, or
+    /// a registered field's tracks (slice 47). Anything else (a call
+    /// — `blocked(...: table-field: call-return-into-field)` — a
+    /// vararg, a computed key) arrives trackless.
+    fn expr_static_tracks(&self, expression: &Expr) -> Vec<usize> {
+        match expression {
+            Expr::Name(name) => self
+                .slot_frame(name)
+                .map(|frame| self.tracks_of_slot(&frame, name))
+                .unwrap_or_default(),
+            Expr::Index { .. } => Self::literal_index_path(expression)
+                .and_then(|(root, path)| {
+                    self.slot_frame(&root)
+                        .map(|frame| self.tracks_of_field(&frame, &root, &path))
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Registers the field at `path` below `(frame, root)` in each
+    /// named track (slice 47), except a track that already holds the
+    /// root as a plain slot: a field on a tracked root rides that
+    /// root's whole-value snapshot instead (the Q probe shape).
+    fn register_field_in_tracks(
+        &mut self,
+        frame: Frame,
+        root: &str,
+        path: &[Value],
+        tracks: &[usize],
+    ) {
+        let root_tracks = self.tracks_of_slot(&frame, root);
+        for &index in tracks {
+            if root_tracks.contains(&index) {
+                continue;
+            }
+            if let Some(track) = self.pcall_tracks.get_mut(index)
+                && !track
+                    .fields
+                    .iter()
+                    .any(|(field_frame, field_root, field_path)| {
+                        Rc::ptr_eq(field_frame, &frame) && field_root == root && field_path == path
+                    })
+            {
+                track
+                    .fields
+                    .push((frame.clone(), root.to_owned(), path.to_vec()));
+            }
+        }
+    }
+
+    /// Removes every registered field at or below `prefix` under the
+    /// root slot (slice 47: a whole-field or ancestor rebind).
+    fn untrack_fields_under(&mut self, frame: &Frame, root: &str, prefix: &[Value]) {
+        for track in &mut self.pcall_tracks {
+            track
+                .fields
+                .retain(|(field_frame, field_root, field_path)| {
+                    !(Rc::ptr_eq(field_frame, frame)
+                        && field_root == root
+                        && field_path.starts_with(prefix))
+                });
+        }
+    }
+
+    /// The value at `path` below `value`, if the walk stays inside
+    /// tables (slice 47).
+    fn get_at_path(value: &Value, path: &[Value]) -> Option<Value> {
+        let mut current = value.clone();
+        for key in path {
+            let Value::Table(table) = &current else {
+                return None;
+            };
+            current = table.get(key).ok()?;
+        }
+        Some(current)
+    }
+
+    /// Stores `replacement` at `path` below `value` (slice 47 field
+    /// synchronisation); `false` when an intermediate is missing or
+    /// not a table.
+    fn set_at_path(value: &mut Value, path: &[Value], replacement: Value) -> bool {
+        if path.is_empty() {
+            *value = replacement;
+            return true;
+        }
+        let mut current = value;
+        for key in &path[..path.len() - 1] {
+            current = match current {
+                Value::Table(table) => match table.entry_mut(key) {
+                    Ok(entry) => entry,
+                    Err(_) => return false,
+                },
+                _ => return false,
+            };
+        }
+        match current {
+            Value::Table(table) => table.set(path[path.len() - 1].clone(), replacement).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Slice 47: the field provenances inside a table constructor
+    /// expression — for every leaf whose value statically arrives
+    /// through a tracked slot or registered field (a plain tracked
+    /// name in the minted shapes), the path from the constructor's
+    /// root table to that leaf, prefixed by `prefix`. Nested
+    /// constructors recurse; a call leaf contributes nothing
+    /// (`blocked(...: table-field: call-return-into-field)`), as
+    /// does a computed keyed field.
+    fn constructor_field_tracks(
+        &self,
+        expression: &Expr,
+        prefix: &[Value],
+        out: &mut FieldProvenances,
+    ) {
+        let Expr::Table(fields) = expression else {
+            return;
+        };
+        let mut position = 0usize;
+        for field in fields {
+            let (key, value): (Value, &Expr) = match field {
+                TableField::Positional(value) => {
+                    position += 1;
+                    (Value::Number(position as f64), value)
+                }
+                TableField::Named(name, value) => (Value::Str(name.clone()), value),
+                TableField::Keyed(key_expression, value) => {
+                    let key = match key_expression {
+                        Expr::Str(text) => Value::Str(text.clone()),
+                        Expr::Number(number) => Value::Number(*number),
+                        _ => continue,
+                    };
+                    (key, value)
+                }
+            };
+            let mut path = prefix.to_vec();
+            path.push(key);
+            if matches!(value, Expr::Table(_)) {
+                self.constructor_field_tracks(value, &path, out);
+            } else {
+                let tracks = self.expr_static_tracks(value);
+                if !tracks.is_empty() {
+                    out.push((path, tracks));
+                }
+            }
+        }
+    }
+
     /// One mutation event on a tracked slot (slice 45): the value
     /// becomes the track's snapshot and every tracked slot is
     /// synchronised to it, so the owned copies read as the one
     /// shared table they stand for inside the protected call.
+    /// Slice 47: registered fields of the track are synchronised to
+    /// the same snapshot at their paths.
     fn note_tracked_assign(&mut self, frame: &Frame, name: &str, value: &Value) {
-        for track in &mut self.pcall_tracks {
-            if track
-                .slots
-                .iter()
-                .any(|(slot_frame, slot_name)| Rc::ptr_eq(slot_frame, frame) && slot_name == name)
-            {
-                track.snapshot = Some(value.clone());
-                let slots = track.slots.clone();
-                for (slot_frame, slot_name) in slots {
-                    slot_frame.borrow_mut().insert(slot_name, value.clone());
+        let hits: Vec<usize> = self
+            .pcall_tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| {
+                track.slots.iter().any(|(slot_frame, slot_name)| {
+                    Rc::ptr_eq(slot_frame, frame) && slot_name == name
+                })
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for index in hits {
+            self.sync_track_snapshot(index, value);
+        }
+    }
+
+    /// Adopts `value` as track `index`'s snapshot and synchronises
+    /// every plain slot and registered field of the track to it
+    /// (slices 45/47). Field roots that are themselves plain slots
+    /// of the same track are skipped: the plain synchronisation
+    /// already wrote them.
+    fn sync_track_snapshot(&mut self, index: usize, value: &Value) {
+        let Some(track) = self.pcall_tracks.get_mut(index) else {
+            return;
+        };
+        track.snapshot = Some(value.clone());
+        let slots = track.slots.clone();
+        let fields = track.fields.clone();
+        for (slot_frame, slot_name) in &slots {
+            slot_frame
+                .borrow_mut()
+                .insert(slot_name.clone(), value.clone());
+        }
+        for (root_frame, root_name, path) in &fields {
+            if slots.iter().any(|(slot_frame, slot_name)| {
+                Rc::ptr_eq(slot_frame, root_frame) && slot_name == root_name
+            }) {
+                continue;
+            }
+            let mut root_value = match root_frame.borrow().get(root_name) {
+                Some(current) => current.clone(),
+                None => continue,
+            };
+            if Self::set_at_path(&mut root_value, path, value.clone()) {
+                root_frame
+                    .borrow_mut()
+                    .insert(root_name.clone(), root_value);
+            }
+        }
+    }
+
+    /// Slice 47: writes a mutating table builtin's answered table
+    /// back to its target argument expression — a plain name (the
+    /// slice-28 door), or, inside a protected call, an indexed
+    /// field: the mutated table lands in the field either way, and
+    /// a registered field's tracks adopt it as their snapshot.
+    /// Outside a protected call an indexed target keeps the prior
+    /// copy semantics.
+    fn writeback_table_arg(&mut self, expression: &Expr, value: Value) -> FlowResult<()> {
+        match expression {
+            Expr::Name(name) => {
+                self.assign(name, value);
+                Ok(())
+            }
+            Expr::Index { .. } if !self.pcall_tracks.is_empty() => {
+                let Some((root, path)) = Self::literal_index_path(expression) else {
+                    return Ok(());
+                };
+                let frame = self.slot_frame(&root);
+                let registered = frame
+                    .as_ref()
+                    .map(|frame| self.tracks_of_field(frame, &root, &path))
+                    .unwrap_or_default();
+                match self.assign_target(expression, value.clone()) {
+                    Ok(()) => {
+                        if frame.is_some() && matches!(value, Value::Table(_)) {
+                            for index in registered {
+                                self.sync_track_snapshot(index, &value);
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(Abort::Error(_)) => Ok(()),
+                    Err(aborted) => Err(aborted),
                 }
             }
+            _ => Ok(()),
         }
     }
 
@@ -7949,6 +8377,16 @@ impl Machine<'_> {
                     pending.push((index, track));
                 }
             }
+            // Slice 47: a registered field argument registers the
+            // callee's parameter in the field's tracks.
+            if matches!(arg, Expr::Index { .. })
+                && let Some((root, path)) = Self::literal_index_path(arg)
+                && let Some(frame) = self.slot_frame(&root)
+            {
+                for track in self.tracks_of_field(&frame, &root, &path) {
+                    pending.push((index, track));
+                }
+            }
         }
         pending
     }
@@ -7960,6 +8398,13 @@ impl Machine<'_> {
         if let Some(frame) = frame {
             let tracked_value = (!self.pcall_tracks.is_empty()).then(|| value.clone());
             frame.borrow_mut().insert(name.to_owned(), value);
+            // Slice 47: a plain-name write replaces the root table,
+            // so fields provenanced into the old root no longer
+            // stand where they were registered.
+            if !self.pcall_tracks.is_empty() {
+                let name = name.to_owned();
+                self.untrack_fields_under(&frame, &name, &[]);
+            }
             // Slice 45: an assignment to a tracked slot is a
             // mutation event for its track (statement-form table
             // builtins, rawset/setmetatable doors and plain indexed
@@ -9129,9 +9574,11 @@ impl Machine<'_> {
             return match self.table_builtin_multi(builtin, arguments.get(1..).unwrap_or(&[])) {
                 Ok((answered, writeback)) => {
                     if let Some((index, value)) = writeback
-                        && let Some(Expr::Name(name)) = expressions.get(index + 1)
+                        && let Some(target) = expressions.get(index + 1)
                     {
-                        self.assign(name, value);
+                        // Slice 47: a plain name, or a field of one
+                        // (pcall(table.insert, box.v) and kin).
+                        self.writeback_table_arg(target, value)?;
                     }
                     let mut out = vec![Value::Bool(true)];
                     out.extend(answered);
@@ -9181,6 +9628,7 @@ impl Machine<'_> {
                     .clone()
                     .map(|frame| vec![(frame, name.clone())])
                     .unwrap_or_default(),
+                fields: Vec::new(),
                 snapshot: None,
             });
             let mut pending = vec![(0, track_index)];
@@ -16018,12 +16466,69 @@ mod tests {
     fn pcall_table_writeback_call_return_blocked_parts() {
         // Slice 46: the five shapes the probe leaves blocked stay
         // copy-local, each pinned at its unsorted reading.
-        // table.sort(box.v): the field's provenance is the
-        // constructor's (blocked(pcall-table-writeback:
-        // call-return-alias: table-field)).
+        // Slice 47 discharges the table-field shape proper (see
+        // pcall_table_writeback_table_field); its three remaining
+        // parts stay blocked here, with the precision bounds.
+        // Wrong field with equal content: sorting box.w leaves t
+        // (and the tracked box.v provenance adopts nothing).
         assert_eq!(
             out(
-                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x, w = {3, 1, 2}} table.sort(box.w) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A whole-field rebind untracks the field: sorting the fresh
+        // table (or mutating it directly afterwards) leaves t.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} box.v = {3, 1, 2} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} box.v = {9, 8} box.v[1] = 7 end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // Equal-content distinct table in the field (through identity):
+        // slot-precise, never a content match.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = id({3, 1, 2})} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A call return into a constructor field is not captured
+        // (blocked(pcall-table-writeback: call-return-alias:
+        // table-field: call-return-into-field)).
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = id(x)} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local box = {} box.v = id(x) table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A computed key does not register
+        // (blocked(pcall-table-writeback: call-return-alias:
+        // table-field: computed-key)).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local k = \"v\" table.sort(box[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A field returned across a helper parameter does not carry
+        // its provenance back (blocked(pcall-table-writeback:
+        // call-return-alias: table-field: helper-return-field)).
+        assert_eq!(
+            out(
+                "local function get(b) return b.v end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = get(box) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
             ),
             ["true\t3\t1\t2"]
         );
@@ -16074,6 +16579,163 @@ mod tests {
             65_536, 65_537, "hello", 3.0,
         )];
         let program = "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local y = id(x) local e, c = os.pullEvent('modem_message') table.sort(y) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_table_field() {
+        // Slice 47: the pinned candidate — constructor-field
+        // provenance (box.v originated from the tracked slot x).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The same constructor through a plain assignment.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box box = {v = x} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Field-assignment provenance: box.v = x registers the field.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {} box.v = x table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A positional constructor field (box[1]) registers too.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {x} table.sort(box[1]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Direct index mutation through the field.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} box.v[1] = 9 end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t9\t1\t2"]
+        );
+        // … and a field-read local afterwards sees and sorts it.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} box.v[1] = 9 local y = box.v table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t9"]
+        );
+        // A stored builtin sorts through the field.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local f = table.sort local box = {v = x} f(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // table.insert through the field.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} table.insert(box.v, 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // Field-through-helper: the helper's parameter registers.
+        assert_eq!(
+            out(
+                "local function s(u) table.sort(u) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} s(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Nested constructor field, sort and direct mutation.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} table.sort(box.w.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} box.w.v[1] = 9 end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t9\t1\t2"]
+        );
+        // A field-read local (and a plain-assignment alias of it).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = box.v table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y y = box.v table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A same-frame closure returning the field carries its tracks.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local function get() return box.v end local y = get() table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Read-back: after the field sort, the field and the tracked
+        // parameter read the sorted snapshot inside the call.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} table.sort(box.v) print(box.v[1], x[1]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["1\t1", "true\t1\t2\t3"]
+        );
+        // Errors after a field mutation persist through the catch.
+        assert_eq!(
+            out(
+                r#"local t = {3, 1, 2} local ok, e = pcall(function(x) local box = {v = x} box.v[1] = 9 error("x") end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tx\t9\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                r#"local t = {3, 1, 2} local ok, e = pcall(function(x) local box = {v = x} table.sort(box.v) error("x") end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tx\t1\t2\t3"]
+        );
+        // A field on a tracked root alias rides the whole-root
+        // snapshot: t's array prefix is unchanged, t.v sorts.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = {9, 8, 7} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3], t.v[1])"
+            ),
+            ["true\t3\t1\t2\t7"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_table_field_suspension_replays() {
+        // Slice 47: a suspension after the field provenance exists
+        // adopts nothing on the suspended pass and exactly once
+        // after replay re-derives the constructor and registration.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local e, c = os.pullEvent('modem_message') table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])";
         let (outcome, lines) = events_run(program, &[]);
         assert_eq!(
             outcome,
