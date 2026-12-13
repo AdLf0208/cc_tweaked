@@ -315,8 +315,28 @@ name = "CC: Tweaked"
 # of the pcall result, the vararg identity and the direct-call
 # builtin argument stay copy-local, blocked by symbol, beside the
 # three table-field parts.
+# 0.2.50 carries that write-back through a pcall-return alias whose
+# protected argument is a registered table field, probe first: the
+# pcall door registers the protected function's first parameter in
+# the outer tracks the field arrived through and forwards its
+# return tracks verbatim -- `pcall(function(x) local box = {v = x}
+# local ok2, y = pcall(function(z) return z end, box.v)
+# table.sort(y) end, t)` prints exactly 1, 2, 3 tab-separated from
+# {3, 1, 2} -- through a field assignment, a positional field, a
+# nested field path, a field-read alias, a direct sort inside the
+# inner function, multi-return picks, insert and a helper sort,
+# with partial mutations persisting through an error and a
+# suspension replaying exactly once; a wrong field, an
+# equal-content or fresh field value, a fresh-copy return and a
+# parameter-rebinding inner function adopt nothing, and the error
+# answer carries no tracks. A nested call as the inner protected
+# argument, a direct index pick of the pcall result, the vararg
+# identity, a computed key, a call return into the field and a
+# field on a tracked root stay copy-local, blocked by symbol,
+# beside the direct-call builtin argument and the other
+# table-field parts.
 # The registry entry, the file name and the release must agree.
-version = "0.2.49"
+version = "0.2.50"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -674,7 +694,24 @@ function adopt nothing, and the error answer carries no tracks.
 A field or a nested call as the inner protected argument, a
 direct index pick of the pcall result, the vararg identity and
 the direct-call builtin argument stay copy-local, blocked by
-symbol, beside the three table-field parts. Complete CCPL source
+symbol, beside the three table-field parts. At 0.2.50 the
+write-back also follows a pcall-return alias whose protected
+argument is a registered table field --
+`pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z)
+return z end, box.v) table.sort(y) end, t)` prints exactly 1, 2, 3
+tab-separated from {3, 1, 2} -- through a field assignment, a
+positional field, a nested field path, a field-read alias, a
+direct sort inside the inner function, multi-return picks,
+insert and a helper sort, with partial mutations persisting
+through an error and a suspension replaying exactly once; a
+wrong field, an equal-content or fresh field value, a
+fresh-copy return and a parameter-rebinding inner function
+adopt nothing, and the error answer carries no tracks. A nested
+call as the inner protected argument, a direct index pick of
+the pcall result, the vararg identity, a computed key, a call
+return into the field and a field on a tracked root stay
+copy-local, blocked by symbol, beside the direct-call builtin
+argument and the other table-field parts. Complete CCPL source
 inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as

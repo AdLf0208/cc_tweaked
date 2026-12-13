@@ -9630,7 +9630,11 @@ impl Machine<'_> {
     /// arrived through (`arg_tracks`, computed by the named door
     /// before this call armed its track); the builtin arm's answers
     /// are scalars or none and still carry no tracks, and the
-    /// declined shapes below keep their blocked parts.
+    /// declined shapes below keep their blocked parts. Slice 51:
+    /// a literal registered field as the first protected argument
+    /// registers the protected function's first parameter in the
+    /// field's own outer tracks and shifts its return tracks
+    /// verbatim, with no adoption arm of its own.
     fn pcall_writeback(
         &mut self,
         arguments: &[Value],
@@ -9660,6 +9664,53 @@ impl Machine<'_> {
                     // scalars or none, never the tracked table, so
                     // they carry no slot tracks (see `pcall` above).
                     self.clear_top_return_frame();
+                    Ok(Some(out))
+                }
+                Err(Abort::Error(error)) => {
+                    self.clear_top_return_frame();
+                    Ok(Some(vec![
+                        Value::Bool(false),
+                        Value::Str(error.message().to_owned()),
+                    ]))
+                }
+                Err(
+                    aborted @ Abort::Suspend { .. }
+                    | aborted @ Abort::Halt
+                    | aborted @ Abort::Yield(_),
+                ) => Err(aborted),
+            };
+        }
+        // Slice 51: a function callee whose first protected
+        // argument is a literal registered field (`box.v`,
+        // `box.w.v`, `box[1]`) registers its first parameter in
+        // the outer live tracks the field arrived through
+        // (`arg_tracks`, computed by the named door before this
+        // call) — no track is armed here, so mutations through
+        // the parameter sync the outer tracks directly, and the
+        // protected function's return tracks are outer indices
+        // verbatim, shifted past the status boolean exactly as
+        // the plain door's no-argument case shifts them. A field
+        // with no registration (wrong, fresh or equal-content
+        // values, a computed key, a call return into the field, a
+        // field on a tracked root) has empty tracks and declines
+        // below, keeping its precise blocked symbol.
+        if let Value::Function(function) = callee
+            && let Some(expression @ Expr::Index { .. }) = expressions.get(1)
+            && matches!(arguments.get(1), Some(Value::Table(_)))
+            && Self::literal_index_path(expression).is_some()
+            && arg_tracks.get(1).is_some_and(|tracks| !tracks.is_empty())
+        {
+            let function = (**function).clone();
+            let pending: Vec<(usize, usize)> =
+                arg_tracks[1].iter().map(|&track| (0, track)).collect();
+            self.pending_param_tracks = Some(pending);
+            let called = self.call_function(&function, arguments.get(1..).unwrap_or(&[]));
+            self.pending_param_tracks = None;
+            return match called {
+                Ok(values) => {
+                    let mut out = vec![Value::Bool(true)];
+                    out.extend(values);
+                    self.shift_pcall_return_frame(None, &[]);
                     Ok(Some(out))
                 }
                 Err(Abort::Error(error)) => {
@@ -16649,16 +16700,42 @@ mod tests {
             ["true\t3\t1\t2"]
         );
         // pcall's own returns are minted at slice 50 (see
-        // pcall_table_writeback_pcall_return); the two parts the
-        // probe leaves declined stay copy-local. A field as the
-        // inner protected argument: the write-back door declines
-        // it (the argument is not a plain name) and declined
-        // writebacks forward nothing
-        // (blocked(pcall-table-writeback: call-return-alias:
-        // pcall-return: field-argument)).
+        // pcall_table_writeback_pcall_return), and a registered
+        // field as the inner protected argument at slice 51 (see
+        // pcall_table_writeback_pcall_return_field_arg); the parts
+        // the probe leaves declined stay copy-local. A computed
+        // key (blocked(pcall-table-writeback: call-return-alias:
+        // table-field: computed-key)) and a call return into the
+        // constructor field (blocked(pcall-table-writeback:
+        // call-return-alias: table-field:
+        // call-return-into-field)) arrive trackless and decline.
         assert_eq!(
             out(
-                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local k = \"v\" local ok2, y = pcall(function(z) return z end, box[k]) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = id(x)} local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A field on a tracked root carries no field registration
+        // (blocked(pcall-table-writeback: call-return-alias:
+        // pcall-return: field-argument: tracked-root)).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // At chunk level no track is live, so a field argument
+        // registers nothing (blocked(pcall-table-writeback:
+        // call-return-alias: pcall-return: field-argument)).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local box = {v = t} local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) print(ok2, t[1], t[2], t[3])"
             ),
             ["true\t3\t1\t2"]
         );
@@ -17469,6 +17546,185 @@ mod tests {
             "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) local e, c = os.pullEvent('modem_message') return z end, x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])",
             "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, x) local e, c = os.pullEvent('modem_message') table.sort(y) end, t) print(ok, t[1], t[2], t[3])",
             "local seen = false local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, x) table.sort(y, function(a, b) if not seen then seen = true local e, c = os.pullEvent('modem_message') end return a < b end) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            let (outcome, lines) = events_run(program, &[]);
+            assert_eq!(
+                outcome,
+                Outcome::Awaiting {
+                    filter: Some("modem_message".to_owned()),
+                    cursor: 0,
+                    timer: None,
+                },
+                "program: {program}"
+            );
+            assert!(
+                lines.is_empty(),
+                "a suspended pass prints nothing: {lines:?}"
+            );
+            let (outcome, lines) = events_run(program, &events);
+            assert_eq!(outcome, Outcome::Done, "program: {program}");
+            assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_field_arg() {
+        // Slice 51: an alias received through pcall's returns whose
+        // protected argument is a registered field registers from
+        // the field's outer tracks (the candidate from slice 50's
+        // Next slice).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Field-assignment provenance.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {} box.v = x local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A positional constructor field.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {x} local ok2, y = pcall(function(z) return z end, box[1]) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A nested field path.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local ok2, y = pcall(function(z) return z end, box.w.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A field-read alias as the argument (the slice-50 name arm).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local a = box.v local ok2, y = pcall(function(z) return z end, a) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A direct sort inside the inner function through the
+        // field argument, read back inside the outer call.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2 = pcall(function(z) table.sort(z) end, box.v) print(ok2, x[1], x[2], x[3]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3", "true\t1\t2\t3"]
+        );
+        // Multi-return picks through the field argument.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, a, y = pcall(function(z) return 0, z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, a, b = pcall(function(z) return z, z end, box.v) table.sort(b) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Error path: the partial mutation before the inner error
+        // persists; the error answer carries no tracks.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, e = pcall(function(z) z[1] = 9 error(\"x\") return z end, box.v) print(ok2, e, x[1], x[2], x[3]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\tx\t9\t1\t2", "true\t9\t1\t2"]
+        );
+        // Sorting through the alias, then an outer error.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok, e = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) error(\"after\") end, t) print(ok, e, t[1], t[2], t[3])"
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // Insert through the alias.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) return z end, box.v) table.insert(y, 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A helper sorting inside the inner function.
+        assert_eq!(
+            out(
+                "local function s(u) table.sort(u) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) s(z) return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Bounds adopt nothing, slot-precisely: a wrong field
+        // holding an equal-content distinct table.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x, w = {3, 1, 2}} local ok2, y = pcall(function(z) return z end, box.w) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // An equal-content field value.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = {3, 1, 2}} local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A fresh field assignment.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {} box.v = {3, 1, 2} local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A whole-field rebind untracks the field.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} box.v = {3, 1, 2} local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A fresh-copy return.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) return {z[1], z[2], z[3]} end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A parameter-rebinding inner function.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) z = {9, 8, 7} return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A vararg identity through the field argument: the pack
+        // carries no slot tracks
+        // (blocked(pcall-table-writeback: call-return-alias:
+        // vararg-return)).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(...) return ... end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_field_arg_suspension_replays() {
+        // Slice 51: a suspension inside the inner protected fn,
+        // after the alias exists, and inside a comparator sorting
+        // through the alias each replay the registration and the
+        // forwarding exactly once.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) local e, c = os.pullEvent('modem_message') return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) return z end, box.v) local e, c = os.pullEvent('modem_message') table.sort(y) end, t) print(ok, t[1], t[2], t[3])",
+            "local seen = false local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) return z end, box.v) table.sort(y, function(a, b) if not seen then seen = true local e, c = os.pullEvent('modem_message') end return a < b end) end, t) print(ok, t[1], t[2], t[3])",
         ] {
             let (outcome, lines) = events_run(program, &[]);
             assert_eq!(
