@@ -2113,7 +2113,11 @@ pub enum LuaValue {
 /// call reaches the same implementation over the machine's terminal —
 /// or over the redirect target while `term.redirect` has retargeted it
 /// (slice 36); the recoloured kin are blocked by symbol on call.
-/// Every other named builtin (`print`, `os.pullEvent`, …)
+/// The `Os*`/`Peripheral*` variants are the os and peripheral libraries
+/// (slice 41): a field read mints the value and a named call reaches the
+/// same implementation through `invoke_multi`, so suspension, timers and
+/// multi-value answers ride one door either way.
+/// Every other named builtin (`print`, …)
 /// stays a name, not a value, as before. Equality is
 /// by kind, as a function's identity is; a builtin never equals a
 /// program-defined function. Like a function, a builtin has no snapshot
@@ -2275,6 +2279,60 @@ pub enum BuiltinFunction {
     TermCurrent,
     /// `term.native`: `blocked(term-redirect)` (no native-table value).
     TermNative,
+    /// `os.version`: the CraftOS version string (slice 41).
+    OsVersion,
+    /// `os.getComputerID` / `os.computerID`: this computer's id.
+    OsGetComputerID,
+    /// `os.getComputerLabel` / `os.computerLabel`: this computer's label.
+    OsGetComputerLabel,
+    /// `os.setComputerLabel`: set or clear the label.
+    OsSetComputerLabel,
+    /// `os.clock`: seconds since invocation start.
+    OsClock,
+    /// `os.time`: the ingame time of day.
+    OsTime,
+    /// `os.day`: the ingame day number.
+    OsDay,
+    /// `os.epoch`: the ingame epoch time.
+    OsEpoch,
+    /// `os.queueEvent`: enqueue an event on this computer's queue.
+    OsQueueEvent,
+    /// `os.startTimer`: start a timer, answering its id.
+    OsStartTimer,
+    /// `os.cancelTimer`: cancel a pending timer.
+    OsCancelTimer,
+    /// `os.setAlarm`: start an alarm, answering its id.
+    OsSetAlarm,
+    /// `os.cancelAlarm`: cancel a pending alarm.
+    OsCancelAlarm,
+    /// `os.sleep`: wait on a timer.
+    OsSleep,
+    /// `os.shutdown`: power this computer off.
+    OsShutdown,
+    /// `os.reboot`: restart this computer.
+    OsReboot,
+    /// `os.pullEvent`: take the next matching event, or suspend.
+    OsPullEvent,
+    /// `os.pullEventRaw`: take the next matching event with no filtering.
+    OsPullEventRaw,
+    /// `peripheral.getType`: a side's or wrapped table's type(s).
+    PeripheralGetType,
+    /// `peripheral.hasType`: whether a side or table has a type.
+    PeripheralHasType,
+    /// `peripheral.getName`: a wrapped table's side name.
+    PeripheralGetName,
+    /// `peripheral.isPresent`: whether a side reaches a peripheral.
+    PeripheralIsPresent,
+    /// `peripheral.getMethods`: a side's method list, or nil.
+    PeripheralGetMethods,
+    /// `peripheral.getNames`: a side's method list, or nil.
+    PeripheralGetNames,
+    /// `peripheral.wrap`: the wrapped table for a side, or nil.
+    PeripheralWrap,
+    /// `peripheral.find`: wrapped tables of a type over the six sides.
+    PeripheralFind,
+    /// `peripheral.call`: one method call on a side's peripheral.
+    PeripheralCall,
 }
 
 /// A Lua function value: parameters, a body (owned AST), and the captured
@@ -2991,6 +3049,208 @@ fn term_callee(builtin: BuiltinFunction) -> &'static str {
         BuiltinFunction::TermNative => "term.native",
         _ => unreachable!("non-term builtins have no term callee name"),
     }
+}
+
+/// The os-library builtin a field name denotes (slice 41): the named-call
+/// door in `invoke_multi`/`invoke` and the minting read for
+/// `local v = os.version` share it through [`os_callee`], so the two
+/// spellings can never disagree. Both alias pairs (`getComputerID`/
+/// `computerID`, `getComputerLabel`/`computerLabel`) name the one variant,
+/// as the named doors already answer both. An unknown field is `None`
+/// (answers nil on a read, an attempt-to-call error on a call).
+fn os_builtin_of(field: &str) -> Option<BuiltinFunction> {
+    Some(match field {
+        "version" => BuiltinFunction::OsVersion,
+        "getComputerID" | "computerID" => BuiltinFunction::OsGetComputerID,
+        "getComputerLabel" | "computerLabel" => BuiltinFunction::OsGetComputerLabel,
+        "setComputerLabel" => BuiltinFunction::OsSetComputerLabel,
+        "clock" => BuiltinFunction::OsClock,
+        "time" => BuiltinFunction::OsTime,
+        "day" => BuiltinFunction::OsDay,
+        "epoch" => BuiltinFunction::OsEpoch,
+        "queueEvent" => BuiltinFunction::OsQueueEvent,
+        "startTimer" => BuiltinFunction::OsStartTimer,
+        "cancelTimer" => BuiltinFunction::OsCancelTimer,
+        "setAlarm" => BuiltinFunction::OsSetAlarm,
+        "cancelAlarm" => BuiltinFunction::OsCancelAlarm,
+        "sleep" => BuiltinFunction::OsSleep,
+        "shutdown" => BuiltinFunction::OsShutdown,
+        "reboot" => BuiltinFunction::OsReboot,
+        "pullEvent" => BuiltinFunction::OsPullEvent,
+        "pullEventRaw" => BuiltinFunction::OsPullEventRaw,
+        _ => return None,
+    })
+}
+
+/// The callee name an os builtin's errors carry.
+fn os_callee(builtin: BuiltinFunction) -> &'static str {
+    match builtin {
+        BuiltinFunction::OsVersion => "os.version",
+        BuiltinFunction::OsGetComputerID => "os.getComputerID",
+        BuiltinFunction::OsGetComputerLabel => "os.getComputerLabel",
+        BuiltinFunction::OsSetComputerLabel => "os.setComputerLabel",
+        BuiltinFunction::OsClock => "os.clock",
+        BuiltinFunction::OsTime => "os.time",
+        BuiltinFunction::OsDay => "os.day",
+        BuiltinFunction::OsEpoch => "os.epoch",
+        BuiltinFunction::OsQueueEvent => "os.queueEvent",
+        BuiltinFunction::OsStartTimer => "os.startTimer",
+        BuiltinFunction::OsCancelTimer => "os.cancelTimer",
+        BuiltinFunction::OsSetAlarm => "os.setAlarm",
+        BuiltinFunction::OsCancelAlarm => "os.cancelAlarm",
+        BuiltinFunction::OsSleep => "os.sleep",
+        BuiltinFunction::OsShutdown => "os.shutdown",
+        BuiltinFunction::OsReboot => "os.reboot",
+        BuiltinFunction::OsPullEvent => "os.pullEvent",
+        BuiltinFunction::OsPullEventRaw => "os.pullEventRaw",
+        _ => unreachable!("non-os builtins have no os callee name"),
+    }
+}
+
+/// The peripheral-library builtin a field name denotes (slice 41): the
+/// named-call doors in `invoke_multi`/`invoke` and the minting read for
+/// `local g = peripheral.getType` share it through
+/// [`peripheral_callee`]. An unknown field is `None`.
+fn peripheral_builtin_of(field: &str) -> Option<BuiltinFunction> {
+    Some(match field {
+        "getType" => BuiltinFunction::PeripheralGetType,
+        "hasType" => BuiltinFunction::PeripheralHasType,
+        "getName" => BuiltinFunction::PeripheralGetName,
+        "isPresent" => BuiltinFunction::PeripheralIsPresent,
+        "getMethods" => BuiltinFunction::PeripheralGetMethods,
+        "getNames" => BuiltinFunction::PeripheralGetNames,
+        "wrap" => BuiltinFunction::PeripheralWrap,
+        "find" => BuiltinFunction::PeripheralFind,
+        "call" => BuiltinFunction::PeripheralCall,
+        _ => return None,
+    })
+}
+
+/// The callee name a peripheral builtin's errors carry.
+fn peripheral_callee(builtin: BuiltinFunction) -> &'static str {
+    match builtin {
+        BuiltinFunction::PeripheralGetType => "peripheral.getType",
+        BuiltinFunction::PeripheralHasType => "peripheral.hasType",
+        BuiltinFunction::PeripheralGetName => "peripheral.getName",
+        BuiltinFunction::PeripheralIsPresent => "peripheral.isPresent",
+        BuiltinFunction::PeripheralGetMethods => "peripheral.getMethods",
+        BuiltinFunction::PeripheralGetNames => "peripheral.getNames",
+        BuiltinFunction::PeripheralWrap => "peripheral.wrap",
+        BuiltinFunction::PeripheralFind => "peripheral.find",
+        BuiltinFunction::PeripheralCall => "peripheral.call",
+        _ => unreachable!("non-peripheral builtins have no peripheral callee name"),
+    }
+}
+
+/// The minted table a bare library name reads as a value (slice 41):
+/// `string`/`table`/`math`/`os`/`peripheral` when no program frame defines
+/// the name (the caller checks), rebuilt fresh on every read and never
+/// snapshotted — the slice-27 minted-builtin rule for tables. Its fields
+/// are the same builtin values a dotted read mints (plus math's `pi`/
+/// `huge` numbers and the os alias spellings), so a stored library calls
+/// through exactly the doors the named calls use. `None` for every other
+/// name: `term`/`coroutine`/`rednet` stay nil in this slice.
+fn library_value(name: &str) -> Option<Value> {
+    const STRING_FIELDS: [&str; 13] = [
+        "byte", "char", "find", "format", "gmatch", "gsub", "len", "lower", "match", "rep",
+        "reverse", "sub", "upper",
+    ];
+    const TABLE_FIELDS: [&str; 7] = [
+        "concat", "insert", "move", "pack", "remove", "sort", "unpack",
+    ];
+    const MATH_FIELDS: [&str; 26] = [
+        "abs",
+        "acos",
+        "asin",
+        "atan",
+        "atan2",
+        "ceil",
+        "cos",
+        "cosh",
+        "deg",
+        "exp",
+        "floor",
+        "fmod",
+        "frexp",
+        "ldexp",
+        "log",
+        "max",
+        "min",
+        "modf",
+        "rad",
+        "random",
+        "randomseed",
+        "sin",
+        "sinh",
+        "sqrt",
+        "tan",
+        "tanh",
+    ];
+    const OS_FIELDS: [&str; 20] = [
+        "cancelAlarm",
+        "cancelTimer",
+        "clock",
+        "computerID",
+        "computerLabel",
+        "day",
+        "epoch",
+        "getComputerID",
+        "getComputerLabel",
+        "pullEvent",
+        "pullEventRaw",
+        "queueEvent",
+        "reboot",
+        "setAlarm",
+        "setComputerLabel",
+        "shutdown",
+        "sleep",
+        "startTimer",
+        "time",
+        "version",
+    ];
+    const PERIPHERAL_FIELDS: [&str; 9] = [
+        "call",
+        "find",
+        "getMethods",
+        "getName",
+        "getNames",
+        "getType",
+        "hasType",
+        "isPresent",
+        "wrap",
+    ];
+    fn minted(fields: &[&str], builtin_of: fn(&str) -> Option<BuiltinFunction>) -> LuaTable {
+        let mut table = LuaTable::default();
+        for field in fields {
+            if let (Ok(key), Some(builtin)) = (
+                TableKey::of(&Value::Str(field.to_string())),
+                builtin_of(field),
+            ) {
+                table.entries.insert(key, Value::Builtin(builtin));
+            }
+        }
+        table
+    }
+    let table = match name {
+        "string" => minted(&STRING_FIELDS, string_builtin_of),
+        "table" => minted(&TABLE_FIELDS, table_builtin_of),
+        "math" => {
+            let mut table = minted(&MATH_FIELDS, math_builtin_of);
+            for (field, value) in [
+                ("pi", Value::Number(core::f64::consts::PI)),
+                ("huge", Value::Number(f64::INFINITY)),
+            ] {
+                if let Ok(key) = TableKey::of(&Value::Str(field.to_owned())) {
+                    table.entries.insert(key, value);
+                }
+            }
+            table
+        }
+        "os" => minted(&OS_FIELDS, os_builtin_of),
+        "peripheral" => minted(&PERIPHERAL_FIELDS, peripheral_builtin_of),
+        _ => return None,
+    };
+    Some(Value::Table(Box::new(table)))
 }
 
 /// The callee name a math builtin's bad-argument errors carry.
@@ -4030,10 +4290,10 @@ impl Machine<'_> {
                 // index door (the string library, table fields, `__index`
                 // in both forms), the argument list is evaluated, and
                 // the base value becomes the first argument. A bare
-                // library name (`string:upper(...)`) has no value here
-                // (slice 27), so it refuses in `index_value` exactly as
-                // a nil receiver does: blocked(colon-call:
-                // library-receiver).
+                // library name reads its minted table since slice 41, so
+                // `string:upper(...)` passes the table as self and the
+                // field builtin refuses it — discharging slice 39's
+                // blocked(colon-call: library-receiver).
                 let base_value = self.evaluate(base)?;
                 let method = self.index_value(base_value.clone(), &Value::Str(name.clone()))?;
                 let mut arguments = Vec::with_capacity(args.len() + 1);
@@ -4211,6 +4471,39 @@ impl Machine<'_> {
             | BuiltinFunction::TermRedirect
             | BuiltinFunction::TermCurrent
             | BuiltinFunction::TermNative => self.term_builtin_multi(builtin, arguments),
+            // The os and peripheral libraries through a minted value
+            // (slice 41): one door, both spellings — the named door owns
+            // suspension, timers, labels and every multi-value answer, so
+            // a stored field replays exactly as its named call does.
+            BuiltinFunction::OsVersion
+            | BuiltinFunction::OsGetComputerID
+            | BuiltinFunction::OsGetComputerLabel
+            | BuiltinFunction::OsSetComputerLabel
+            | BuiltinFunction::OsClock
+            | BuiltinFunction::OsTime
+            | BuiltinFunction::OsDay
+            | BuiltinFunction::OsEpoch
+            | BuiltinFunction::OsQueueEvent
+            | BuiltinFunction::OsStartTimer
+            | BuiltinFunction::OsCancelTimer
+            | BuiltinFunction::OsSetAlarm
+            | BuiltinFunction::OsCancelAlarm
+            | BuiltinFunction::OsSleep
+            | BuiltinFunction::OsShutdown
+            | BuiltinFunction::OsReboot
+            | BuiltinFunction::OsPullEvent
+            | BuiltinFunction::OsPullEventRaw => self.invoke_multi(os_callee(builtin), arguments),
+            BuiltinFunction::PeripheralGetType
+            | BuiltinFunction::PeripheralHasType
+            | BuiltinFunction::PeripheralGetName
+            | BuiltinFunction::PeripheralIsPresent
+            | BuiltinFunction::PeripheralGetMethods
+            | BuiltinFunction::PeripheralGetNames
+            | BuiltinFunction::PeripheralWrap
+            | BuiltinFunction::PeripheralFind
+            | BuiltinFunction::PeripheralCall => {
+                self.invoke_multi(peripheral_callee(builtin), arguments)
+            }
         }
     }
 
@@ -6520,12 +6813,29 @@ impl Machine<'_> {
             .rev()
             .find(|scope| scope.borrow().contains_key(&root))
             .cloned();
-        let Some(frame) = frame else {
-            return Err(LuaError::runtime(
-                self.line,
-                format!("attempt to index a nil value (global '{root}')"),
-            )
-            .into());
+        let frame = match frame {
+            Some(frame) => frame,
+            None => {
+                // Slice 41: an indexed assignment to an undefined library
+                // root (`string.upper = f`) materialises the minted library
+                // table as that global in the globals frame, per pass, so the
+                // stored field reads back through the bare name and the named
+                // door alike. Any other undefined root keeps Lua's nil-index
+                // error verbatim.
+                let materialised = library_value(&root).and_then(|minted| {
+                    let globals = self.scopes.first()?.clone();
+                    globals.borrow_mut().insert(root.clone(), minted);
+                    Some(globals)
+                });
+                let Some(frame) = materialised else {
+                    return Err(LuaError::runtime(
+                        self.line,
+                        format!("attempt to index a nil value (global '{root}')"),
+                    )
+                    .into());
+                };
+                frame
+            }
         };
         let mut root_value = {
             let scope = frame.borrow();
@@ -7650,6 +7960,13 @@ impl Machine<'_> {
                 }
             };
         }
+        // Slice 41: calling a bare library name (`string("hi")`) reaches
+        // here only when no frame defines it, and the minted library
+        // table is not callable — Lua's attempt-to-call-a-table wording,
+        // not the unknown-global nil wording the fallthrough answers.
+        if !callee.contains('.') && !self.is_defined(callee) && library_value(callee).is_some() {
+            return Err(LuaError::runtime(self.line, "attempt to call a table value").into());
+        }
         Ok(vec![self.invoke(callee, arguments)?])
     }
 
@@ -8403,7 +8720,20 @@ impl Machine<'_> {
             Expr::Bool(value) => Ok(Value::Bool(*value)),
             Expr::Number(number) => Ok(Value::Number(*number)),
             Expr::Str(text) => Ok(Value::Str(text.clone())),
-            Expr::Name(name) => Ok(self.lookup(name)),
+            Expr::Name(name) => {
+                // A bare library name reads its minted table (slice 41)
+                // while no frame defines it — the same gate the dotted
+                // minting reads below use — so `local s = string` stores
+                // the library and `print(string)` reads `table`. A defined
+                // name (even nil) shadows the library exactly as it
+                // shadows the dotted reads.
+                if !self.is_defined(name)
+                    && let Some(value) = library_value(name)
+                {
+                    return Ok(value);
+                }
+                Ok(self.lookup(name))
+            }
             Expr::Not(inner) => Ok(Value::Bool(!self.evaluate(inner)?.truthy())),
             Expr::Negate(inner) => {
                 // Slice 32: a number negates as before; any other value
@@ -8499,8 +8829,8 @@ impl Machine<'_> {
                 // A field read on the undefined global `string` mints the
                 // library builtin value (slice 27), as a string read does
                 // in `index_value`; a program-defined `string` (even as
-                // nil) shadows it and reads raw, and the bare name itself
-                // stays nil, like `peripheral`/`os`/`rednet`.
+                // nil) shadows it and reads raw. The bare name reads the
+                // minted library table since slice 41 (below).
                 if let Expr::Name(root) = &**base
                     && root == "string"
                     && !self.is_defined("string")
@@ -8532,7 +8862,7 @@ impl Machine<'_> {
                 // value, the `pi`/`huge` constants answer as plain
                 // numbers, an unknown field answers nil, and a defined
                 // `math` shadows the library exactly as `string`/`table`
-                // do. The bare name itself stays nil.
+                // do. The bare name reads the minted table since slice 41.
                 if let Expr::Name(root) = &**base
                     && root == "math"
                     && !self.is_defined("math")
@@ -8556,7 +8886,8 @@ impl Machine<'_> {
                 // `coroutine` (slice 33): a known field mints its
                 // builtin value, an unknown field answers nil, and a
                 // defined `coroutine` shadows the library exactly as
-                // `string`/`table`/`math` do. The bare name stays nil.
+                // `string`/`table`/`math` do. The bare name stays nil
+                // (slice 41 mints only its five libraries).
                 if let Expr::Name(root) = &**base
                     && root == "coroutine"
                     && !self.is_defined("coroutine")
@@ -8573,7 +8904,7 @@ impl Machine<'_> {
                 // (blocked kin included, erroring on call), an unknown
                 // field answers nil, and a defined `term` shadows the
                 // library exactly as `string`/`table`/`math`/`coroutine`
-                // do. The bare name stays nil.
+                // do. The bare name stays nil (slice 41's five).
                 if let Expr::Name(root) = &**base
                     && root == "term"
                     && !self.is_defined("term")
@@ -8581,6 +8912,39 @@ impl Machine<'_> {
                     return Ok(match &key {
                         Value::Str(field) => {
                             term_builtin_of(field).map_or(Value::Nil, Value::Builtin)
+                        }
+                        _ => Value::Nil,
+                    });
+                }
+                // The same minting read for the undefined global `os`
+                // (slice 41): a known CC field mints its builtin value —
+                // through `invoke_multi`, so a stored `os.pullEvent`
+                // suspends and replays like the named call — an unknown
+                // field answers nil, and a defined `os` shadows the
+                // library exactly as `string`/`table`/`math`/`term` do.
+                if let Expr::Name(root) = &**base
+                    && root == "os"
+                    && !self.is_defined("os")
+                {
+                    return Ok(match &key {
+                        Value::Str(field) => {
+                            os_builtin_of(field).map_or(Value::Nil, Value::Builtin)
+                        }
+                        _ => Value::Nil,
+                    });
+                }
+                // The same minting read for the undefined global
+                // `peripheral` (slice 41): a known field mints its builtin
+                // value through the same `invoke_multi` door, an unknown
+                // field answers nil, and a defined `peripheral` shadows
+                // the library exactly as `os` does.
+                if let Expr::Name(root) = &**base
+                    && root == "peripheral"
+                    && !self.is_defined("peripheral")
+                {
+                    return Ok(match &key {
+                        Value::Str(field) => {
+                            peripheral_builtin_of(field).map_or(Value::Nil, Value::Builtin)
                         }
                         _ => Value::Nil,
                     });
@@ -12812,12 +13176,12 @@ mod tests {
                 "attempt to call a nil value",
             ),
             (r#"print(("x"):nope())"#, "attempt to call a nil value"),
-            // blocked(colon-call: library-receiver): the bare name
-            // `string` has no value in this subset (slice 27), so there
-            // is no receiver to read a method from.
+            // Slice 41 discharged blocked(colon-call: library-receiver):
+            // the bare name reads its minted table, which is passed as
+            // self and refused by the field builtin.
             (
                 r#"print(string:upper("x"))"#,
-                "attempt to index a nil value",
+                "bad argument #1 to 'string.upper' (string expected, got table)",
             ),
             (
                 r#"local n = nil function n:m() end"#,
@@ -13094,6 +13458,171 @@ mod tests {
         assert_eq!(lines, ["hi:65536"]);
     }
 
+    // ---------------------------------------------------------- library values
+
+    #[test]
+    fn libvalues_bare_reads_are_tables_and_call_through_dot() {
+        // The pinned elements, verbatim from slice 40's Next slice.
+        assert_eq!(out(r#"local s = string print(s.upper("hi"))"#), ["HI"]);
+        assert_eq!(out(r#"print(string.upper("hi"))"#), ["HI"]);
+        assert_eq!(
+            out(r#"print(string, table, math, os, peripheral)"#),
+            ["table\ttable\ttable\ttable\ttable"]
+        );
+        // Stored table and math libraries call through dot like the named doors.
+        assert_eq!(
+            out(
+                r#"local t = {3, 1, 2} local tb = table tb.sort(t) print(t[1], t[2], t[3]) print(table.concat({1, 2}, "-"))"#
+            ),
+            ["1\t2\t3", "1-2"]
+        );
+        assert_eq!(
+            out(
+                r#"local m = math print(m.floor(3.7), m.max(1, 9, 4)) print(m.pi > 3.14 and m.pi < 3.15, m.huge == math.huge)"#
+            ),
+            ["3\t9", "true\ttrue"]
+        );
+        // Stored os fields and a minted os field value ride the same door.
+        assert_eq!(
+            out(
+                r#"local o = os print(o.version(), o.getComputerID()) local v = os.version print(v())"#
+            ),
+            ["CraftOS 1.9\t-1", "CraftOS 1.9"]
+        );
+        // Stored peripheral fields answer over the stub world.
+        assert_eq!(
+            out_with(
+                r#"local p = peripheral print(p.getType("right"), p.isPresent("right")) local g = peripheral.getType print(g("right"))"#,
+                &mut Stub::default()
+            ),
+            ["computercraft:harness\ttrue", "computercraft:harness"]
+        );
+    }
+
+    #[test]
+    fn libvalues_identity_enumeration_and_unknown_fields() {
+        assert_eq!(
+            out(
+                r#"print(string == string, table == table, math == math, os == os, peripheral == peripheral) local s = string print(s == string, s.upper == string.upper)"#
+            ),
+            ["true\ttrue\ttrue\ttrue\ttrue", "true\ttrue"]
+        );
+        // Enumeration walks the minted subset field sets in key order.
+        assert_eq!(
+            out_with(
+                r#"local function n(t) local c = 0 for k in pairs(t) do c = c + 1 end return c end print(n(string), n(table), n(math), n(os), n(peripheral)) for k in pairs(string) do print(k) break end for k in pairs(math) do print(k) break end"#,
+                &mut Stub::default()
+            ),
+            ["13\t7\t28\t20\t9", "byte", "abs"]
+        );
+        assert_eq!(
+            out(
+                r#"print(#string, #math) print(string.nope, table.nope, math.nope, os.nope, peripheral.nope)"#
+            ),
+            ["0\t0", "nil\tnil\tnil\tnil\tnil"]
+        );
+        // next() walks the minted table like any other.
+        assert_eq!(
+            out(r#"local k, v = next(string) print(k, v == string.byte)"#),
+            ["byte\ttrue"]
+        );
+    }
+
+    #[test]
+    fn libvalues_colon_calls_pass_the_table_as_self() {
+        for (program, needle) in [
+            (
+                r#"print(string:upper("hi"))"#,
+                "bad argument #1 to 'string.upper' (string expected, got table)",
+            ),
+            (
+                r#"local s = string print(s:upper("hi"))"#,
+                "bad argument #1 to 'string.upper' (string expected, got table)",
+            ),
+            (
+                r#"print(math:floor(1.5))"#,
+                "bad argument #1 to 'math.floor' (number expected, got table)",
+            ),
+            (r#"print(string("hi"))"#, "attempt to call a table value"),
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Runtime { message, .. } if message.contains(needle)),
+                "unexpected error for {program}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn libvalues_shadowing_and_field_assignment() {
+        // A local (even nil) and a global assignment shadow the mint.
+        assert_eq!(
+            out(
+                r#"local string = {upper = function(x) return "shadow" end} print(string.upper("hi"))"#
+            ),
+            ["shadow"]
+        );
+        assert_eq!(out(r#"local string = nil print(string)"#), ["nil"]);
+        assert_eq!(
+            out(r#"string = {upper = function(x) return "G" end} print(string.upper("hi"))"#),
+            ["G"]
+        );
+        // Field assignment on the bare library materialises it as the global.
+        assert_eq!(
+            out(r#"string.extra = 7 print(string.extra, string.upper("hi"))"#),
+            ["7\tHI"]
+        );
+        assert_eq!(
+            out(r#"string.upper = function(x) return "M" end print(string.upper("x"))"#),
+            ["M"]
+        );
+        // blocked(libvalues: alias-mutation): a mutation of a stored copy
+        // does not reach a later bare mint (the slice-13 owned-copy rule).
+        assert_eq!(
+            out(r#"local s = string s.extra = 7 print(s.extra, string.extra)"#),
+            ["7\tnil"]
+        );
+    }
+
+    #[test]
+    fn libvalues_stored_os_fields_replay_on_suspension() {
+        // A stored os.pullEvent suspends and replays like the named door:
+        // the library table is re-minted per pass, never snapshotted.
+        let program = "local o = os local e, c = o.pullEvent('modem_message') print(e, c)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert!(matches!(outcome, Outcome::Awaiting { .. }));
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["modem_message\t65536"]);
+        // The minted field value takes the same door.
+        let (outcome, lines) = events_run(
+            "local p = os.pullEvent local e, c = p('modem_message') print(c)",
+            &events,
+        );
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["65536"]);
+    }
+
+    #[test]
+    fn libvalues_snapshot_boundary_and_unsliced_bare_names() {
+        // A minted library table holds builtin values, so it has no
+        // snapshot form at the queue boundary.
+        let error = err(r#"os.queueEvent("x", string)"#);
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to queue a function value")),
+            "unexpected error: {error}"
+        );
+        // term/coroutine/rednet bare names stay nil in this slice.
+        assert_eq!(out(r#"print(term, coroutine, rednet)"#), ["nil\tnil\tnil"]);
+    }
+
     // ------------------------------------------------------------- table library
 
     #[test]
@@ -13337,7 +13866,7 @@ mod tests {
         );
         assert_eq!(
             out("print(table.sort) print(table.nope) print(table)"),
-            ["function", "nil", "nil"]
+            ["function", "nil", "table"]
         );
         // A program-defined table shadows the library, as string does.
         assert_eq!(
@@ -13584,9 +14113,9 @@ mod tests {
         assert_eq!(out("print(math.huge)"), ["inf"]);
         assert_eq!(out("print(math.min(math.huge, 5))"), ["5"]);
         assert_eq!(out("print(math.floor(math.huge))"), ["inf"]);
-        // The bare name stays nil, like string/table/os, and an unknown
-        // field answers nil from the same read.
-        assert_eq!(out("print(math)"), ["nil"]);
+        // The bare name reads its minted table since slice 41, and an
+        // unknown field answers nil from the same read.
+        assert_eq!(out("print(math)"), ["table"]);
         assert_eq!(out("print(math.nonsense)"), ["nil"]);
     }
 

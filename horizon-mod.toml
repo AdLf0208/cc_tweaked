@@ -203,8 +203,15 @@ name = "CC: Tweaked"
 # directly after a callable prefix read as its argument list. A number
 # argument and an argument-less colon stay refused, as upstream refuses
 # them.
+# 0.2.40 is library tables as values, probe first: the bare
+# `string`/`table`/`math`/`os`/`peripheral` names read a per-pass minted
+# table of the same builtin values their dotted reads mint (plus math's
+# pi/huge), so `local s = string` stores the library, a colon call on it
+# passes the table as self and is refused by the field builtin, and
+# enumeration walks the subset field sets. Mutation through a stored
+# copy stays copy-local (blocked(libvalues: alias-mutation)).
 # The registry entry, the file name and the release must agree.
-version = "0.2.39"
+version = "0.2.40"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -462,8 +469,13 @@ arguments may also be one string literal or one table constructor
 without parentheses — `s:match "%d+"` prints 42, `t:m{x = 9}` passes
 the table as the one argument, `print"hi"` and `(f)"hi"` call through
 the same named and computed doors a parenthesised call uses — and a
-suspension inside a sugar-called method replays identically. Complete CCPL
-source inside the package."""
+suspension inside a sugar-called method replays identically. At 0.2.40
+the bare library names are values: `local s = string` stores the string
+library table, `print(s.upper("hi"))` prints HI through the same builtin
+a dotted read mints, and the table, math, os and peripheral libraries
+read, store, enumerate and call the same way, with a colon call on a
+library passing the table as self. Complete CCPL source inside the
+package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as
 # LICENSE; LICENSE-NOTICE.md records where every notice was read. Copyleft-style, rank 1:
