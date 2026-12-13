@@ -175,8 +175,18 @@ name = "CC: Tweaked"
 # port's namespaced spelling match. Hub remote names stay
 # blocked(peripheral-hub-remote) and multiple types per peripheral
 # stay blocked(peripheral-multi-type).
+# 0.2.37 is the string pattern functions, probe first: string.find,
+# string.match, string.gmatch and string.gsub over a backtracking
+# pattern engine in runtime.rs — character classes and complements,
+# sets and ranges, the quantifiers, anchors, captures and position
+# captures, back-references, %b balanced matches and the %f frontier,
+# find's init and plain forms, gmatch's iterator as a closure over the
+# subject/pattern/cursor (an anchored pattern yields no matches, the
+# oracle's lpattern.c quirk), and gsub's string, table and function
+# replacements under the byte budget. Positions count chars like slice
+# 27's sub/byte; the matcher stops at a step cap Lua does not have.
 # The registry entry, the file name and the release must agree.
-version = "0.2.36"
+version = "0.2.37"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -414,7 +424,16 @@ redirect returning the previous one so a restore is one call), and run
 the ROM monitor shape: print to the monitor while redirected, then
 restore. A missing term method on the target answers the upstream stub
 wording, term.native stays blocked(term-redirect), and the colour and
-blink kin keep their blocked symbols on either target. Complete CCPL source
+blink kin keep their blocked symbols on either target. At 0.2.37 the
+string pattern functions join the subset: string.find answers start and
+end char positions plus captures (with an init and a plain form),
+string.match answers captures or the whole match, string.gmatch walks
+matches through an iterator closure, and string.gsub substitutes string
+templates (percent-zero and percent-one through percent-nine), table
+lookups and function answers under the byte budget — over character
+classes, sets, quantifiers, anchors, back-references, balanced matches
+and frontiers, with Lua's malformed-pattern errors. Positions count
+chars like the rest of the string library. Complete CCPL source
 inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as

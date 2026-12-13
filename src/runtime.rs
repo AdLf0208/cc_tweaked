@@ -2053,13 +2053,15 @@ pub enum BuiltinFunction {
     StringChar,
     /// `string.format(fmt, ...)`: the adopted format subset.
     StringFormat,
-    /// `string.find`: `blocked(pattern-engine)`.
+    /// `string.find(s, pat[, init[, plain]])` (slice 38): the pattern
+    /// engine below; answers are plain numbers/strings.
     StringFind,
-    /// `string.match`: `blocked(pattern-engine)`.
+    /// `string.match(s, pat[, init])` (slice 38).
     StringMatch,
-    /// `string.gmatch`: `blocked(pattern-engine)`.
+    /// `string.gmatch(s, pat)` (slice 38): mints a real closure value
+    /// over the pattern engine (see `gmatch_iterator`).
     StringGmatch,
-    /// `string.gsub`: `blocked(pattern-engine)`.
+    /// `string.gsub(s, pat[, repl[, n]])` (slice 38).
     StringGsub,
     /// `table.insert(list[, pos], value)`: inserts into the array prefix.
     TableInsert,
@@ -3221,6 +3223,472 @@ struct Machine<'a> {
     redirect: RedirectTarget,
 }
 
+// ---------------------------------------------------------- pattern engine
+//
+// The `string.find`/`match`/`gsub` engine (slice 38), a backtracking
+// matcher in the shape of Lua 5.2's `lpattern.c` over the subset's char
+// slices (slice 27's indexing decision: positions count chars; classes
+// are the C-locale ASCII classes). It is pure logic: no tick, no world,
+// no clock, so a suspension elsewhere in the pass replays it identically.
+// Its one deviation from Lua is a step cap (recorded in `notes.md`):
+// Lua has none and a pathological pattern can hang a tick forever.
+
+/// The matcher recursive-attempt cap (see the deviation in `notes.md`).
+const PATTERN_STEP_LIMIT: usize = 1_000_000;
+/// Lua's `LUAI_MAXCCAPTURES`: captures past this refuse the pattern.
+const MAX_PATTERN_CAPTURES: usize = 32;
+
+/// One capture slot while matching: opened at a char index, closed at
+/// one, or a position capture `()` answering its 1-based char position.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PatternCapture {
+    Open { start: usize },
+    Closed { start: usize, end: usize },
+    Position { at: usize },
+}
+
+/// One matched pattern hit: a half-open char range plus its captures in
+/// opening order.
+#[derive(Debug, Clone)]
+struct PatternHit {
+    start: usize,
+    end: usize,
+    captures: Vec<PatternCapture>,
+}
+
+/// One item of a `[...]` set (a class letter is kept as its char).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PatternSetItem {
+    Char(char),
+    Range(char, char),
+    Class(char),
+}
+
+/// A parsed `[...]` set, frontier sets included.
+#[derive(Debug, Clone)]
+struct PatternSet {
+    negated: bool,
+    items: Vec<PatternSetItem>,
+}
+
+impl PatternSet {
+    fn matches(&self, c: char) -> bool {
+        let inside = self.items.iter().any(|item| match item {
+            PatternSetItem::Char(want) => *want == c,
+            PatternSetItem::Range(lo, hi) => *lo <= c && c <= *hi,
+            PatternSetItem::Class(class) => pattern_class_matches(*class, c),
+        });
+        inside != self.negated
+    }
+}
+
+/// Whether `class` letters one of Lua's classes (either case).
+fn pattern_is_class_letter(class: char) -> bool {
+    class.is_ascii_alphabetic()
+        && matches!(
+            class.to_ascii_lowercase(),
+            'a' | 'c' | 'd' | 'l' | 'p' | 's' | 'u' | 'w' | 'x' | 'z'
+        )
+}
+
+/// Lua's `match_class` over a char (C-locale ASCII classes; an unknown
+/// letter matches itself literally, as `lpattern.c` does).
+fn pattern_class_matches(class: char, c: char) -> bool {
+    if !pattern_is_class_letter(class) {
+        return c == class;
+    }
+    let positive = match class.to_ascii_lowercase() {
+        'a' => c.is_ascii_alphabetic(),
+        'c' => {
+            let code = c as u32;
+            code < 0x20 || code == 0x7f
+        }
+        'd' => c.is_ascii_digit(),
+        'l' => c.is_ascii_lowercase(),
+        'p' => c.is_ascii_punctuation(),
+        's' => matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r'),
+        'u' => c.is_ascii_uppercase(),
+        'w' => c.is_ascii_alphanumeric(),
+        'x' => c.is_ascii_hexdigit(),
+        'z' => c == '\0',
+        _ => unreachable!("pattern_is_class_letter gates the arms above"),
+    };
+    if class.is_ascii_uppercase() {
+        !positive
+    } else {
+        positive
+    }
+}
+
+/// A single-char pattern item with its quantifier handling.
+#[derive(Debug, Clone)]
+enum PatternSingle {
+    Char(char),
+    Any,
+    Class(char),
+    Set(PatternSet),
+}
+
+impl PatternSingle {
+    fn matches(&self, c: char) -> bool {
+        match self {
+            PatternSingle::Char(want) => *want == c,
+            PatternSingle::Any => true,
+            PatternSingle::Class(class) => pattern_class_matches(*class, c),
+            PatternSingle::Set(set) => set.matches(c),
+        }
+    }
+}
+
+/// Parses the set at `pattern[start]` (a `[`): the set and the pattern
+/// index just past its `]`. Lua's rules: a leading `^` negates, a leading
+/// `]` is a literal, `-` between two chars ends a range (a trailing `-`
+/// is a literal), and `%x` is a class or a literal escape.
+fn parse_pattern_set(pattern: &[char], start: usize) -> Result<(PatternSet, usize), String> {
+    let malformed = || "malformed pattern (missing ']')".to_owned();
+    let mut at = start + 1;
+    let mut negated = false;
+    if pattern.get(at) == Some(&'^') {
+        negated = true;
+        at += 1;
+    }
+    let mut items = Vec::new();
+    let mut first = true;
+    loop {
+        let Some(&c) = pattern.get(at) else {
+            return Err(malformed());
+        };
+        if c == ']' && !first {
+            return Ok((PatternSet { negated, items }, at + 1));
+        }
+        first = false;
+        let lo = if c == '%' {
+            let Some(&next) = pattern.get(at + 1) else {
+                return Err(malformed());
+            };
+            if pattern_is_class_letter(next) {
+                items.push(PatternSetItem::Class(next));
+                at += 2;
+                continue;
+            }
+            at += 2;
+            next
+        } else {
+            at += 1;
+            c
+        };
+        if pattern.get(at) == Some(&'-') && pattern.get(at + 1).is_some_and(|next| *next != ']') {
+            items.push(PatternSetItem::Range(lo, pattern[at + 1]));
+            at += 2;
+        } else {
+            items.push(PatternSetItem::Char(lo));
+        }
+    }
+}
+
+/// The backtracking matcher: `run(subject_pos, pattern_pos)` answers the
+/// subject index just past the match, or `None`. Capture slots are
+/// pushed on `(` and restored on failure, so a failed trial leaves no
+/// trace for the next one.
+struct PatternMatcher<'a> {
+    subject: &'a [char],
+    pattern: &'a [char],
+    captures: Vec<PatternCapture>,
+    steps: usize,
+}
+
+impl PatternMatcher<'_> {
+    fn run(&mut self, subject_at: usize, pattern_at: usize) -> Result<Option<usize>, String> {
+        self.steps += 1;
+        if self.steps > PATTERN_STEP_LIMIT {
+            return Err(format!(
+                "pattern matching is too long (the subset stops at {PATTERN_STEP_LIMIT} steps)"
+            ));
+        }
+        if pattern_at >= self.pattern.len() {
+            if self
+                .captures
+                .iter()
+                .any(|capture| matches!(capture, PatternCapture::Open { .. }))
+            {
+                return Err("unfinished capture".to_owned());
+            }
+            return Ok(Some(subject_at));
+        }
+        let item = self.pattern[pattern_at];
+        // `$` is an anchor only as the last pattern char.
+        if item == '$' && pattern_at + 1 == self.pattern.len() {
+            return if subject_at == self.subject.len() {
+                self.run(subject_at, pattern_at + 1)
+            } else {
+                Ok(None)
+            };
+        }
+        match item {
+            '(' => {
+                if self.captures.len() >= MAX_PATTERN_CAPTURES {
+                    return Err("too many captures".to_owned());
+                }
+                if self.pattern.get(pattern_at + 1) == Some(&')') {
+                    self.captures
+                        .push(PatternCapture::Position { at: subject_at + 1 });
+                    let answered = self.run(subject_at, pattern_at + 2)?;
+                    if answered.is_none() {
+                        self.captures.pop();
+                    }
+                    Ok(answered)
+                } else {
+                    self.captures
+                        .push(PatternCapture::Open { start: subject_at });
+                    let answered = self.run(subject_at, pattern_at + 1)?;
+                    if answered.is_none() {
+                        self.captures.pop();
+                    }
+                    Ok(answered)
+                }
+            }
+            ')' => {
+                let Some(slot) = self
+                    .captures
+                    .iter()
+                    .rposition(|capture| matches!(capture, PatternCapture::Open { .. }))
+                else {
+                    return Err("invalid pattern capture".to_owned());
+                };
+                let PatternCapture::Open { start } = self.captures[slot] else {
+                    unreachable!("rposition found an open capture");
+                };
+                self.captures[slot] = PatternCapture::Closed {
+                    start,
+                    end: subject_at,
+                };
+                let answered = self.run(subject_at, pattern_at + 1)?;
+                if answered.is_none() {
+                    self.captures[slot] = PatternCapture::Open { start };
+                }
+                Ok(answered)
+            }
+            '%' => self.run_percent(subject_at, pattern_at),
+            '[' => {
+                let (set, next) = parse_pattern_set(self.pattern, pattern_at)?;
+                self.run_single(subject_at, pattern_at, next, &PatternSingle::Set(set))
+            }
+            '.' => self.run_single(subject_at, pattern_at, pattern_at + 1, &PatternSingle::Any),
+            // Any other char (a mid-pattern ^ or $, a quantifier char with
+            // nothing to quantify, ...) is a literal.
+            _ => self.run_single(
+                subject_at,
+                pattern_at,
+                pattern_at + 1,
+                &PatternSingle::Char(item),
+            ),
+        }
+    }
+
+    fn run_percent(
+        &mut self,
+        subject_at: usize,
+        pattern_at: usize,
+    ) -> Result<Option<usize>, String> {
+        let Some(&next) = self.pattern.get(pattern_at + 1) else {
+            return Err("malformed pattern (ends with '%')".to_owned());
+        };
+        match next {
+            '1'..='9' => {
+                let slot = next as usize - '1' as usize;
+                let Some(PatternCapture::Closed { start, end }) = self.captures.get(slot).copied()
+                else {
+                    return Err(format!("invalid capture index %{next}"));
+                };
+                let text = &self.subject[start..end];
+                if self.subject.len() - subject_at >= text.len()
+                    && &self.subject[subject_at..subject_at + text.len()] == text
+                {
+                    self.run(subject_at + text.len(), pattern_at + 2)
+                } else {
+                    Ok(None)
+                }
+            }
+            'b' => {
+                let (Some(&open), Some(&close)) = (
+                    self.pattern.get(pattern_at + 2),
+                    self.pattern.get(pattern_at + 3),
+                ) else {
+                    return Err("malformed pattern (missing arguments to '%b')".to_owned());
+                };
+                if self.subject.get(subject_at) != Some(&open) {
+                    return Ok(None);
+                }
+                let mut level = 1usize;
+                let mut at = subject_at + 1;
+                while at < self.subject.len() {
+                    if self.subject[at] == open {
+                        level += 1;
+                    } else if self.subject[at] == close {
+                        level -= 1;
+                        if level == 0 {
+                            return self.run(at + 1, pattern_at + 4);
+                        }
+                    }
+                    at += 1;
+                }
+                Ok(None)
+            }
+            'f' => {
+                if self.pattern.get(pattern_at + 2) != Some(&'[') {
+                    return Err("missing '[' after '%f' in pattern".to_owned());
+                }
+                let (set, next) = parse_pattern_set(self.pattern, pattern_at + 2)?;
+                let before = if subject_at == 0 {
+                    '\0'
+                } else {
+                    self.subject[subject_at - 1]
+                };
+                let after = self.subject.get(subject_at).copied().unwrap_or('\0');
+                if !set.matches(before) && set.matches(after) {
+                    self.run(subject_at, next)
+                } else {
+                    Ok(None)
+                }
+            }
+            _ if pattern_is_class_letter(next) => self.run_single(
+                subject_at,
+                pattern_at,
+                pattern_at + 2,
+                &PatternSingle::Class(next),
+            ),
+            _ => self.run_single(
+                subject_at,
+                pattern_at,
+                pattern_at + 2,
+                &PatternSingle::Char(next),
+            ),
+        }
+    }
+
+    /// One single-char item at `item_end`'s doorstep: the quantifier
+    /// char (if any) sits at `item_end` in the pattern.
+    fn run_single(
+        &mut self,
+        subject_at: usize,
+        _item_start: usize,
+        item_end: usize,
+        single: &PatternSingle,
+    ) -> Result<Option<usize>, String> {
+        let quantifier = self.pattern.get(item_end).copied();
+        let run_len = {
+            let mut count = 0usize;
+            while subject_at + count < self.subject.len()
+                && single.matches(self.subject[subject_at + count])
+            {
+                count += 1;
+            }
+            count
+        };
+        match quantifier {
+            Some('*') => {
+                for taken in (0..=run_len).rev() {
+                    if let Some(end) = self.run(subject_at + taken, item_end + 1)? {
+                        return Ok(Some(end));
+                    }
+                }
+                Ok(None)
+            }
+            Some('+') => {
+                if run_len == 0 {
+                    return Ok(None);
+                }
+                for taken in (1..=run_len).rev() {
+                    if let Some(end) = self.run(subject_at + taken, item_end + 1)? {
+                        return Ok(Some(end));
+                    }
+                }
+                Ok(None)
+            }
+            Some('-') => {
+                for taken in 0..=run_len {
+                    if let Some(end) = self.run(subject_at + taken, item_end + 1)? {
+                        return Ok(Some(end));
+                    }
+                }
+                Ok(None)
+            }
+            Some('?') => {
+                if run_len > 0
+                    && let Some(end) = self.run(subject_at + 1, item_end + 1)?
+                {
+                    return Ok(Some(end));
+                }
+                self.run(subject_at, item_end + 1)
+            }
+            _ => {
+                if run_len > 0 {
+                    self.run(subject_at + 1, item_end)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
+/// Tries the pattern at each start position from `from` (a char index,
+/// already adjusted from Lua's `init` by [`pattern_from`]); a leading
+/// `^` tries only at `from`. The step budget spans the whole search.
+fn pattern_search(
+    subject: &[char],
+    pattern: &[char],
+    from: usize,
+) -> Result<Option<PatternHit>, String> {
+    let anchored = pattern.first() == Some(&'^');
+    let body = usize::from(anchored);
+    let mut matcher = PatternMatcher {
+        subject,
+        pattern,
+        captures: Vec::new(),
+        steps: 0,
+    };
+    let last_start = if anchored { from } else { subject.len() };
+    let mut start = from;
+    while start <= last_start {
+        matcher.captures.clear();
+        if let Some(end) = matcher.run(start, body)? {
+            return Ok(Some(PatternHit {
+                start,
+                end,
+                captures: matcher.captures.clone(),
+            }));
+        }
+        if anchored || start == subject.len() {
+            break;
+        }
+        start += 1;
+    }
+    Ok(None)
+}
+
+/// Lua's `posrelat` over char positions, as a 0-based search start:
+/// `init` 1-based (0 and negatives adjust as Lua does), `None` when it
+/// lands past the end position.
+#[allow(clippy::cast_sign_loss)]
+fn pattern_from(init: i64, length: usize) -> Option<usize> {
+    let length = length as i64;
+    let mut at = init;
+    if at < 0 {
+        at += length + 1;
+        if at < 0 {
+            at = 0;
+        }
+    }
+    if at > length + 1 {
+        None
+    } else {
+        // `at` is 0 (init 0, or a negative clamped to the start) or a
+        // 1-based position; both read as the char index just before it.
+        Some(usize::try_from(at.saturating_sub(1)).unwrap_or(0))
+    }
+}
+
 impl Machine<'_> {
     fn tick(&mut self) -> FlowResult<()> {
         self.steps = self.steps.saturating_add(1);
@@ -4047,6 +4515,325 @@ impl Machine<'_> {
     /// builtin values themselves have no snapshot form (see
     /// [`BuiltinFunction`]) and a suspended pass replays identically.
     ///
+    /// The captures of one hit as answer values: text captures as
+    /// strings, position captures as their 1-based char position.
+    fn pattern_captures(&self, subject: &[char], hit: &PatternHit) -> Vec<Value> {
+        hit.captures
+            .iter()
+            .map(|capture| match capture {
+                PatternCapture::Closed { start, end } => {
+                    Value::Str(subject[*start..*end].iter().collect())
+                }
+                PatternCapture::Position { at } => Value::Number(*at as f64),
+                // A hit cannot carry an open capture (the matcher errors
+                // `unfinished capture` before answering one).
+                PatternCapture::Open { .. } => Value::Nil,
+            })
+            .collect()
+    }
+
+    /// `string.find(s, pat[, init[, plain]])` (slice 38): the match
+    /// start/end in char positions, then the captures; `nil` when there
+    /// is no match. `plain` searches the pattern literally.
+    fn string_find(&self, callee: &str, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        let text = self.string_argument(callee, arguments, 0)?;
+        let pattern = self.string_argument(callee, arguments, 1)?;
+        let init = self.optional_integer_argument(callee, arguments, 2, 1)?;
+        let plain = arguments.get(3).is_some_and(Value::truthy);
+        let subject: Vec<char> = text.chars().collect();
+        let Some(from) = pattern_from(init, subject.len()) else {
+            return Ok(vec![Value::Nil]);
+        };
+        if plain {
+            let needle: Vec<char> = pattern.chars().collect();
+            if needle.is_empty() {
+                return Ok(vec![
+                    Value::Number((from + 1) as f64),
+                    Value::Number(from as f64),
+                ]);
+            }
+            if needle.len() <= subject.len() {
+                for start in from..=(subject.len() - needle.len()) {
+                    if subject[start..start + needle.len()] == needle[..] {
+                        return Ok(vec![
+                            Value::Number((start + 1) as f64),
+                            Value::Number((start + needle.len()) as f64),
+                        ]);
+                    }
+                }
+            }
+            return Ok(vec![Value::Nil]);
+        }
+        let pattern_chars: Vec<char> = pattern.chars().collect();
+        let hit = pattern_search(&subject, &pattern_chars, from)
+            .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
+        match hit {
+            None => Ok(vec![Value::Nil]),
+            Some(hit) => {
+                let mut answered = vec![
+                    Value::Number((hit.start + 1) as f64),
+                    Value::Number(hit.end as f64),
+                ];
+                answered.extend(self.pattern_captures(&subject, &hit));
+                Ok(answered)
+            }
+        }
+    }
+
+    /// `string.match(s, pat[, init])` (slice 38): the captures, or the
+    /// whole match when the pattern has none; `nil` when there is none.
+    fn string_match(&self, callee: &str, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        let text = self.string_argument(callee, arguments, 0)?;
+        let pattern = self.string_argument(callee, arguments, 1)?;
+        let init = self.optional_integer_argument(callee, arguments, 2, 1)?;
+        let subject: Vec<char> = text.chars().collect();
+        let Some(from) = pattern_from(init, subject.len()) else {
+            return Ok(vec![Value::Nil]);
+        };
+        let pattern_chars: Vec<char> = pattern.chars().collect();
+        let hit = pattern_search(&subject, &pattern_chars, from)
+            .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
+        match hit {
+            None => Ok(vec![Value::Nil]),
+            Some(hit) if hit.captures.is_empty() => Ok(vec![Value::Str(
+                subject[hit.start..hit.end].iter().collect(),
+            )]),
+            Some(hit) => Ok(self.pattern_captures(&subject, &hit)),
+        }
+    }
+
+    /// `string.gmatch(s, pat)` (slice 38): mints the iterator as an
+    /// owned-AST closure in slice 36's `wrap_peripheral` shape — one
+    /// captured frame holding the subject, the pattern, the next search
+    /// position, and the previous match's end, with a body over the
+    /// named `string.find`/`string.match` doors. Lua's gmatch iterator
+    /// is a closure over exactly that state; the empty-match adjacency
+    /// rule (an empty match starting at the previous match's end is
+    /// skipped) is the template's `_gm_prev` test. An anchored pattern
+    /// answers nil immediately (the oracle's `lpattern.c` quirk, pinned
+    /// in the probe). Like every function value it has no snapshot form:
+    /// replay re-mints it per pass. Deviation, as in slice 36: a program
+    /// that redefines the global `string` table shadows the doors the
+    /// body calls.
+    fn gmatch_iterator(&mut self, subject: &str, pattern: &str) -> Value {
+        let id = self.next_function_id;
+        self.next_function_id = self.next_function_id.saturating_add(1);
+        let frame = new_frame();
+        {
+            let mut captured = frame.borrow_mut();
+            captured.insert("_gm_s".to_owned(), Value::Str(subject.to_owned()));
+            captured.insert("_gm_p".to_owned(), Value::Str(pattern.to_owned()));
+            captured.insert("_gm_pos".to_owned(), Value::Number(1.0));
+            captured.insert("_gm_prev".to_owned(), Value::Number(0.0));
+        }
+        const SOURCE: &str = "return function() while true do local s, e = string.find(_gm_s, _gm_p, _gm_pos) if s == nil then return nil end if s == e + 1 then if s == _gm_prev then _gm_pos = s + 1 else _gm_prev = s _gm_pos = s + 1 return string.match(_gm_s, _gm_p, s) end else _gm_prev = e + 1 _gm_pos = e + 1 return string.match(_gm_s, _gm_p, s) end end end";
+        let body = if pattern.starts_with('^') {
+            vec![Stmt::Return(vec![Expr::Nil])]
+        } else {
+            let extracted = lex(SOURCE)
+                .and_then(|tokens| Parser::new(tokens).parse_chunk())
+                .ok()
+                .and_then(|chunk| match chunk.into_iter().next() {
+                    Some(Stmt::Return(values)) => values.into_iter().next(),
+                    _ => None,
+                })
+                .and_then(|value| match value {
+                    Expr::Function { body, .. } => Some(body),
+                    _ => None,
+                });
+            extracted.unwrap_or_else(|| vec![Stmt::Return(vec![Expr::Nil])])
+        };
+        Value::Function(Box::new(LuaFunction {
+            id,
+            params: Vec::new(),
+            vararg: false,
+            body,
+            captured: vec![frame],
+        }))
+    }
+
+    /// `string.gsub(s, pat[, repl[, n]])` (slice 38): scans matches left
+    /// to right (an anchored pattern matches only at the subject start),
+    /// skipping an empty match that starts at the previous match's end —
+    /// Lua's rule, pinned in the probe — and answers the built string
+    /// plus the replacement count. The built string is budget-checked as
+    /// it grows.
+    fn string_gsub(&mut self, callee: &str, arguments: &[Value]) -> FlowResult<Vec<Value>> {
+        let text = self.string_argument(callee, arguments, 0)?;
+        let pattern = self.string_argument(callee, arguments, 1)?;
+        let accepted = match arguments.get(2) {
+            Some(Value::Str(_) | Value::Number(_) | Value::Table(_)) => true,
+            Some(value) => {
+                matches!(value, Value::Function(_) | Value::Builtin(_))
+                    || (matches!(value, Value::Table(_))
+                        && metamethod_of(value, "__call") != Value::Nil)
+                    || matches!(value, Value::Thread(thread) if thread.wrapped)
+            }
+            None => false,
+        };
+        if !accepted {
+            let got = arguments.get(2).map_or("no value", Value::type_name);
+            return Err(LuaError::runtime(
+                self.line,
+                format!(
+                    "bad argument #3 to '{callee}' (string/function/table expected, got {got})"
+                ),
+            )
+            .into());
+        }
+        let replacement = arguments[2].clone();
+        let limit = self.optional_integer_argument(callee, arguments, 3, i64::MAX)?;
+        let subject: Vec<char> = text.chars().collect();
+        let pattern_chars: Vec<char> = pattern.chars().collect();
+        if limit <= 0 {
+            return Ok(vec![Value::Str(text), Value::Number(0.0)]);
+        }
+        let anchored = pattern_chars.first() == Some(&'^');
+        let mut built = String::new();
+        let mut copied_until = 0usize;
+        let mut search_from = 0usize;
+        let mut count: i64 = 0;
+        let mut previous_end: Option<usize> = None;
+        loop {
+            if count >= limit || search_from > subject.len() {
+                break;
+            }
+            let hit = pattern_search(&subject, &pattern_chars, search_from)
+                .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
+            let Some(hit) = hit else { break };
+            if hit.start == hit.end && previous_end == Some(hit.start) {
+                // The empty-adjacency skip: not a replacement, just move
+                // one char past the would-be empty match.
+                search_from = hit.end + 1;
+                continue;
+            }
+            built.push_str(&subject[copied_until..hit.start].iter().collect::<String>());
+            if built.len() > MAX_STRING_BYTES {
+                return Err(self.string_too_long().into());
+            }
+            let piece = self.gsub_replacement(&replacement, &subject, &hit)?;
+            built.push_str(&piece);
+            if built.len() > MAX_STRING_BYTES {
+                return Err(self.string_too_long().into());
+            }
+            count += 1;
+            copied_until = hit.end;
+            previous_end = Some(hit.end);
+            search_from = if hit.start == hit.end {
+                hit.end + 1
+            } else {
+                hit.end
+            };
+            if anchored {
+                break;
+            }
+        }
+        built.push_str(&subject[copied_until..].iter().collect::<String>());
+        if built.len() > MAX_STRING_BYTES {
+            return Err(self.string_too_long().into());
+        }
+        Ok(vec![Value::Str(built), Value::Number(count as f64)])
+    }
+
+    /// One `gsub` replacement text for one hit: a string template
+    /// (`%0` whole match, `%1`–`%9` captures, `%%` literal), a table
+    /// lookup keyed by the first capture (or the whole match), or a
+    /// function called with the captures (or the whole match). A
+    /// non-string/number table entry or function answer keeps the match
+    /// text, as Lua does; a suspension inside the function abandons the
+    /// whole `gsub` and replays identically (slice 28's precedent).
+    fn gsub_replacement(
+        &mut self,
+        replacement: &Value,
+        subject: &[char],
+        hit: &PatternHit,
+    ) -> FlowResult<String> {
+        let whole: String = subject[hit.start..hit.end].iter().collect();
+        let captures = self.pattern_captures(subject, hit);
+        match replacement {
+            Value::Str(template) => self.gsub_template(template, &whole, &captures),
+            Value::Number(number) => Ok(format_number(*number)),
+            Value::Table(_) => {
+                let key = captures
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| Value::Str(whole.clone()));
+                let looked = self.index_value(replacement.clone(), &key)?;
+                Ok(match looked {
+                    Value::Str(text) => text,
+                    Value::Number(number) => format_number(number),
+                    _ => whole,
+                })
+            }
+            _ => {
+                let arguments = if captures.is_empty() {
+                    vec![Value::Str(whole.clone())]
+                } else {
+                    captures
+                };
+                let answered = self
+                    .call_value_multi(replacement.clone(), &arguments)?
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Nil);
+                Ok(match answered {
+                    Value::Str(text) => text,
+                    Value::Number(number) => format_number(number),
+                    _ => whole,
+                })
+            }
+        }
+    }
+
+    /// A `gsub` string replacement: `%0` is the whole match, `%1`–`%9`
+    /// the captures (a position capture answers its number), `%%` a
+    /// literal percent; a capture past the pattern's count errors
+    /// `invalid capture index` (the Lua 5.2 reading; see the probe's
+    /// recorded 5.4 anomaly), any other `%` use errors
+    /// `invalid use of '%' in replacement string`.
+    fn gsub_template(&self, template: &str, whole: &str, captures: &[Value]) -> FlowResult<String> {
+        let invalid = |line: usize| {
+            Abort::Error(LuaError::runtime(
+                line,
+                "invalid use of '%' in replacement string",
+            ))
+        };
+        let mut built = String::new();
+        let mut chars = template.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                built.push(c);
+                continue;
+            }
+            let Some(d) = chars.next() else {
+                return Err(invalid(self.line));
+            };
+            match d {
+                '%' => built.push('%'),
+                '0' => built.push_str(whole),
+                '1'..='9' => {
+                    let Some(capture) = captures.get(d as usize - '1' as usize) else {
+                        return Err(LuaError::runtime(
+                            self.line,
+                            format!("invalid capture index %{d}"),
+                        )
+                        .into());
+                    };
+                    match capture {
+                        Value::Str(text) => built.push_str(text),
+                        Value::Number(number) => built.push_str(&format_number(*number)),
+                        _ => {}
+                    }
+                }
+                _ => return Err(invalid(self.line)),
+            }
+            if built.len() > MAX_STRING_BYTES {
+                return Err(self.string_too_long().into());
+            }
+        }
+        Ok(built)
+    }
+
     /// Indexing decision (stated in `notes.md`): `len` counts **bytes**,
     /// like `#`; `sub`/`byte` positions count **Unicode chars**, so a
     /// slice never splits a scalar this subset could not hold; `char`
@@ -4194,14 +4981,14 @@ impl Machine<'_> {
                 Ok(vec![Value::Str(built)])
             }
             BuiltinFunction::StringFormat => Ok(vec![Value::Str(self.string_format(arguments)?)]),
-            BuiltinFunction::StringFind
-            | BuiltinFunction::StringMatch
-            | BuiltinFunction::StringGmatch
-            | BuiltinFunction::StringGsub => Err(LuaError::runtime(
-                self.line,
-                format!("{callee} is blocked(pattern-engine)"),
-            )
-            .into()),
+            BuiltinFunction::StringFind => self.string_find(callee, arguments),
+            BuiltinFunction::StringMatch => self.string_match(callee, arguments),
+            BuiltinFunction::StringGmatch => {
+                let text = self.string_argument(callee, arguments, 0)?;
+                let pattern = self.string_argument(callee, arguments, 1)?;
+                Ok(vec![self.gmatch_iterator(&text, &pattern)])
+            }
+            BuiltinFunction::StringGsub => self.string_gsub(callee, arguments),
             BuiltinFunction::Next
             | BuiltinFunction::IpairsNext
             | BuiltinFunction::TableInsert
@@ -11347,23 +12134,402 @@ mod tests {
     }
 
     #[test]
-    fn string_pattern_functions_are_blocked() {
-        for name in ["find", "match", "gmatch", "gsub"] {
-            let wanted = format!("string.{name} is blocked(pattern-engine)");
-            let error = err(&format!(r#"print(string.{name}("hello", "ll"))"#));
+    fn string_match_basic_and_captures() {
+        // The brief's pinned first element.
+        assert_eq!(out(r#"print(string.match("hello 42", "%d+"))"#), ["42"]);
+        assert_eq!(
+            out(r#"print(string.match("key=val", "(%w+)=(%w+)"))"#),
+            ["key\tval"]
+        );
+        // Position captures answer numbers.
+        assert_eq!(out(r#"print(string.match("abc", "()b()"))"#), ["2\t3"]);
+        // No captures answers the whole match; no match answers nil.
+        assert_eq!(
+            out(r#"print(string.match("abc", "b"), string.match("abc", "%d+"))"#),
+            ["b\tnil"]
+        );
+        // The empty pattern matches the empty string at the search start.
+        assert_eq!(out(r#"print(string.match("abc", "") == "")"#), ["true"]);
+    }
+
+    #[test]
+    fn string_match_classes_and_sets() {
+        assert_eq!(
+            out(
+                r#"print(string.match("123aB!", "%a+"), string.match("abc123", "%A+"), string.match("zzdeadBEEF", "%x+"))"#
+            ),
+            ["aB\t123\tdeadBEEF"]
+        );
+        // The %c match here is itself a tab, so the line carries three.
+        assert_eq!(
+            out(
+                r#"print(string.match("ab!c", "%p"), string.match("a\tb", "%c"), string.match("a\0b", "%z") ~= nil)"#
+            ),
+            ["!\t\t\ttrue"]
+        );
+        // An unknown class letter is a literal (Lua's match_class fallthrough).
+        assert_eq!(out(r#"print(string.match("qaq", "%q"))"#), ["q"]);
+        // Sets: ranges, negation, a class inside, a leading ] literal, a
+        // trailing - literal, and a reversed range matching nothing.
+        assert_eq!(
+            out(
+                r#"print(string.match("abc123", "[0-9]+"), string.match("abc123", "[^0-9]+"), string.match("hi42", "[%a]+"))"#
+            ),
+            ["123\tabc\thi"]
+        );
+        assert_eq!(
+            out(
+                r#"print(string.match("a]b", "[]]+"), string.match("-", "[a-]+"), string.match("m", "[z-a]"))"#
+            ),
+            ["]\t-\tnil"]
+        );
+        assert_eq!(
+            out(r#"print(string.match("123abc", "[^%d]+"), string.match("a1!", "[0-9a-f]+"))"#),
+            ["abc\ta1"]
+        );
+    }
+
+    #[test]
+    fn string_match_quantifiers_anchors_and_init() {
+        // Greedy and lazy, ?, and the +/* minimums.
+        assert_eq!(
+            out(
+                r#"print(string.match("<a><b>", "<(.*)>"), string.match("<a><b>", "<(.-)>"), string.match("color colour", "colou?r"))"#
+            ),
+            ["a><b\ta\tcolor"]
+        );
+        assert_eq!(
+            out(r#"print(string.match("ac", "ab*c"), string.match("ac", "ab+c"))"#),
+            ["ac\tnil"]
+        );
+        // A quantifier char after ) is a literal char, not a quantifier.
+        assert_eq!(out(r#"print(string.match("abab", "(ab)*"))"#), ["nil"]);
+        // Anchors: ^ only first (at init when given), $ only last; mid-pattern
+        // ^ and $ are literals.
+        assert_eq!(
+            out(
+                r#"print(string.match("abcabc", "^b", 2), string.match("abc", "^b"), string.match("abc", "c$"), string.match("a$b", "a$b"), string.match("a^b", "a^b"))"#
+            ),
+            ["b\tnil\tc\ta$b\ta^b"]
+        );
+        // init: negative counts back and clamps; past the end matches nothing.
+        assert_eq!(
+            out(
+                r#"print(string.match("hello", "l+", -2), string.match("abc", "b", -100), string.match("abc", "", 4) == "", string.match("abc", "", 5))"#
+            ),
+            ["l\tb\ttrue\tnil"]
+        );
+    }
+
+    #[test]
+    fn string_match_backref_balanced_frontier() {
+        assert_eq!(out(r#"print(string.match("abcabc", "(%a+)%1"))"#), ["abc"]);
+        assert_eq!(
+            out(r#"print(string.match("f(a(b)c)d", "%b()"))"#),
+            ["(a(b)c)"]
+        );
+        assert_eq!(
+            out(r#"print(string.match("hello", "%f[%a]") == "")"#),
+            ["true"]
+        );
+        assert_eq!(
+            out(r#"for w in string.gmatch("hi there", "%f[%a]%a+") do print(w) end"#),
+            ["hi", "there"]
+        );
+    }
+
+    #[test]
+    fn string_find_positions_plain_and_init() {
+        assert_eq!(out(r#"print(string.find("hello", "ll"))"#), ["3\t4"]);
+        assert_eq!(
+            out(r#"print(string.find("key=val", "(%w+)=(%w+)"))"#),
+            ["1\t7\tkey\tval"]
+        );
+        assert_eq!(out(r#"print(string.find("abc", "()b()"))"#), ["2\t2\t2\t3"]);
+        assert_eq!(
+            out(
+                r#"local a, b = string.find("aXbXc", "X", 3) local c, d = string.find("hello", "l", -2) local e, f = string.find("abc", "a", 0) local g, h = string.find("abc", "b", -100) print(a, b, c, d, e, f, g, h)"#
+            ),
+            ["4\t4\t4\t4\t1\t1\t2\t2"]
+        );
+        // plain=true searches literally, magic chars and all.
+        assert_eq!(
+            out(
+                r#"local a, b = string.find("a+b", "+", 1, true) local c, d = string.find("a+b", "a+", 1, true) local e, f = string.find("a^b", "^b", 1, true) local g, h = string.find("abc", "", 2, true) print(a, b, c, d, e, f, g, h)"#
+            ),
+            ["2\t2\t1\t2\t2\t3\t2\t1"]
+        );
+        assert_eq!(
+            out(
+                r#"local a, b = string.find("abc", "", 4) local c = string.find("abc", "", 5) local d = string.find("abc", "z") print(a, b, c, d)"#
+            ),
+            ["4\t3\tnil\tnil"]
+        );
+        // Anchored find honours init, like match.
+        assert_eq!(out(r#"print(string.find("abcabc", "^b", 2))"#), ["2\t2"]);
+    }
+
+    #[test]
+    fn string_pattern_errors_are_lua_worded() {
+        for (program, message) in [
+            (
+                r#"print(string.match("a", "%"))"#,
+                "malformed pattern (ends with '%')",
+            ),
+            (
+                r#"print(string.match("a", "[abc"))"#,
+                "malformed pattern (missing ']')",
+            ),
+            (
+                r#"print(string.match("a", "[]"))"#,
+                "malformed pattern (missing ']')",
+            ),
+            (
+                r#"print(string.match("abc", "(abc"))"#,
+                "unfinished capture",
+            ),
+            (
+                r#"print(string.match("a)", ")"))"#,
+                "invalid pattern capture",
+            ),
+            (
+                r#"print(string.match("aa", "%1"))"#,
+                "invalid capture index %1",
+            ),
+            (
+                r#"print(string.match("aa", "(%1)"))"#,
+                "invalid capture index %1",
+            ),
+            (
+                r#"print(string.match("a", "%b"))"#,
+                "malformed pattern (missing arguments to '%b')",
+            ),
+            (
+                r#"print(string.match("a", "%f"))"#,
+                "missing '[' after '%f' in pattern",
+            ),
+            (
+                "print(string.find(1, \"x\"))",
+                "bad argument #1 to 'string.find' (string expected, got number)",
+            ),
+            (
+                "print(string.match(\"x\"))",
+                "bad argument #2 to 'string.match' (string expected, got no value)",
+            ),
+            (
+                "print(string.gsub(\"x\", \"x\"))",
+                "bad argument #3 to 'string.gsub' (string/function/table expected, got no value)",
+            ),
+        ] {
+            let error = err(program);
             assert!(
-                matches!(&error, LuaError::Runtime { message, .. } if *message == wanted),
-                "unexpected error for string.{name}: {error}"
-            );
-            // The value form refuses identically when called.
-            let error = err(&format!(
-                "local f = string.{name} print(f(\"hello\", \"ll\"))"
-            ));
-            assert!(
-                matches!(&error, LuaError::Runtime { message, .. } if *message == wanted),
-                "unexpected error for string.{name} value: {error}"
+                matches!(&error, LuaError::Runtime { message: got, .. } if got == message),
+                "unexpected error for {program}: {error}"
             );
         }
+        // An unfinished capture on a non-matching subject is nil, not an error.
+        assert_eq!(out(r#"print(string.match("a", "(abc"))"#), ["nil"]);
+    }
+
+    #[test]
+    fn string_gmatch_iterates_matches_and_captures() {
+        assert_eq!(
+            out(r#"for w in string.gmatch("a1b22c333", "%a%d+") do print(w) end"#),
+            ["a1", "b22", "c333"]
+        );
+        assert_eq!(
+            out(r#"for a, b in string.gmatch("k1=v2", "(%w)=(%w)") do print(a, b) end"#),
+            ["1\tv"]
+        );
+        // Direct iterator calls walk the same sequence.
+        assert_eq!(
+            out(r#"local it = string.gmatch("x9y8", "%d") print(it(), it(), it())"#),
+            ["9\t8\tnil"]
+        );
+    }
+
+    #[test]
+    fn string_gmatch_empty_match_rule_and_anchor() {
+        // The empty match right after "1" (at b) is skipped, not returned.
+        assert_eq!(
+            out(r#"for w in string.gmatch("a1b2", "%d*") do print("[" .. w .. "]") end"#),
+            ["[]", "[1]", "[2]"]
+        );
+        assert_eq!(
+            out(r#"for w in string.gmatch("ab", "x*") do print("[" .. w .. "]") end"#),
+            ["[]", "[]", "[]"]
+        );
+        // An anchored pattern yields no matches (the oracle's lpattern.c quirk).
+        assert_eq!(
+            out(r#"local n = 0 for w in string.gmatch("aa", "^a") do n = n + 1 end print(n)"#),
+            ["0"]
+        );
+    }
+
+    #[test]
+    fn string_gmatch_loop_replays_after_a_suspension() {
+        let program = "for w in string.gmatch(\"one two three\", \"%w+\") do if w == \"two\" then local e = os.pullEvent('modem_message') end print(w) end";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert_eq!(lines, ["one"]);
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["one", "two", "three"]);
+    }
+
+    #[test]
+    fn string_gsub_string_replacement() {
+        assert_eq!(
+            out(r#"print(string.gsub("hello 42", "%d+", "[%0]"))"#),
+            ["hello [42]\t1"]
+        );
+        assert_eq!(
+            out(r#"print(string.gsub("key=val", "(%w+)=(%w+)", "%2=%1 is 100%%"))"#),
+            ["val=key is 100%\t1"]
+        );
+        // Position captures substitute their number.
+        assert_eq!(
+            out(r#"print(string.gsub("abc", "()", "[%1]"))"#),
+            ["[1]a[2]b[3]c[4]\t4"]
+        );
+        // The count limit, and n <= 0 answering the subject unchanged.
+        assert_eq!(
+            out(
+                r#"local s, n = string.gsub("aaa", "a", "b", 2) local s0, n0 = string.gsub("aaa", "a", "b", 0) print(s, n, s0, n0)"#
+            ),
+            ["bba\t2\taaa\t0"]
+        );
+        // Empty pattern, anchored, and $-anchored forms.
+        assert_eq!(
+            out(
+                r#"print(string.gsub("abc", "", "-")) print(string.gsub("aaa", "^a", "b")) print(string.gsub("abc", "$", "-"))"#
+            ),
+            ["-a-b-c-\t4", "baa\t1", "abc-\t1"]
+        );
+        // The empty-adjacency skip, as in gmatch.
+        assert_eq!(
+            out(r#"print(string.gsub("a1b2", "%d*", "-"))"#),
+            ["-a-b-\t3"]
+        );
+        // No match answers the subject and a zero count.
+        assert_eq!(out(r#"print(string.gsub("abc", "z", "q"))"#), ["abc\t0"]);
+        // A number replacement is its decimal text.
+        assert_eq!(out(r#"print(string.gsub("a1", "%d", 7))"#), ["a7\t1"]);
+    }
+
+    #[test]
+    fn string_gsub_table_and_function_replacements() {
+        // Keyed by the first capture, or the whole match with none.
+        assert_eq!(
+            out(
+                r#"print(string.gsub("a1b2", "(%d)", {["1"] = "ONE", ["2"] = "TWO"})) print(string.gsub("a1b2", "%d", {["1"] = "ONE"}))"#
+            ),
+            ["aONEbTWO\t2", "aONEb2\t2"]
+        );
+        // A false entry keeps the match text, and the count still advances.
+        assert_eq!(
+            out(r#"print(string.gsub("a1b2", "%d", {["1"] = false}))"#),
+            ["a1b2\t2"]
+        );
+        // Function: captures as arguments; nil keeps the match; a number
+        // answer substitutes its decimal text.
+        assert_eq!(
+            out(
+                r#"print(string.gsub("k=v", "(%w+)=(%w+)", function(a, b) return b .. "=" .. a end)) print(string.gsub("a1b2", "%d", function(s) if s == "1" then return nil end return "X" end)) print(string.gsub("a1", "%d", function() return 7 end))"#
+            ),
+            ["v=k\t1", "a1bX\t2", "a7\t1"]
+        );
+    }
+
+    #[test]
+    fn string_gsub_function_replacement_replays_after_a_suspension() {
+        let program = "print(string.gsub(\"a1\", \"%d\", function(s) local e = os.pullEvent('modem_message') return \"<\" .. s .. \">\" end))";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["a<1>\t1"]);
+    }
+
+    #[test]
+    fn string_gsub_errors_and_budget() {
+        for (program, message) in [
+            (
+                r#"print(string.gsub("a", "a", "%x"))"#,
+                "invalid use of '%' in replacement string",
+            ),
+            (
+                r#"print(string.gsub("abc", "(b)", "%2"))"#,
+                "invalid capture index %2",
+            ),
+            (
+                r#"print(string.gsub("a1", "%d", true))"#,
+                "bad argument #3 to 'string.gsub' (string/function/table expected, got boolean)",
+            ),
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Runtime { message: got, .. } if got == message),
+                "unexpected error for {program}: {error}"
+            );
+        }
+        // An expansion past the byte budget refuses with the one too-long
+        // wording, instead of building the oversized string.
+        let error = err(r#"print(string.gsub(string.rep("a1", 20000), "1", string.rep("b", 10)))"#);
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("string is too long")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn string_pattern_functions_are_callable_values() {
+        assert_eq!(
+            out(
+                r#"local m = string.match print(m("hello 42", "%d+")) local f = string.find print(f("hello", "ll")) print(("hello 42").match("hello 42", "%d+"))"#
+            ),
+            ["42", "3\t4", "42"]
+        );
+        // A program-defined string table shadows the library, as with upper.
+        assert_eq!(
+            out(
+                r#"local string = {match = function(_, _) return "shadow" end} print(string.match("hello 42", "%d+"))"#
+            ),
+            ["shadow"]
+        );
+    }
+
+    #[test]
+    fn string_pattern_matching_stops_at_the_step_budget() {
+        let error = err(r#"print(string.match(string.rep("a", 24), "a*a*a*a*a*a*b"))"#);
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("too long")),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

@@ -14,7 +14,11 @@ term surface over per-monitor state (`peripheral.call` `write`,
 monitors with `term.redirect`/`term.current` over that state, and
 the rest of the peripheral library — `peripheral.find`/
 `getMethods`/`isPresent`/`hasType`/`getName` plus the wrapped-table
-form of `getType` — over the six sides) — in the Lua subset).** The retired
+form of `getType` — over the six sides, and the string pattern functions
+(`string.find`/`match`/`gmatch`/`gsub` over a backtracking pattern engine —
+character classes, sets, quantifiers, captures, back-references, `%b`
+balanced matches and `%f` frontiers; positions count chars like slice 27)
+— in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
 carrying `horizon-mod.toml` + `Cargo.toml` + `src/` + `assets/` + `data/`,
@@ -200,6 +204,14 @@ side or wrapped table (nil for an absent side), `peripheral.getName`
 answers a wrapped table's side, and `peripheral.getType` reads a wrapped
 table's types; both the bare upstream type spelling and this port's
 namespaced spelling match; `runtime.rs` changes again;
+`0.2.37` is **slice 38 — the string pattern functions** (§"Slice 38"
+below): `string.find`/`match`/`gmatch`/`gsub` over a backtracking pattern
+engine in `runtime.rs`, probe first — classes and complements, sets and
+ranges, quantifiers, anchors, captures and position captures,
+back-references, `%b` balanced matches, `%f` frontiers, find's init and
+plain forms, gmatch's closure iterator (an anchored pattern yields no
+matches, the oracle quirk) and gsub's string/table/function replacements
+under the byte budget; `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -275,7 +287,7 @@ One block, one program, one observable:
    the string library (0.2.26: `upper`/`lower`/`len`/`sub`/`rep`/
    `reverse`/`byte`/`char` and a `format` subset — `len` counts bytes
    like `#`, positions count chars over UTF-8 strings, results pass the
-   byte budget; the pattern functions are `blocked(pattern-engine)`),
+   byte budget; the pattern functions joined in 0.2.37, see slice 38),
    the table library (0.2.27: `insert`/`remove`/`concat`/`pack`/`unpack`/
    `move`/`sort` over the array prefix of value tables — negative
    positions adjust against `#t`, mutations are atomic clones written
@@ -333,7 +345,11 @@ One block, one program, one observable:
    a side, the wrapped-table forms of `getType`/`hasType`/`getName`,
    both type spellings matching; hub remotes stay
    `blocked(peripheral-hub-remote)` and multi-type peripherals stay
-   `blocked(peripheral-multi-type)`, see slice 37),
+   `blocked(peripheral-multi-type)`, see slice 37), the string pattern
+   functions (0.2.37: `string.find`/`match`/`gmatch`/`gsub` over a
+   backtracking pattern engine — classes, sets, quantifiers, anchors,
+   captures, back-references, `%b`, `%f`, gmatch's iterator closure and
+   gsub's three replacement forms; see slice 38),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -517,6 +533,7 @@ tick and in all four commands. The two screenshots are the proof.
 | Monitor terminals (slice 35) | each monitor block is its own fixed 16 by 10 terminal at any text scale (the scale is stored and validated but resizes and clears nothing), groups of edge-connected monitors do not merge, and the terminal and scale persist in the saved compound across a reload; two computers writing one monitor interleave by whole-pass commits (last commit wins) | upstream groups connected monitors into one terminal sized by the multiblock-and-scale formula, a scale change resizes and clears it, nothing of it is saved, and writers share the one live terminal |
 | Redirect routing (slice 36) | `term.native` stays `blocked(term-redirect)` (no native-table value exists; `term.current`'s native sentinel fields route like `term.*` while redirected); a missing term method on a redirect target answers the stub wording at dispatch time instead of being installed on the caller's table; a wrapped monitor has no `getTextScale` field (the port's method list omits it, though `peripheral.call` answers it); routed `print` counts chars where bios counts bytes; a wrapped closure calls the program-visible `peripheral.call`, so defining a global `peripheral` shadows it (upstream's closure holds the module table) | upstream installs missing-method stubs on the target at redirect time, `term.native()` answers the Java table at any redirect state, wrap fields include `getTextScale`, and bios `write` measures words in bytes |
 | Peripheral library (slice 37) | `peripheral.getNames(side)` keeps this port's method-list spelling (the ROM no-argument side list stays unminted, `blocked(peripheral-hub-remote)`); a requested type matches by exact spelling or by bare suffix either way, `getType` keeps answering the port's namespaced spelling, and a wrapped table's `types` gains the bare suffix as a lookup key beside `types[1]` | upstream answers bare types, a types list per peripheral (multi-type stays `blocked(peripheral-multi-type)` here), and `getNames()` with no argument lists the present sides |
+| String patterns (slice 38) | positions count chars and classes are the C-locale ASCII classes over chars, so a non-ASCII char is in no positive class and a complement matches once per char instead of per byte; the matcher stops at a step cap (1,000,000 attempts) Lua does not have; `gmatch`'s iterator is a closure calling the program-visible `string.find`/`string.match` doors (slice 36's precedent), so redefining the global `string` table shadows it; a `gsub` replacement `%1` with no captures errors (the Lua 5.2 manual reading — the 5.4 oracle substitutes the whole match, recorded in the probe and not adopted) | upstream patterns are byte-wise with no step cap, gmatch state lives in upvalues immune to shadowing, and Lua 5.4 reads a captureless `%1` as the whole match |
 | The command computer's recipe | gold ingots around `minecraft:command_block` (26.3 has no `c:` tags) | the same shape with the `c:ingots/gold` tag |
 | Loot | self-drop with `survives_explosion` | the jar's table is gated on `computercraft:block_named` / `has_id` / `player_creative`, three custom conditions 26.3 does not have (recorded gap: a named/ID'd computer keeps its label upstream) |
 | Recipe | stone ×7 + `minecraft:redstone` + `minecraft:glass_pane` | the same shape with `c:dusts/redstone` and `c:glass_panes` (26.3 ships no `c:` tags) |
@@ -550,8 +567,8 @@ recorded above, not by reproducing a broken behaviour.
   `blocked(newindex-helper-rawset)`, see slice 32),
   `pcall`/`error` (0.2.22 done), string library (0.2.26 done:
   `upper`/`lower`/`len`/`sub`/`rep`/`reverse`/`byte`/`char` and a `format`
-  subset; `find`/`match`/`gmatch`/`gsub` `blocked(pattern-engine)`, see
-  slice 27), table library (0.2.27 done: `insert`/`remove`/`concat`/
+  subset; `find`/`match`/`gmatch`/`gsub` done in 0.2.37, see slice 38),
+  table library (0.2.27 done: `insert`/`remove`/`concat`/
   `pack`/`unpack`/`move`/`sort` over value tables, see slice 28),
   math library (0.2.28 done: floor/ceil/abs/min/max, sqrt/exp/log, trig
   and hyperbolic functions, deg/rad, modf/frexp/ldexp/fmod, pi/huge
@@ -2921,7 +2938,7 @@ leave it alone).
 | `string.byte` | **tested** | unit: single and range multiple returns, out-of-range answers no values, codepoint of `é` |
 | `string.char` | **tested** | unit: codepoints built, empty call, out-of-range and surrogate refused |
 | `string.format` (subset) | **tested** | unit: `%s %d %i %f %x %X %o %c` and `%%` with flags, width and precision (zero flag ignored beside precision or minus, `#` prefixes, `%f` default precision 6, `%x` through u64 bits); unadopted conversions and a dangling percent refused as invalid options, missing and mistyped arguments refused as bad arguments |
-| `string.find` / `match` / `gmatch` / `gsub` | **blocked(pattern-engine)** | no pattern engine in the subset; named and value calls raise `string.<name> is blocked(pattern-engine)`, unit-tested per function and proven in game for `find` |
+| `string.find` / `match` / `gmatch` / `gsub` | **tested (0.2.37)** | superseded by slice 38: a backtracking pattern engine mints all four (classes, sets, quantifiers, captures, back-references, `%b`, `%f`, anchors, init/plain, gmatch's iterator closure, gsub's string/table/function replacements); unit-tested per part and proven in game at phase AU. At 0.2.26 this row read `blocked(pattern-engine)` |
 | string indexing and value reads (`("hi").upper`, `string.upper`) | **tested** | unit: minted builtin values callable through locals, table fields and `pcall`; unknown fields answer `nil`; a program-defined `string` shadows the library |
 | builtin values at a snapshot boundary | **tested** | unit: a rednet send of `string.upper` refuses like a function; results are plain strings |
 | a string builtin call across a suspension | **tested** | unit: `Awaiting{modem_message}` silent, then done printing exactly `HI<TAB>el<TAB>65536` |
@@ -4418,36 +4435,177 @@ the fresh count is the ladder log's 404).
 > stay blocked(peripheral-multi-type). Complete CCPL source inside
 > the package.
 
+## Slice 38 (0.2.37) — the string pattern functions
+
+**The gap line it comes from** (slice 37's `## Next slice`): *"the string
+pattern functions — probe first, then implement only what the probe proves
+mintable of `string.find`/`string.match`/`string.gmatch`/`string.gsub`.
+Gap line: slice 27's `blocked(pattern-engine)`. Why deep: pure
+`runtime.rs` logic under deterministic replay, no new Horizon API.
+In-game assertion: probe pins the first element; candidate
+`print(string.match("hello 42", "%d+"))` prints exactly `42`,
+`SELFTEST=patterns` inverts to `FAIL`/`EXIT:1` at the new phase, phases
+V-AT green."* The full probe is
+`../_shared/evidence/computercraft/repin-11cd443/patterns-probe-0.2.37.md`;
+the verdicts below are its summary.
+
+**Probe first (recorded measurement).** At 0.2.36 the four callees exist
+as minted builtin values that refuse on call with
+`string.<name> is blocked(pattern-engine)` (the blocked arm in
+`string_builtin_multi`), unit-tested per function. The probe ran the Lua
+5.4 oracle on the box over every pattern part (CC's Cobalt is Lua 5.2;
+pattern semantics are unchanged between the two for everything probed
+except the one recorded `gsub` anomaly) and pinned each part's verdict
+before any code: classes and complements, sets and ranges, quantifiers,
+anchors, captures and position captures, back-references, `%b`, `%f`,
+find's init/plain forms, gmatch's iterator (including the
+empty-match-adjacency skip and the anchored-pattern quirk) and gsub's
+three replacement forms all read as pure logic over the subset's existing
+values. **No part stayed blocked**: the `blocked(pattern-engine)` arm is
+replaced whole. The probe pinned the first element before minting:
+`print(string.match("hello 42", "%d+"))` prints exactly `42`.
+
+**Coverage of the pattern slice**
+
+| family | state | how |
+|---|---|---|
+| `string.match` (classes, sets, quantifiers, anchors, captures, backrefs, `%b`, `%f`, init) | **tested** | unit: the pinned `42` element, captures, position captures, every class and complement, set ranges/negation/classes-inside/leading-`]`/trailing-`-`, greedy/lazy/`?`/`*`/`+`, a quantifier char after `)` as a literal, `^` at init, `$` last-char-only, mid-pattern `^`/`$` literals, negative and past-end init |
+| `string.find` (positions, captures, init, plain) | **tested** | unit: start/end char positions, captures after them, position captures, init 0/negative/past-end, `plain=true` literal search (magic chars, empty pattern), anchored-at-init |
+| malformed patterns and bad arguments | **tested** | unit: Lua-worded errors (`malformed pattern (ends with '%')`, `(missing ']')`, `unfinished capture` only on a matching subject, `invalid pattern capture`, `invalid capture index %N`, `%b`/`%f` forms) and the typed bad-argument wording |
+| `string.gmatch` iterator | **tested** | unit: generic-for words and captures, direct iterator calls, the empty-match sequence (`%d*` over `a1b2` skips the empty match after `1`), anchored patterns yielding nothing (the oracle quirk), and a suspension inside the loop body replaying identically |
+| `string.gsub`, string replacement | **tested** | unit: `%0`, `%1`–`%9`, `%%`, position-capture numbers, the count limit (`n <= 0` unchanged), empty/anchored/`$` patterns, the empty-adjacency skip (`%d*` over `a1b2` → `-a-b-`, count 3), a number replacement |
+| `string.gsub`, table replacement | **tested** | unit: first-capture and whole-match keys, a `false` entry keeping the match while the count advances |
+| `string.gsub`, function replacement | **tested** | unit: capture arguments, `nil` keeping the match, a number answer, and a suspension inside the replacement replaying the whole call identically |
+| `string.gsub` errors and budget | **tested** | unit: `invalid use of '%' in replacement string`, `invalid capture index %2`, the bad-replacement-type wording, and an over-budget expansion refusing with `string is too long` |
+| pattern values (`local f = string.match`, `("…").match`, shadowing) | **tested** | unit: minted values callable through locals and string indexing; a program-defined `string` table shadows the library |
+| the matcher step cap | **tested** | unit: a pathological multi-star pattern refuses with the too-long wording instead of hanging the tick |
+| phases V (events) through AT (peripheral library) regression, AJ updated | **tested** | same default run, before AU; phase AJ's find leg now reads `3<TAB>4` where slice 27 recorded the blocked error |
+
+**Semantics adopted (each unit-tested):** positions count chars and
+classes are the C-locale ASCII classes over chars (slice 27's indexing
+decision; deviations in the table above). The engine is a backtracking
+matcher in `lpattern.c`'s shape with capture slots restored on failed
+trials, a 32-capture cap, and a 1,000,000-attempt step cap. `find`
+answers start/end (end is the last matched char position; an empty match
+at the end answers end=start-1) then the captures; `match` answers the
+captures or the whole match; both answer one `nil` on no match. `gmatch`
+mints a real closure (slice 36's `wrap_peripheral` shape): one captured
+frame holds subject, pattern, cursor and previous-match-end, and the
+body calls the named `string.find`/`string.match` doors, so replay
+re-mints it per pass and a suspension inside its loop re-derives every
+step. `gsub` scans with Lua's empty-adjacency skip, checks the byte
+budget as it builds, and dispatches replacements by type: string
+template, table lookup through `index_value` (so `__index` reads work),
+or a sequential function call whose suspension abandons the whole call
+for replay (slice 28's comparator precedent). Results are plain
+strings/numbers; the functions keep slice 27's no-snapshot rule.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.37-patterns.log`).**
+
+```
+test result: FAILED. 403 passed; 15 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+
+Every failure is the absent surface (`string.match is
+blocked(pattern-engine)` and siblings). Two intermediate green runs are
+recorded honestly in `patterns-0.2.37-green1.log` and the first ladder
+log: `413 passed; 5 failed` (one real bug — `pattern_from(0)` saturated
+to a huge `usize`, fixed to clamp through `try_from` — and four test
+expectations of mine corrected against the oracle: `%a+` gives `aB`, and
+three `print` lines that forgot Lua's non-last-slot truncation of
+multi-value calls), then `416 passed; 2 failed` (the same truncation in
+two `find` asserts, and a `%c` match that is itself a tab). Green:
+**418 tests** (404 before + 15 new − 1 blocked-pattern test), clippy
+`-D warnings` 0, `fmt --check` clean
+(`patterns-0.2.37-ladder.log`). `runtime.rs` sha256
+`23883240f12a9e8db469a5e1173f121ce2546783bc03f6b70fc6a84b891f653e`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+phases A–AU, G; the launcher build logged `Compiling computercraft (1 of 1)`,
+`computercraft 0.2.37`):
+
+```
+== AU: the string pattern functions — match, find, gmatch and gsub ==
+  the match first element: 42
+  the match captures: key<TAB>val
+  the find positions: 3<TAB>4
+  the gmatch words: a1|b22|c333
+  the gsub replacement: hello [42]<TAB>1
+  the backref and balanced match: abc<TAB>(a(b)c)
+  the third computer unchanged by the pattern programs: nil
+PASS: … (+ EXIT:0)
+```
+
+Phases V through AT are green earlier in the same run, and phase AJ's
+find leg now reads `3<TAB>4` in place of slice 27's blocked error.
+`SELFTEST=patterns` expects `43` and ends
+`FAIL: the match first element: expected [43], got [42] …` + `EXIT:1`
+at phase AU (`e2e-selftest-patterns.log`, copied to
+`../_shared/evidence/computercraft/`; V–AT green before it in that run).
+No screenshot leg was run (`--offscreen` chat/screen readouts only; the
+claim has no rendered output), so no visual check is claimed. The older
+`SELFTEST` legs were not re-run at 0.2.37; their logs remain the earlier
+runs and are not claimed here.
+
+**Delivered package 0.2.37:** **277,868 B**, sha256
+`a41efb3b5f952e1e4c9e58a799b64abd8ca3dbd4ab2fb09a2801631afb69bf89`, 186
+entries, no packed `Cargo.lock`; two builds `cmp`-identical (the first
+build packed a locally generated `Cargo.lock`; it was removed and the
+package rebuilt, after which an `e2e.sh`-only AJ edit left the bytes
+unchanged because the packer does not pack `tools/`)
+(`patterns-0.2.37-build.log`). `check` exit 0 (`computercraft 0.2.37
+(native-mod, format native-1/11cd443…/e59da909…, for 26.3)`), `fits` exit
+0 (`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin channel and
+`--build` naming the full pin sha), in the same log;
+`verify-sdk-package.py computercraft` exit 0 (1/1; its tests line reads
+the stale evidence `sdk-test.log` (95), the same reading as slices
+28–37 — the fresh count is the ladder log's 418)
+(`patterns-0.2.37-launcher-build.log`, `patterns-0.2.37-verify-package.log`).
+
+### Changelog for the update (append to the 0.2.36 record)
+
+> Changes in 0.2.37 — **the string pattern functions**. Programs can now
+> call string.find, string.match, string.gmatch and string.gsub over a
+> backtracking pattern engine: character classes and their complements,
+> sets and ranges, the quantifiers, anchors, captures and position
+> captures, back-references, balanced matches and frontiers, find's init
+> and plain forms, gmatch's iterator closure (an anchored pattern yields
+> no matches, as upstream), and gsub's string, table and function
+> replacements with its count limit, all under the same byte budget.
+> Positions count chars like the rest of the string library, malformed
+> patterns raise Lua's own errors, and a suspension inside a gmatch loop
+> or a gsub replacement function replays identically. The pattern
+> functions are no longer blocked(pattern-engine). Complete CCPL source
+> inside the package.
+
 ## Next slice
 
-**Family:** **the string pattern functions — probe first, then
-implement only what the probe proves mintable of `string.find`,
-`string.match`, `string.gmatch` and `string.gsub` in the Lua subset.**
-**Gap line:** slice 27 recorded the pattern functions
-`blocked(pattern-engine)` when it minted the rest of the string
-library; every other string builtin this subset has is now proven in
-game, and patterns are the one remaining pure-language surface with
-no world door at all.
-**What the probe must decide:** Lua 5.2 pattern semantics the subset
-can state exactly — character classes (`%a`, `%d`, `%s`, `%w`, `%l`,
-`%u`, `%p`, `%x`, `%c`, `%z`, `%.`), sets and ranges, quantifiers
-(`*`, `+`, `-`, `?`, `%f` frontier included or excluded), captures
-and back-references, anchors (`^`, `$`), `string.find`'s start/end
-answers with init, `string.gmatch`'s iterator form over replay (a
-suspension inside its consumption replays identically), and
-`string.gsub`'s replacement forms (string with `%1`, table, function)
-— each either minted with a unit test or kept `blocked` by symbol
-with the reason named. The probe pins the exact first element before
-minting.
-**Why it fits the tier (`deep`):** patterns are pure `runtime.rs`
-logic under deterministic replay, the same shape as slices 26–31;
-ROM programs use `string.match`/`gsub` pervasively, and no new
-Horizon API is needed.
+**Family:** **method-call (colon) syntax — probe first, then implement
+`s:upper()` and friends in the Lua subset.**
+**Gap line:** slice 27 recorded the `s:upper()` colon call as not ported
+(no colon-call suffix in the parser); slice 38 minted the pattern
+functions, and ROM code calls them almost exclusively in colon form
+(`str:match(pat)`, `str:gsub(pat, repl)`), so the dot forms just landed
+are unreachable in the very programs that need them.
+**What the probe must decide:** where the colon suffix lives and what it
+desugars onto — evaluating the base, reading the method field through
+the same index door a dotted read takes (string library, table fields,
+`__index` answers), and passing the base as the first argument through
+the existing computed-call path; method definitions
+(`function t:m() … end` with its implicit self) included or kept
+`blocked` by symbol; and what a colon call on a nil or number base
+errors with — each either minted with a unit test or kept `blocked` by
+symbol with the reason named. The probe pins the exact first element
+before minting.
+**Why it fits the tier (`deep`):** a parser suffix desugaring onto the
+existing computed-call door is pure `runtime.rs` under deterministic
+replay, the same shape as slices 26–38; no new Horizon API is needed.
 **In-game assertion:** the probe pins the exact first element before
-minting; candidate shape — `print(string.match("hello 42", "%d+"))`
-with the receiver printing exactly `42`, and a `SELFTEST=patterns`
+minting; candidate shape — `local s = "hello 42" print(s:match("%d+"))`
+with the receiver printing exactly `42`, and a `SELFTEST=coloncall`
 inverting that element to `FAIL`/`EXIT:1` at the new phase, phases
-V–AT green in the same run. (`require`/`dofile` and the `os.run`
+V–AU green in the same run. (`require`/`dofile` and the `os.run`
 family stay `blocked(fs-loadfile)`; slices 34/35/36's
 `blocked(term-colour-screen)`, `blocked(term-cursor-blink)` and
 `blocked(term-redirect)` for `term.native`, slice 37's
@@ -4462,7 +4620,27 @@ and `blocked(coroutine-builtin-body)`, slice 32's
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.36, 266,775 B, sha256 `47096ef8f05087ab34e36563114c8d3cf7e15659549b89de06f18b0e85865927`, 186 entries, at the pin
+**Current — 0.2.37, 277,868 B, sha256 `a41efb3b5f952e1e4c9e58a799b64abd8ca3dbd4ab2fb09a2801631afb69bf89`, 186 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-38 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `patterns-probe-0.2.37.md` (the
+per-part probe with the oracle values),
+`red-0.2.37-patterns.log` (the runtime red run, `403 passed; 15 failed`, `TEST_EXIT:101`),
+`patterns-0.2.37-ladder.log` (fmt --check 0, clippy `-D warnings` 0, **418 passed**),
+`patterns-0.2.37-build.log` (two lock-free builds `cmp`-identical; `check` 0 and
+`fits` 0 in the same log, `--build` naming the full pin sha),
+`patterns-0.2.37-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.37`, `verify-sdk-package.py` exit 0, 1/1 in the same log),
+`patterns-0.2.37-verify-package.log` (the fresh verify run after the final rebuild, exit 0),
+and `e2e-default.log` (phases A–AU, G;
+phase AU printing exactly `42`, `key<TAB>val`, `3<TAB>4`, `a1|b22|c333`,
+`hello [42]<TAB>1`, `abc<TAB>(a(b)c)`, `nil`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK/AL/AM/AN/AO/AP/AQ/AR/AS/AT green earlier in the same run) /
+`e2e-selftest-patterns.log` (`FAIL` + `EXIT:1` at phase AU, expected
+`43`, got `42`) — the same selftest log is copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.37; `check-e2e-logs.py computercraft --strict` counts both copies (68 logs).
+
+**Previous — 0.2.36, 266,775 B, sha256 `47096ef8f05087ab34e36563114c8d3cf7e15659549b89de06f18b0e85865927`, 186 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-37 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `peripherallibrary-probe-0.2.36.md` (the
 per-part probe, ROM sources in `monitorredirect-probe/`), `red-0.2.36-peripherallibrary.log`
