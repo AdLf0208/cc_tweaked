@@ -285,8 +285,21 @@ name = "CC: Tweaked"
 # nested-call-arg: pcall-argument)), beside the direct-call-
 # argument, vararg and pcall-return shapes and the three
 # table-field parts.
+# 0.2.48 carries that write-back through a direct call argument to a
+# mutating builtin, probe first: `table.sort(id(x))` inside pcall
+# adopts the mutated copy onto the tracks the argument arrived
+# through (the candidate prints exactly 1, 2, 3 tab-separated from
+# {3, 1, 2}), through a double nest, a helper return into insert and
+# remove, multi-return expansion and a stored, field or computed
+# builtin and a colon call on a call-result receiver, with partial
+# mutations persisting through an error and a suspension replaying
+# exactly once; an equal-content distinct table, a fresh-copy return,
+# a truncation-first-fresh value and a parameter-rebinding helper
+# adopt nothing. A direct call as the protected builtin's argument
+# and the vararg identity stay copy-local, blocked by symbol, beside
+# the pcall-return shape and the three table-field parts.
 # The registry entry, the file name and the release must agree.
-version = "0.2.47"
+version = "0.2.48"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -618,7 +631,19 @@ once; an equal-content distinct inner table and a fresh-copy
 return adopt nothing, slot-precisely. A nested call as the
 protected function's argument stays copy-local, blocked by
 symbol, beside the direct-call-argument, vararg and pcall-return
-shapes and the three table-field parts. Complete CCPL source inside the
+shapes and the three table-field parts. At 0.2.48 the write-back also
+follows a direct call argument to a mutating builtin --
+`pcall(function(x) table.sort(id(x)) end, t)` prints exactly 1, 2, 3
+tab-separated from {3, 1, 2} -- through a double nest, a helper
+return into insert and remove, multi-return expansion, a stored,
+field or computed builtin and a colon call on a call-result
+receiver, with partial mutations persisting through an error and a
+suspension replaying exactly once; an equal-content distinct table,
+a fresh-copy return, a truncation-first-fresh value and a
+parameter-rebinding helper adopt nothing, slot-precisely. A direct
+call as the protected builtin's argument and the vararg identity
+stay copy-local, blocked by symbol, beside the pcall-return shape
+and the three table-field parts. Complete CCPL source inside the
 package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as
