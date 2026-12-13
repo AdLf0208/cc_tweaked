@@ -246,8 +246,18 @@ name = "CC: Tweaked"
 # slot breaks its alias and adopts nothing (fixing slice 44's recorded
 # rebind deviation). An alias that leaves through a call return stays
 # copy-local (blocked(pcall-table-writeback: helper-param)).
+# 0.2.45 carries that write-back through a call return, probe first: a
+# tracked-slot registry follows the table out through a return value
+# (an identity helper, a helper returning its aliased argument, a
+# multi-return pick, a return-of-call) and back into the local or
+# plain-assignment slot that receives it, per-value and slot-precise
+# (an equal-content distinct table and a fresh-copy return adopt
+# nothing), with partial mutations before an error persisting and a
+# suspension replaying exactly once. The table-field, nested-call,
+# direct-call-argument, vararg and pcall-return shapes stay
+# copy-local (blocked(pcall-table-writeback: call-return-alias: ...)).
 # The registry entry, the file name and the release must agree.
-version = "0.2.44"
+version = "0.2.45"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -545,6 +555,16 @@ partial mutations persisting through the catch; a wholesale rebind
 of the parameter or an alias adopts nothing, as upstream. An alias
 that leaves through a call return stays copy-local
 (blocked(pcall-table-writeback: helper-param)).
+At 0.2.45 the write-back also follows a plain-name table through a
+call return -- `pcall(function(x) local y = id(x) table.sort(y) end,
+t)` prints exactly 1, 2, 3 tab-separated from {3, 1, 2} -- through a
+helper returning its aliased argument, a multi-return pick (per
+value), a plain-assignment receive and a return-of-call, with
+partial mutations before an error persisting through the catch and
+a suspension replaying exactly once; an equal-content distinct
+table and a fresh-copy return adopt nothing, slot-precisely. The
+table-field, nested-call, direct-call-argument, vararg and
+pcall-return shapes stay copy-local, blocked by symbol.
 Complete CCPL source inside the
 package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]

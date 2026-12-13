@@ -61,6 +61,12 @@ included), plain-assignment aliases and helper parameters at any
 parameter position under a tracked-slot registry, a wholesale
 rebind of a tracked slot adopts nothing, and an alias that leaves
 through a call return stays `blocked(pcall-table-writeback: helper-param)`)
+(0.2.45: the write-back also follows a table that leaves through a
+call return and comes back into a local or plain-assignment slot —
+identity, aliased-argument, multi-return picks, helper chains and
+return-of-call minted slot-precisely, with the table-field,
+nested-call, direct-call-argument, vararg and pcall-return shapes
+staying blocked by their precise symbols)
 — in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
@@ -332,6 +338,16 @@ the error answer too; a wholesale rebind untracks its slot and
 adopts nothing (fixing slice 44's recorded rebind deviation); an
 alias through a call return stays
 `blocked(pcall-table-writeback: helper-param)`; `runtime.rs` changes again;
+`0.2.45` is **slice 46 — pcall write-back through a call return**
+(§"Slice 46" below): the tracked-slot registry follows a table out
+through a return value and back into the local or plain-assignment
+slot receiving it — per-value track lists published by each Lua
+call, slot-precise so an equal-content distinct table and a fresh
+copy adopt nothing, partial mutations before an error persisting,
+a suspension replaying exactly once; the table-field, nested-call,
+direct-call-argument, vararg and pcall-return shapes stay
+`blocked(pcall-table-writeback: call-return-alias: <part>)`;
+`runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -505,7 +521,12 @@ One block, one program, one observable:
    stay `blocked(pcall-table-writeback: …)`; see slice 44; 0.2.44:
    those shapes write back through a tracked-slot registry, a
    wholesale rebind adopts nothing, and a call-return alias stays
-   `blocked(pcall-table-writeback: helper-param)`; see slice 45),
+   `blocked(pcall-table-writeback: helper-param)`; see slice 45; 0.2.45:
+   a call-return alias writes back when the receiving slot is a
+   local or plain assignment — identity, aliased-argument,
+   multi-return picks, helper chains and return-of-call minted,
+   the table-field / nested-call / direct-call-argument / vararg /
+   pcall-return parts staying blocked by symbol; see slice 46),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -693,7 +714,7 @@ tick and in all four commands. The two screenshots are the proof.
 | Method calls (slice 39) | a bare literal receiver (`"hi":upper()`, `{...}:m()`) is accepted where Lua's grammar refuses it (only a parenthesised/prefixed form may take suffixes); a bare library receiver (`string:upper("x")`) passes the minted library table as self since 0.2.40 (slice 41, discharging slice 39's `blocked(colon-call: library-receiver)`) and errors on the table self as Lua does, while mutation through a stored copy stays copy-local (`blocked(libvalues: alias-mutation)`, the slice-13 owned-copy rule); parenthesis-free arguments (`s:match "%d+"`) were a parse error until 0.2.39 minted the sugar for plain and colon calls alike, and a bare literal callee sugar (`"hi" "x"`) is accepted by the same postfix superset where Lua syntax-errors it; a missing method errors `attempt to call a nil value` without Lua 5.4's `(method 'name')` suffix | a prefixed expression only (`("hi"):upper()`, `({…}):m()`, variables, index chains, call results); `string:upper("x")` errors calling 'upper' on bad self (string expected, got table); bare string/table call arguments are legal Lua |
 | Library values, the remaining names (slice 42) | a colon call on `term`'s no-argument reads (`term:getSize()`) answers the size although the table passes as self, because those reads ignore extra arguments exactly as their named doors always did, while `t:write` on a stored term and a colon `coroutine:create`/`c:resume`/`r:send` refuse the table self by their first-argument check; equality stays structural (a hand-built table with a minted library's fields compares equal where upstream identity says false) and mutation through a stored copy stays copy-local (`blocked(libvalues: alias-mutation)`, slice 41) | upstream's term wrapper functions take their declared arguments, so a colon self shifts them; upstream libraries are the one shared table, so alias mutation is visible through every reference |
 | Goto and labels (slice 43) | a label ending a block needs no following `;` (Lua 5.2.0's parser wanted a statement there; accepting the bare form is a superset, as the slice-24 hex-fraction leniency); statements after a `return` still parse (the subset's pre-existing rule for every construct), so a label placed there executes where Lua refuses the block; validation errors report line 1 because AST statements carry no lines (every chat-loaded program is one line). Chunk locals share the globals frame in this subset (pre-existing), so a backward goto over a chunk local that shadows a global cannot restore the overwritten global value — the local is dropped from the frame and reads nil where Lua reads the global | upstream needs the `;` form in 5.2.0, refuses any statement after `return`, reports true lines, and keeps chunk locals in registers distinct from globals |
-| Pcall write-back (slices 44–45) | a sort whose comparator errors after succeeding some comparisons leaves the caller's table unchanged (the slice-28 atomic clone) where Lua may leave a partial permutation; an alias through a call return (`local y = id(x)`) stays copy-local (`blocked(pcall-table-writeback: helper-param)`); at the expression-less call doors (metamethod dispatch, coroutine resume, iterators) a helper parameter registers by content against a live tracked slot, so a distinct table with identical content passed there would adopt its mutation where upstream would not (the named, computed, method and pcall doors register by slot, precisely); a multiple-assignment swap of two tracked aliases ends with both slots holding the last written value (slot synchronisation), where upstream's one table is unaffected by the swap; a tracked slot captured by a closure that escapes the protected call mutates copy-locally after the window closes (the slice-13 owned-copy rule) | upstream's shared table shows every mutation through the protected call and a failed sort may leave any permutation Lua's sort reached |
+| Pcall write-back (slices 44–46) | a sort whose comparator errors after succeeding some comparisons leaves the caller's table unchanged (the slice-28 atomic clone) where Lua may leave a partial permutation; the five call-return shapes the slice-46 probe left blocked (table-field, nested-call, direct-call-argument, vararg-return, pcall-return) stay copy-local, each `blocked(pcall-table-writeback: call-return-alias: <part>)` and unit-pinned unsorted, while the minted call-return forms (identity, aliased-argument, multi-return picks, helper chains, return-of-call) write back per-value; at the expression-less call doors (metamethod dispatch, coroutine resume, iterators) a helper parameter registers by content against a live tracked slot, so a distinct table with identical content passed there would adopt its mutation where upstream would not (the named, computed, method and pcall doors register by slot, precisely); a multiple-assignment swap of two tracked aliases ends with both slots holding the last written value (slot synchronisation), where upstream's one table is unaffected by the swap; a tracked slot captured by a closure that escapes the protected call mutates copy-locally after the window closes (the slice-13 owned-copy rule) | upstream's shared table shows every mutation through the protected call and a failed sort may leave any permutation Lua's sort reached |
 | Pcall rebind adoption (slice 44, fixed in slice 45) | slice 44's first-parameter bridge adopted a wholesale rebind (`pcall(function(x) x = {9} end, t)` made `t` into `{9}`); slice 45's registry untracks on rebind, so the caller's table is unchanged, as upstream (slice 32's `__newindex` bridge keeps its own reading, unchanged) | a parameter rebind never reaches the caller |
 | The command computer's recipe | gold ingots around `minecraft:command_block` (26.3 has no `c:` tags) | the same shape with the `c:ingots/gold` tag |
 | Loot | self-drop with `survives_explosion` | the jar's table is gated on `computercraft:block_named` / `has_id` / `player_creative`, three custom conditions 26.3 does not have (recorded gap: a named/ID'd computer keeps its label upstream) |
@@ -728,8 +749,11 @@ recorded above, not by reproducing a broken behaviour.
   `blocked(newindex-helper-rawset)`, see slice 32),
   `pcall`/`error` (0.2.22 done; table mutation through `pcall` writes
   back in 0.2.43, see slice 44, and through intermediate locals and
-  helper parameters in 0.2.44, see slice 45 — an alias through a call
-  return stays `blocked(pcall-table-writeback: helper-param)`), string library (0.2.26 done:
+  helper parameters in 0.2.44, see slice 45, and through a call
+  return into a receiving local or plain assignment in 0.2.45, see
+  slice 46 — the table-field, nested-call, direct-call-argument,
+  vararg and pcall-return parts stay
+  `blocked(pcall-table-writeback: call-return-alias: <part>)`), string library (0.2.26 done:
   `upper`/`lower`/`len`/`sub`/`rep`/`reverse`/`byte`/`char` and a `format`
   subset; `find`/`match`/`gmatch`/`gsub` done in 0.2.37, see slice 38;
   method-call colon syntax done in 0.2.38, see slice 39 (its
@@ -744,7 +768,8 @@ recorded above, not by reproducing a broken behaviour.
   slice 28's `blocked(pcall-table-writeback)` discharged for the
   closure, direct-builtin, stored-builtin and first-parameter forms
   in 0.2.43, see slice 44; the intermediate-local and
-  helper-parameter forms followed in 0.2.44, see slice 45),
+  helper-parameter forms followed in 0.2.44, see slice 45; the
+  call-return forms followed in 0.2.45, see slice 46),
   math library (0.2.28 done: floor/ceil/abs/min/max, sqrt/exp/log, trig
   and hyperbolic functions, deg/rad, modf/frexp/ldexp/fmod, pi/huge
   constants and a seeded random stream, see slice 29; the `%` operator's
@@ -6018,42 +6043,226 @@ blanket lease.
 > upstream. An alias that leaves through a call return stays blocked
 > by symbol. Complete CCPL source inside the package.
 
+## Slice 46 (0.2.45) — pcall write-back through a call return
+
+**The gap line it comes from** (slice 45's `## Next slice`): *"table
+alias through a call return inside `pcall` — probe first, then mint
+it or keep `blocked(pcall-table-writeback: helper-param)` precisely
+for that shape."* The probe is
+`../_shared/evidence/computercraft/repin-11cd443/pcallcallret-probe-0.2.45.md`
+(sha256 `8072626128773ea406446507c7acbb6cf438c57915ce93d22aee12208e946d70`;
+oracle `pcallcallret-oracle-0.2.45.lua`/`.log` beside it, stock Lua
+5.4.9, exit 0, sha256
+`d573b53ceaf281987256eac2751487565e7cf17477b1df21df6e1361f9e29d9e` /
+`05d99822089ed649148043e9877766ff5963041e2debf7abd35065f7ff9d37ce`;
+CC's Cobalt is Lua 5.2, and the shared-table reference semantics for
+`pcall`/`table.*` are the same shape). The pinned candidate, verbatim
+from slice 45's Next slice: `local t = {3, 1, 2} local function id(y)
+return y end pcall(function(x) local y = id(x) table.sort(y) end, t)
+print(t[1], t[2], t[3])` prints exactly `1`, `2`, `3` tab-separated.
+
+**Probe first (recorded measurement).** Eighteen shapes against the
+oracle (the candidate, a helper returning its aliased argument, a
+fresh-copy return, multi-return picks in three directions, the
+call-return-then-helper chain, indexed and sorted mutations before
+an error, a yield after the alias exists, an equal-content distinct
+table, a plain-assignment receive, a return-of-call helper, and the
+table-field, nested-call, direct-argument, vararg and pcall-return
+cousins). The oracle sorts every mutating shape and leaves the
+caller's table unchanged in the fresh-copy, wrong-pick, swap-pick
+and equal-content shapes. Minted here: the candidate set above
+except those five cousins, each kept copy-local under
+`blocked(pcall-table-writeback: call-return-alias: <part>)` and
+unit-pinned unsorted. Slice 45's single helper-param symbol is
+discharged for the call-return shapes proper.
+
+**Coverage of the pcall-callret slice**
+
+| family | state | how |
+|---|---|---|
+| identity call return into a local (the pinned candidate) | **tested** | unit: `true<TAB>1<TAB>2<TAB>3`; in game phase BC: exactly `1<TAB>2<TAB>3` |
+| helper returning its aliased argument (`local z = y return z`) | **tested** | unit: sorted write-back |
+| return-of-call helper (`return id(y)`) | **tested** | unit: sorted write-back |
+| plain-assignment receive (`local y y = id(x)`) | **tested** | unit: sorted write-back |
+| call-return then helper chain (`local y = id(x) g(y)`) | **tested** | unit: sorted write-back; in game phase BC: `true<TAB>1<TAB>2<TAB>3` |
+| multi-return pick (`local _, y = two(x, {9})`) | **tested** | unit: sorted write-back; in game phase BC: `true<TAB>1<TAB>2<TAB>3` |
+| wrong pick and swap pick (fresh table received) | **tested** | unit: caller's table unchanged, per the oracle |
+| equal-content distinct table (`id({3, 1, 2})`) | **tested** | unit: unchanged — slot-precise, never a content match |
+| fresh-copy return (`return {y[1], y[2], y[3]}`) | **tested** | unit: unchanged, per the oracle |
+| indexed mutation then error through the alias | **tested** | unit: `false<TAB>x<TAB>9<TAB>1<TAB>2`; in game phase BC: exactly that line |
+| sort then error through the alias | **tested** | unit: `false<TAB>x<TAB>1<TAB>2<TAB>3` |
+| suspension after the alias, before the sort | **tested** | unit: silent `Awaiting{modem_message}` then replay to exactly one sorted answer |
+| table-field cousin (`local box = {v = x} table.sort(box.v)`) | **blocked(pcall-table-writeback: call-return-alias: table-field)** | unit: pinned unsorted; in game phase BC: exactly `true<TAB>3<TAB>1<TAB>2` |
+| nested identity (`id(id(x))`) | **blocked(pcall-table-writeback: call-return-alias: nested-call-arg)** | unit: pinned unsorted |
+| direct sort of a call (`table.sort(id(x))`) | **blocked(pcall-table-writeback: call-return-alias: direct-call-arg)** | unit: pinned unsorted |
+| vararg identity (`idv(...) return ... end`) | **blocked(pcall-table-writeback: call-return-alias: vararg-return)** | unit: pinned unsorted |
+| pcall's own returns (`local ok2, y = pcall(...)`) | **blocked(pcall-table-writeback: call-return-alias: pcall-return)** | unit: pinned unsorted |
+| phases V (events) through BB (pcall alias) regression | **tested** | same default run, before BC |
+
+**Semantics adopted (each unit-tested):** a slot-precise
+return-track mirror of slice 45's pending parameter registration.
+`evaluate_list_tracked` evaluates an explist exactly as
+`evaluate_list` does and also returns, per value after last-slot
+expansion, the tracks that value arrived through: a plain name
+bound to a tracked slot contributes that slot's tracks, a call
+contributes its published return tracks (every expanded value in
+the last slot, the first value when truncated), and `...`
+contributes none. A function's `return` statement publishes its
+values' tracks to the innermost live call frame
+(`return_track_stack`); `call_function` writes them into the
+calling `call_multi`'s frame at exit and the wrapper publishes them
+as `last_call_return_tracks` for the explist evaluator capturing
+them next. A local or plain-assignment target receiving a call
+return registers in those tracks (tables only), after which slice
+45's machinery carries the write-back unchanged: tracked slots
+synchronise at each mutation event, a wholesale rebind untracks,
+the snapshot is adopted on the success and error answers alike,
+and a suspension abandons the pass for replay to re-derive the
+call, its tracks and the registration identically. Doors whose
+answers are rebuilt — the minted builtins, the table library,
+coroutine resume and both `pcall` doors — clear their frame, so
+their returns carry no tracks. No content match exists anywhere in
+the mechanism, which is what shapes G and B2 pin.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.45-pcallcallret.log`, sha256 `e57e370fe06e07ded30d55033d9f7a51108a0016e9f7ab9576dd65b4aac235c6`).**
+```
+test result: FAILED. 463 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+Exactly the two new minted tests plus slice 45's flipped pin (the
+blocked-parts test passes at red by construction, pinning the
+unsorted readings). Green
+(`pcallcallret-0.2.45-green1.log`, sha256
+`f608daf4adaf0a057d6a2c087376ac3280f5c9097fab72c715f619b7fcc4b130`):
+**466 passed** (463 + 3 new), TEST_EXIT:0. The first forwarded
+ladder read `FMT_EXIT:1` (clippy 0, 466 passed in the same run):
+fmt ran scoped-local for that exact step inside the port directory
+(`pcallcallret-0.2.45-fmt.log`, sha256
+`9909785e1239de5c3faa32b2546192b7c29d706ef79a8f50fa5de5c5fb31e00e`,
+FMT_APPLY_EXIT:0 — slices 40–45 fmt precedent), and the forwarded
+ladder is clean
+(`pcallcallret-0.2.45-ladder.log`, sha256
+`9fd2faadd7acb5e9683ef04cb18c7f2ad15154f2df4b49bed4a8bd6a29f5c9aa`):
+fmt --check 0, clippy `-D warnings` 0, **466 passed**, TEST_EXIT:0.
+`runtime.rs` sha256 `21dc259738ff95602f610a7b3b9ae4c7043b3f401fce171a70e2e1a8076163a2`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+sha256 `eb54120816440e5ae969eeac216e291eba6de40bf0dbe998e58cdc618f2dba37`,
+phases A–BC, G; the launcher build logged `Compiling computercraft
+(1 of 1)`, `computercraft 0.2.45`):
+```
+== BC: table mutation through pcall via a call return ==
+  the pcall call-return sort: 1	2	3
+  the pcall multi-return pick sort write-back: true	1	2	3
+  the pcall call-return helper-chain sort write-back: true	1	2	3
+  the pcall call-return partial mutation before the error: false	x	9	1	2
+  the pcall table-field sort left copy-local: true	3	1	2
+  the third computer unchanged by the pcall-callret programs: nil
+```
+Phases V through BB are green earlier in the same run; the candidate
+line was re-read byte-exactly from the log (real tab characters, not
+the two-character escape). `SELFTEST=pcallcallret` expects the
+unsorted `3<TAB>2<TAB>1` for the first program and ends
+`FAIL: the pcall call-return sort: expected [3<TAB>2<TAB>1], got [1<TAB>2<TAB>3] …` +
+`EXIT:1` at phase BC
+(`e2e-selftest-pcallcallret.log`, sha256
+`6bd8fc4456919cebf4ff593ff8dc822a8cc0f45055ec53eb46710803aa2bf6a9` — inside
+the two evidence copies; V–BB green before it in that run). No
+screenshot leg was run (`--offscreen` chat/screen readouts only; the
+claim has no rendered output), so no visual check is claimed. The
+older `SELFTEST` legs were not re-run at 0.2.45; their logs remain
+the earlier runs and are not claimed here.
+
+**Delivered package 0.2.45:** **308,077 B**, sha256
+`f89b732c19e46faf220fd55d236f0e6e810a1c84684d671e1aafe882d1d11f9e`, 186
+entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`pcallcallret-0.2.45-build.log`, sha256
+`c2b194862b09913f433c806efd50852bef16f0ce4dd3326bc6463302f624f46f`,
+forwarded). `check` exit 0 (`computercraft 0.2.45 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`) and `fits` exit 0
+(`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin channel and
+`--build` naming the full pin sha), forwarded in
+`pcallcallret-0.2.45-check-fits.log` (sha256
+`f2e2568db1b632feb0aeee84511e25f951608f08e81cdcb81ff35c580bdd289d`);
+`verify-sdk-package.py computercraft` exit 0 fresh (1/1; runtime
+byte-identical `21dc259738ff`; its tests line reads the stale
+evidence `sdk-test.log` (95), the same reading as slices 28–45 —
+the fresh count is the ladder log's 466)
+(`pcallcallret-0.2.45-verify-package.log`). The launcher build logged
+a forwarded `LAUNCHER_BUILD_EXIT:127` (remote cwd,
+`pcallcallret-0.2.45-launcher-build-fwd.log`, sha256
+`9f84f43729ab13feddc37c6854be2892905c0e8dac983e7bcd571ecdcc87d163`);
+the scoped-local retry compiled clean (`Compiling computercraft
+(1 of 1)`, `computercraft 0.2.45`, `LAUNCHER_BUILD_EXIT:0`,
+`pcallcallret-0.2.45-launcher-build.log`, sha256
+`fc3ba9dd9deb42dec6be0a2e1df3bee8be19acd16d35a60187a1dbaf7cfaf1c8`).
+Build coordinates for this slice: the red test lease, the green
+test lease, both ladder leases, both package-build leases and
+check/fits ran forwarded (`BUILD_LOCAL` unset); `cargo fmt` (after
+its forwarded `FMT_EXIT:1`), the launcher build and both e2e legs
+ran scoped-local (`BUILD_LOCAL=1`, each after its logged forwarded
+failure for that exact step — `pcallcallret-0.2.45-e2e-fwd.log`,
+sha256 `8c34d958ae92b5684837eacdb3128904c4498112e1c6e82d7ec92e1afee91235`,
+for the e2e step: forwarded "missing GAME" `EXIT:1` —
+launcher/e2e parent-shell env precedent, with the launcher env
+evaluated in the parent shell and `SELFTEST` exported in the parent
+shell for the counterfactual), stated here rather than carried by
+blanket lease.
+
+### Changelog for the update (append to the 0.2.44 record)
+
+> Changes in 0.2.45 — **pcall write-back through a call return**.
+> A mutation made through pcall now follows the caller's table out
+> through a return value and back into the receiving slot
+> (pcall(function(x) local y = id(x) table.sort(y) end, t) prints
+> exactly 1, 2, 3 tab-separated from {3, 1, 2}), through a helper
+> returning its aliased argument, a multi-return pick, a plain
+> assignment and a return-of-call, with partial mutations before an
+> error persisting through the catch and a suspension replaying the
+> write-back exactly once. The following is slot-precise: an
+> equal-content distinct table and a fresh-copy return adopt
+> nothing. The table-field, nested-call, direct-call-argument,
+> vararg and pcall-return shapes stay blocked by symbol. Complete
+> CCPL source inside the package.
+
 ## Next slice
 
-**Family:** **table alias through a call return inside `pcall` —
+**Family:** **table alias through a table field inside `pcall` —
 probe first, then mint it or keep
-`blocked(pcall-table-writeback: helper-param)` precisely for that
-shape.**
-**Gap line:** slice 45 (0.2.44) minted the intermediate-local and
-helper-parameter forms through the tracked-slot registry (alias
-chains, plain-assignment aliases, helpers at any position, nested
-pcalls, suspension replay, partial mutations on the error answer,
-rebinds adopting nothing) and left one shape blocked by symbol,
-unit-pinned unsorted against the oracle's shared table: an alias
-that leaves the protected function through a call return and comes
-back as a fresh local
-(`local function id(y) return y end pcall(function(x) local y = id(x)
-table.sort(y) end, t)`), with the table-field cousin
-(`local box = {v = x} table.sort(box.v)`) unprobed beside it.
+`blocked(pcall-table-writeback: call-return-alias: table-field)`
+precisely for that shape.**
+**Gap line:** slice 46 (0.2.45) minted the call-return forms
+through per-value return tracks (identity, aliased-argument,
+multi-return picks, helper chains, plain-assignment receives,
+return-of-call, error persistence, suspension replay, with the
+equal-content and fresh-copy bounds pinned) and left five cousins
+blocked by symbol, unit-pinned unsorted against the oracle's
+shared table — the table-field cousin oracle-probed and
+game-asserted unsorted in phase BC:
+`local box = {v = x} table.sort(box.v)` inside
+`pcall(function(x) ... end, t)`, `t = {3, 1, 2}`.
 **What the probe must decide:** whether the registry can follow a
-tracked table out through a return value and back into a local (and
-through a table field) without adopting unrelated tables — the
-equal-content distinct-table shape bounds the design, as slice 45's
-pending registration showed for parameters — whether a partial
-mutation before an error still persists through those shapes, and
-whether a suspension inside the returned alias replays exactly
-once; each shape minted with a unit test or kept blocked by its
-precise symbol.
+tracked table into a same-frame table field (constructor
+provenance: `box.v` originated from the tracked slot `x` at the
+constructor) and write a mutation through that field back without
+adopting an unrelated field or an equal-content distinct table —
+the precision bounds slice 45/46 set — whether a partial mutation
+through the field before an error still persists, and whether a
+suspension inside the field mutation replays exactly once; the
+shape minted with a unit test or kept blocked by its precise
+symbol. The nested-call, direct-call-argument, vararg and
+pcall-return parts stay blocked beside it unless the probe proves
+a slot-precise rule for them.
 **Why it fits the tier (`deep`):** pure `runtime.rs` call and
-write-back plumbing under deterministic replay, the slice-45
-pattern; no new Horizon API is needed.
+write-back plumbing under deterministic replay, the
+slice-45/46 pattern; no new Horizon API is needed.
 **In-game assertion:** the probe pins the exact first element before
-minting; candidate shape — `local t = {3, 1, 2} local function
-id(y) return y end pcall(function(x) local y = id(x) table.sort(y)
-end, t) print(t[1], t[2], t[3])` printing exactly `1`, `2`, `3`
-tab-separated, with `SELFTEST=pcallcallret` inverting it (to the
+minting; candidate shape — `local t = {3, 1, 2}
+pcall(function(x) local box = {v = x} table.sort(box.v) end, t)
+print(t[1], t[2], t[3])` printing exactly `1`, `2`, `3`
+tab-separated, with `SELFTEST=pcallfield` inverting it (to the
 unsorted `3`, `2`, `1`) to `FAIL`/`EXIT:1` at the new phase, phases
-V–BB green in the same run.
+V–BC green in the same run.
 (`require`/`dofile` and the `os.run` family stay
 `blocked(fs-loadfile)`; slice 41/42's
 `blocked(libvalues: alias-mutation)` stays recorded open, with
@@ -6066,7 +6275,30 @@ slice 33's coroutine blocks, slice 32's
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.44, 304,103 B, sha256 `4166531aab12df6cb22e4ca9d725f5a010c7bc4ba51cb25b60fa8a9531f3c727`, 186 entries, at the pin
+**Current — 0.2.45, 308,077 B, sha256 `f89b732c19e46faf220fd55d236f0e6e810a1c84684d671e1aafe882d1d11f9e`, 186 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-46 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `pcallcallret-probe-0.2.45.md` (the
+per-shape probe with the oracle values; `pcallcallret-oracle-0.2.45.lua`/`.log`
+beside it, exit 0),
+`red-0.2.45-pcallcallret.log` (the runtime red run, `463 passed; 3 failed`, `TEST_EXIT:101`),
+`pcallcallret-0.2.45-green1.log` (the green run, **466 passed**),
+`pcallcallret-0.2.45-ladder.log` (fmt --check 0 after the scoped-local fmt step, clippy `-D warnings` 0, **466 passed**; the clean rerun overwrote the first ladder log in place, whose `FMT_EXIT:1` is recorded in Slice 46),
+`pcallcallret-0.2.45-build.log` (two lock-free builds `cmp`-identical),
+`pcallcallret-0.2.45-check-fits.log` (`check` 0 and `fits` 0, `--build` naming the full pin sha),
+`pcallcallret-0.2.45-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.45`; the forwarded launcher attempt's
+exit 127 is in `pcallcallret-0.2.45-launcher-build-fwd.log`, and the
+forwarded e2e step's logged failure is in `pcallcallret-0.2.45-e2e-fwd.log`),
+`pcallcallret-0.2.45-verify-package.log` (the fresh verify run, exit 0),
+and `e2e-default.log` (phases A–BC, G;
+phase BC printing exactly `1`, `2`, `3` tab-separated (the call-return candidate), `true` then sorted for the multi-return pick and the helper-chain sorts, `false`, `x`, `9`, `1`, `2` for the call-return partial mutation, `true`, `3`, `1`, `2` for the blocked table-field sort, `nil`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK/AL/AM/AN/AO/AP/AQ/AR/AS/AT/AU/AV/AW/AX/AY/AZ/BA/BB green earlier in the same run) /
+`e2e-selftest-pcallcallret.log` (`FAIL` + `EXIT:1` at phase BC, expected
+the unsorted `3`, `2`, `1`, got `1`, `2`, `3`) — the same selftest log is copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.45; `check-e2e-logs.py computercraft --strict` counts both copies (84 logs).
+
+**Previous — 0.2.44, 304,103 B, sha256 `4166531aab12df6cb22e4ca9d725f5a010c7bc4ba51cb25b60fa8a9531f3c727`, 186 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-45 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `pcallalias-probe-0.2.44.md` (the
 per-shape probe with the oracle values; `pcallalias-oracle-0.2.44.lua`/`.log`
