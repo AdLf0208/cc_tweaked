@@ -298,8 +298,25 @@ name = "CC: Tweaked"
 # adopt nothing. A direct call as the protected builtin's argument
 # and the vararg identity stay copy-local, blocked by symbol, beside
 # the pcall-return shape and the three table-field parts.
+# 0.2.49 carries that write-back through an alias received from
+# pcall's own returns, probe first: pcall forwards the protected
+# function's per-value return tracks through its rebuilt
+# status-shifted answers -- `pcall(function(x) local ok2, y =
+# pcall(function(z) return z end, x) table.sort(y) end, t)` prints
+# exactly 1, 2, 3 tab-separated from {3, 1, 2} -- through
+# multi-return picks, a triple pcall chain, a return-of-pcall, a
+# plain-assignment receiver, insert, a helper parameter and the
+# no-argument closure door, with partial mutations persisting
+# through an error and a suspension replaying exactly once; an
+# equal-content distinct return, a fresh-copy return, a truncated
+# status pick and a parameter-rebinding inner function adopt
+# nothing, and the error answer carries no tracks. A field or a
+# nested call as the inner protected argument, a direct index pick
+# of the pcall result, the vararg identity and the direct-call
+# builtin argument stay copy-local, blocked by symbol, beside the
+# three table-field parts.
 # The registry entry, the file name and the release must agree.
-version = "0.2.48"
+version = "0.2.49"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -643,8 +660,22 @@ a fresh-copy return, a truncation-first-fresh value and a
 parameter-rebinding helper adopt nothing, slot-precisely. A direct
 call as the protected builtin's argument and the vararg identity
 stay copy-local, blocked by symbol, beside the pcall-return shape
-and the three table-field parts. Complete CCPL source inside the
-package."""
+and the three table-field parts. At 0.2.49 the write-back also
+follows an alias received from pcall's own returns --
+`pcall(function(x) local ok2, y = pcall(function(z) return z end,
+x) table.sort(y) end, t)` prints exactly 1, 2, 3 tab-separated
+from {3, 1, 2} -- through multi-return picks, a triple pcall
+chain, a return-of-pcall, a plain-assignment receiver, insert, a
+helper parameter and the no-argument closure door, with partial
+mutations persisting through an error and a suspension replaying
+exactly once; an equal-content distinct return, a fresh-copy
+return, a truncated status pick and a parameter-rebinding inner
+function adopt nothing, and the error answer carries no tracks.
+A field or a nested call as the inner protected argument, a
+direct index pick of the pcall result, the vararg identity and
+the direct-call builtin argument stay copy-local, blocked by
+symbol, beside the three table-field parts. Complete CCPL source
+inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as
 # LICENSE; LICENSE-NOTICE.md records where every notice was read. Copyleft-style, rank 1:

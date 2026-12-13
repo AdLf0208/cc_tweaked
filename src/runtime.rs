@@ -4091,9 +4091,12 @@ struct Machine<'a> {
     /// the explist evaluators that capture them immediately after
     /// the call. A Lua function's return value carries the tracks of
     /// the slot its return expression named (see
-    /// [`Self::evaluate_list_tracked`]); builtin, coroutine and
-    /// `pcall` doors clear their frame, so their answers carry no
-    /// tracks. Transient to one pass like `pending_param_tracks`.
+    /// [`Self::evaluate_list_tracked`]); builtin and coroutine
+    /// doors clear their frame, and the `pcall` doors shift theirs
+    /// past the status boolean instead (slice 50, see
+    /// [`Self::shift_pcall_return_frame`]) — except the declined
+    /// writeback shapes, whose answers still carry no tracks.
+    /// Transient to one pass like `pending_param_tracks`.
     last_call_return_tracks: Vec<Vec<usize>>,
     /// Slice 46: one return-track frame per live `call_multi`,
     /// innermost last. `call_function` writes its return tracks into
@@ -4811,6 +4814,49 @@ impl Machine<'_> {
         }
     }
 
+    /// Slice 50: forwards a protected function's per-value return
+    /// tracks through `pcall`'s rebuilt answers. The innermost
+    /// return-track frame currently holds the protected function's
+    /// own return tracks (`call_function` wrote them there); the
+    /// rebuilt answer leads with the status boolean, so the frame
+    /// becomes `[[]] ++ tracks`, trackless at the status slot. When
+    /// `own_track` is the track this very `pcall` armed, an index
+    /// naming it is replaced by `own_tracks` — the tracks the first
+    /// protected argument expression arrived through, computed
+    /// before this call armed its track, so every replacement index
+    /// is an outer track that stays valid after this call's track
+    /// leaves the registry. Indices above the removed track shift
+    /// down by one, matching the registry `remove`. The error
+    /// answer never shifts: `false` plus the message carries no
+    /// tracks (the callers clear on that arm).
+    fn shift_pcall_return_frame(&mut self, own_track: Option<usize>, own_tracks: &[usize]) {
+        if let Some(frame) = self.call_return_frames.last_mut() {
+            let answered = std::mem::take(frame);
+            let mut shifted = vec![Vec::new()];
+            for tracks in answered {
+                let mut forwarded: Vec<usize> = Vec::new();
+                let push = |index: usize, forwarded: &mut Vec<usize>| {
+                    if !forwarded.contains(&index) {
+                        forwarded.push(index);
+                    }
+                };
+                for track in tracks {
+                    match own_track {
+                        Some(own) if track == own => {
+                            for &replacement in own_tracks {
+                                push(replacement, &mut forwarded);
+                            }
+                        }
+                        Some(own) if track > own => push(track - 1, &mut forwarded),
+                        _ => push(track, &mut forwarded),
+                    }
+                }
+                shifted.push(forwarded);
+            }
+            *frame = shifted;
+        }
+    }
+
     /// The table builtin a named callee denotes *directly*: a minted
     /// builtin value reached by resolving the name (a local or a raw table
     /// field holding `table.sort`, say), or a `table.<field>` name whose
@@ -4868,7 +4914,7 @@ impl Machine<'_> {
                 // shadows the builtin and keeps the plain door.
                 if callee == "pcall"
                     && self.resolved_callee("pcall").is_none()
-                    && let Some(answered) = self.pcall_writeback(&arguments, args)?
+                    && let Some(answered) = self.pcall_writeback(&arguments, args, &arg_tracks)?
                 {
                     return Ok(answered);
                 }
@@ -9499,7 +9545,10 @@ impl Machine<'_> {
     /// triples), which `pcall` calls exactly like a function value. A
     /// program-defined `pcall` shadows this builtin (see
     /// [`Self::call_named_multi`]), and a nested `pcall` catches at the
-    /// inner boundary first.
+    /// inner boundary first. Slice 50: a function callee called
+    /// with no protected arguments forwards its per-value return
+    /// tracks through these rebuilt answers, shifted past the
+    /// status boolean; the error answer never carries tracks.
     fn pcall(&mut self, arguments: &[Value]) -> FlowResult<Vec<Value>> {
         let callable = match arguments.first() {
             // A table is callable exactly when its `__call` metamethod says
@@ -9520,15 +9569,23 @@ impl Machine<'_> {
                 ]);
             }
         };
+        // Slice 50: with no protected arguments the protected
+        // function's return tracks can only be outer tracks (this
+        // door arms no track of its own), so a function callee's
+        // frame shifts past the status boolean verbatim. Every
+        // declined-writeback shape (a protected argument that is
+        // not a plain-name table) keeps clearing, so its blocked
+        // part stands precisely.
+        let forward_returns = matches!(callable, Value::Function(_)) && arguments.len() == 1;
         match self.call_value_multi(callable, arguments.get(1..).unwrap_or(&[])) {
             Ok(values) => {
                 let mut answered = vec![Value::Bool(true)];
                 answered.extend(values);
-                // Slice 46: `pcall`'s answers are rebuilt here, so
-                // they carry no slot tracks
-                // (blocked(pcall-table-writeback: call-return-alias:
-                // pcall-return)).
-                self.clear_top_return_frame();
+                if forward_returns {
+                    self.shift_pcall_return_frame(None, &[]);
+                } else {
+                    self.clear_top_return_frame();
+                }
                 Ok(answered)
             }
             Err(Abort::Error(error)) => {
@@ -9565,15 +9622,20 @@ impl Machine<'_> {
     /// argument shape (a non-name table expression, a `__call`
     /// table, a wrapped thread) keeps copy semantics — see the
     /// probe in `notes.md` for the shapes left
-    /// `blocked(pcall-table-writeback: …)`. Slice 46: the answers
-    /// rebuilt here carry no return tracks themselves, so an alias
-    /// received through `pcall`'s own returns stays copy-local
-    /// (`blocked(pcall-table-writeback: call-return-alias:
-    /// pcall-return)`).
+    /// `blocked(pcall-table-writeback: …)`. Slice 50: the function
+    /// arm forwards the protected function's per-value return
+    /// tracks through its rebuilt answers (see
+    /// [`Self::shift_pcall_return_frame`]), translating this call's
+    /// own track into the tracks its first argument expression
+    /// arrived through (`arg_tracks`, computed by the named door
+    /// before this call armed its track); the builtin arm's answers
+    /// are scalars or none and still carry no tracks, and the
+    /// declined shapes below keep their blocked parts.
     fn pcall_writeback(
         &mut self,
         arguments: &[Value],
         expressions: &[Expr],
+        arg_tracks: &[Vec<usize>],
     ) -> FlowResult<Option<Vec<Value>>> {
         let Some(callee) = arguments.first() else {
             return Ok(None);
@@ -9594,8 +9656,9 @@ impl Machine<'_> {
                     }
                     let mut out = vec![Value::Bool(true)];
                     out.extend(answered);
-                    // Slice 46: `pcall`'s rebuilt answers carry no
-                    // slot tracks (see `pcall` above).
+                    // Slice 46/50: a table builtin's answers are
+                    // scalars or none, never the tracked table, so
+                    // they carry no slot tracks (see `pcall` above).
                     self.clear_top_return_frame();
                     Ok(Some(out))
                 }
@@ -9680,12 +9743,13 @@ impl Machine<'_> {
                     adopt(self);
                     let mut out = vec![Value::Bool(true)];
                     out.extend(values);
-                    // Slice 46: the protected function's own return
-                    // tracks are not forwarded through `pcall`'s
-                    // rebuilt answers
-                    // (blocked(pcall-table-writeback:
-                    // call-return-alias: pcall-return)).
-                    self.clear_top_return_frame();
+                    // Slice 50: forward the protected function's
+                    // per-value return tracks through the rebuilt
+                    // answers, translating this call's own track
+                    // into the tracks its first argument arrived
+                    // through (computed before the track was armed).
+                    let own_tracks = arg_tracks.get(1).cloned().unwrap_or_default();
+                    self.shift_pcall_return_frame(Some(track_index), &own_tracks);
                     Ok(Some(out))
                 }
                 Err(Abort::Error(error)) => {
@@ -16584,14 +16648,40 @@ mod tests {
             ),
             ["true\t3\t1\t2"]
         );
-        // pcall's own returns are rebuilt at its door
+        // pcall's own returns are minted at slice 50 (see
+        // pcall_table_writeback_pcall_return); the two parts the
+        // probe leaves declined stay copy-local. A field as the
+        // inner protected argument: the write-back door declines
+        // it (the argument is not a plain name) and declined
+        // writebacks forward nothing
         // (blocked(pcall-table-writeback: call-return-alias:
-        // pcall-return)).
+        // pcall-return: field-argument)).
         assert_eq!(
             out(
-                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
             ),
             ["true\t3\t1\t2"]
+        );
+        // A nested call as the inner protected argument likewise
+        // keeps the standing symbol (blocked(pcall-table-writeback:
+        // call-return-alias: nested-call-arg: pcall-argument)).
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A direct index pick of the pcall result, with no
+        // receiver slot to register, adopts nothing: the index
+        // base truncates to the status boolean, so the sort attempt
+        // errors and the outer catch answers false with t untouched
+        // (blocked(pcall-table-writeback: call-return-alias:
+        // pcall-return: call-index)).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) table.sort((pcall(function(z) return z end, x))[2]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\t3\t1\t2"]
         );
     }
 
@@ -17193,6 +17283,211 @@ mod tests {
         let (outcome, lines) = events_run(program, &events);
         assert_eq!(outcome, Outcome::Done);
         assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return() {
+        // Slice 50: an alias received through pcall's own returns
+        // registers from the protected function's per-value return
+        // tracks, shifted past the status boolean by the pcall
+        // door (the candidate from slice 49's Next slice).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Multi-return picks: second pick, and both picks.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, a, y = pcall(function(z) return 0, z end, x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, a, b = pcall(function(z) return z, z end, x) table.sort(a) table.sort(b) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A fresh first pick sorted only: trackless, caller unchanged.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, f, y = pcall(function(z) return {9, 8}, z end, x) table.sort(f) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // Error path: the answers are false plus the message and
+        // carry no tracks; the partial mutation before the inner
+        // error persists upstream.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) z[1] = 9 error(\"x\") end, x) print(ok2, y, x[1]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\tx\t9", "true\t9\t1\t2"]
+        );
+        // Sorting through the alias, then an outer error: the
+        // adopted snapshot persists through the catch.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok, e = pcall(function(x) local ok2, y = pcall(function(z) return z end, x) table.sort(y) error(\"after\") end, t) print(ok, e, t[1], t[2], t[3])"
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // Fresh-copy and equal-content bounds adopt nothing,
+        // slot-precisely.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return {z[1], z[2], z[3]} end, x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local u = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return u end, x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // Triple pcall-in-pcall return chain.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) local ok3, w = pcall(function(q) return q end, z) return w end, x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Truncation: a single receiver takes the status boolean.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local y = pcall(function(z) return z end, t) print(y, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // Plain-assignment pair receiver.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local y local ok2 ok2, y = pcall(function(z) return z end, x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the alias.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, x) table.insert(y, 9) end, t) print(ok, #t, t[1], t[2], t[3], t[4])"
+            ),
+            ["true\t4\t3\t1\t2\t9"]
+        );
+        // pcall of the identity helper itself.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(id, x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Helper-parameter sort of the alias.
+        assert_eq!(
+            out(
+                "local function s(u) table.sort(u) end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, x) s(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Read-back inside after the alias sort.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, x) table.sort(y) print(y[1], x[1], t[1]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["1\t1\t1", "true\t1\t2\t3"]
+        );
+        // Inner alias local returned.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) local w = z return w end, x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A parameter rebind inside the inner fn untracks its slot.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) z = {9, 8, 7} return z end, x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_more() {
+        // Slice 50 (continued): return-of-pcall expansion, the
+        // no-argument closure door, a helper holding the inner
+        // pcall, an alias stored into a field, and an index
+        // mutation persisting through an outer error.
+        assert_eq!(
+            out(
+                "local function h(v) return pcall(function(z) return z end, v) end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = h(x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function() return x end) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function() return box.v end) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function h(v) local ok2, y = pcall(function(z) return z end, v) table.sort(y) end local t = {3, 1, 2} local ok = pcall(function(x) h(x) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, x) local box = {} box.v = y table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok, e = pcall(function(x) local ok2, y = pcall(function(z) return z end, x) y[1] = 9 error(\"x\") end, t) print(ok, e, t[1], t[2], t[3])"
+            ),
+            ["false\tx\t9\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_suspension_replays() {
+        // Slice 50: a suspension inside the inner protected fn,
+        // after the alias exists, and inside a comparator sorting
+        // through the alias each replay the forwarding exactly once.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) local e, c = os.pullEvent('modem_message') return z end, x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, x) local e, c = os.pullEvent('modem_message') table.sort(y) end, t) print(ok, t[1], t[2], t[3])",
+            "local seen = false local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, x) table.sort(y, function(a, b) if not seen then seen = true local e, c = os.pullEvent('modem_message') end return a < b end) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            let (outcome, lines) = events_run(program, &[]);
+            assert_eq!(
+                outcome,
+                Outcome::Awaiting {
+                    filter: Some("modem_message".to_owned()),
+                    cursor: 0,
+                    timer: None,
+                },
+                "program: {program}"
+            );
+            assert!(
+                lines.is_empty(),
+                "a suspended pass prints nothing: {lines:?}"
+            );
+            let (outcome, lines) = events_run(program, &events);
+            assert_eq!(outcome, Outcome::Done, "program: {program}");
+            assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
+        }
     }
 
     #[test]
