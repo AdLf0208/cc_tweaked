@@ -210,8 +210,17 @@ name = "CC: Tweaked"
 # passes the table as self and is refused by the field builtin, and
 # enumeration walks the subset field sets. Mutation through a stored
 # copy stays copy-local (blocked(libvalues: alias-mutation)).
+# 0.2.41 is the remaining bare library names as values, probe first: the
+# bare `term`/`coroutine`/`rednet` names read a per-pass minted table
+# over the same builtin values their dotted reads mint (term and
+# coroutine already mint theirs; rednet gains builtin variants routed
+# through its named doors, plus its three channel constants), so
+# `local t = term` prints t.getSize() as 16 by 10, a stored coroutine
+# table resumes with its plain-name write-back, and a stored rednet
+# receive suspends and replays like the named call. Mutation through a
+# stored copy stays copy-local (blocked(libvalues: alias-mutation)).
 # The registry entry, the file name and the release must agree.
-version = "0.2.40"
+version = "0.2.41"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -474,7 +483,16 @@ the bare library names are values: `local s = string` stores the string
 library table, `print(s.upper("hi"))` prints HI through the same builtin
 a dotted read mints, and the table, math, os and peripheral libraries
 read, store, enumerate and call the same way, with a colon call on a
-library passing the table as self. Complete CCPL source inside the
+library passing the table as self. At 0.2.41 the remaining bare library
+names are values too: `local t = term` then `print(t.getSize())` prints
+16 by 10 (and the named door still does), `local c = coroutine` creates,
+yields and resumes threads through the stored table with its plain-name
+write-back intact, and `local r = rednet` opens, sends and receives over
+the modem network through the stored table — a stored receive suspending
+and replaying exactly as the named call does — with rednet's three
+channel constants reading as values. Mutation through a stored copy of
+any library stays copy-local (blocked(libvalues: alias-mutation)).
+Complete CCPL source inside the
 package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as

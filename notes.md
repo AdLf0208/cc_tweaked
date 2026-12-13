@@ -31,7 +31,15 @@ literal or one table constructor in place of `(args)`, for plain and
 colon calls), and library tables as values (0.2.40: the bare
 `string`/`table`/`math`/`os`/`peripheral` names read a per-pass minted
 table, so `local s = string` stores the library and calls through it;
-a colon call on a library passes the table as self)
+a colon call on a library passes the table as self), and the remaining
+bare library names as values (0.2.41: the bare `term`/`coroutine`/
+`rednet` names read a per-pass minted table over their subset fields —
+rednet's nine functions routed through its named doors plus its three
+channel constants — so `local t = term` stores the library, a stored
+coroutine table resumes with its plain-name write-back and a stored
+rednet receive suspends and replays like the named call; mutation
+through a stored copy stays copy-local
+(`blocked(libvalues: alias-mutation)`))
 — in the Lua subset).** The retired
 `.hnmod` bundle (0.1.0, submitted as **PR #788**) was closed in the format purge
 (Horizon retired `.hnmod`, #17992). The code mod is now one `computercraft.hmod`
@@ -254,6 +262,22 @@ a library passes the table as self and is refused by the field
 builtin, and a field assignment materialises the library as the
 global; mutation through a stored copy stays copy-local
 (`blocked(libvalues: alias-mutation)`); `runtime.rs` changes again;
+`0.2.41` is **slice 42 — the remaining bare library names as values**
+(§"Slice 42" below): the bare `term`/`coroutine`/`rednet` names read a
+per-pass minted table of the same builtin values their dotted reads
+mint (term and coroutine already mint theirs; rednet gains nine
+builtin variants routed through its named doors, a dotted-read door
+and its three channel constants as numbers), so `local t = term`
+stores the library and `t.getSize()` prints the terminal size, a
+stored coroutine table creates/yields/resumes with the slice-33
+plain-name write-back landing through the stored field, and a stored
+rednet table opens/sends/receives with suspension and replay through
+the same `invoke_multi` door as the named calls; enumeration walks
+29/6/12 keys, a colon call passes the table as self and is refused by
+the first-argument check (term's no-argument reads ignore it), and a
+field assignment materialises the library as the global; mutation
+through a stored copy stays copy-local
+(`blocked(libvalues: alias-mutation)`); `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -406,7 +430,17 @@ One block, one program, one observable:
    minted table of their subset fields, store and call through dot,
    enumerate by `pairs`, refuse a colon self at the field builtin and
    materialise on a field assignment; mutation through a stored copy
-   stays copy-local; see slice 41),
+   stays copy-local; see slice 41), the remaining bare names as values
+   (0.2.41: the bare `term`/`coroutine`/`rednet` names read a per-pass
+   minted table of their subset fields — term/coroutine over their
+   existing builtin values, rednet over nine new variants routed
+   through its named doors plus its three channel constants — store
+   and call through dot (a stored coroutine resume writes its thread
+   back to the plain-name argument, a stored rednet receive suspends
+   and replays), enumerate by `pairs` (29/6/12 keys), refuse a colon
+   self at the first-argument check and materialise on a field
+   assignment; mutation through a stored copy stays copy-local; see
+   slice 42),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -592,6 +626,7 @@ tick and in all four commands. The two screenshots are the proof.
 | Peripheral library (slice 37) | `peripheral.getNames(side)` keeps this port's method-list spelling (the ROM no-argument side list stays unminted, `blocked(peripheral-hub-remote)`); a requested type matches by exact spelling or by bare suffix either way, `getType` keeps answering the port's namespaced spelling, and a wrapped table's `types` gains the bare suffix as a lookup key beside `types[1]` | upstream answers bare types, a types list per peripheral (multi-type stays `blocked(peripheral-multi-type)` here), and `getNames()` with no argument lists the present sides |
 | String patterns (slice 38) | positions count chars and classes are the C-locale ASCII classes over chars, so a non-ASCII char is in no positive class and a complement matches once per char instead of per byte; the matcher stops at a step cap (1,000,000 attempts) Lua does not have; `gmatch`'s iterator is a closure calling the program-visible `string.find`/`string.match` doors (slice 36's precedent), so redefining the global `string` table shadows it; a `gsub` replacement `%1` with no captures errors (the Lua 5.2 manual reading — the 5.4 oracle substitutes the whole match, recorded in the probe and not adopted) | upstream patterns are byte-wise with no step cap, gmatch state lives in upvalues immune to shadowing, and Lua 5.4 reads a captureless `%1` as the whole match |
 | Method calls (slice 39) | a bare literal receiver (`"hi":upper()`, `{...}:m()`) is accepted where Lua's grammar refuses it (only a parenthesised/prefixed form may take suffixes); a bare library receiver (`string:upper("x")`) passes the minted library table as self since 0.2.40 (slice 41, discharging slice 39's `blocked(colon-call: library-receiver)`) and errors on the table self as Lua does, while mutation through a stored copy stays copy-local (`blocked(libvalues: alias-mutation)`, the slice-13 owned-copy rule); parenthesis-free arguments (`s:match "%d+"`) were a parse error until 0.2.39 minted the sugar for plain and colon calls alike, and a bare literal callee sugar (`"hi" "x"`) is accepted by the same postfix superset where Lua syntax-errors it; a missing method errors `attempt to call a nil value` without Lua 5.4's `(method 'name')` suffix | a prefixed expression only (`("hi"):upper()`, `({…}):m()`, variables, index chains, call results); `string:upper("x")` errors calling 'upper' on bad self (string expected, got table); bare string/table call arguments are legal Lua |
+| Library values, the remaining names (slice 42) | a colon call on `term`'s no-argument reads (`term:getSize()`) answers the size although the table passes as self, because those reads ignore extra arguments exactly as their named doors always did, while `t:write` on a stored term and a colon `coroutine:create`/`c:resume`/`r:send` refuse the table self by their first-argument check; equality stays structural (a hand-built table with a minted library's fields compares equal where upstream identity says false) and mutation through a stored copy stays copy-local (`blocked(libvalues: alias-mutation)`, slice 41) | upstream's term wrapper functions take their declared arguments, so a colon self shifts them; upstream libraries are the one shared table, so alias mutation is visible through every reference |
 | The command computer's recipe | gold ingots around `minecraft:command_block` (26.3 has no `c:` tags) | the same shape with the `c:ingots/gold` tag |
 | Loot | self-drop with `survives_explosion` | the jar's table is gated on `computercraft:block_named` / `has_id` / `player_creative`, three custom conditions 26.3 does not have (recorded gap: a named/ID'd computer keeps its label upstream) |
 | Recipe | stone ×7 + `minecraft:redstone` + `minecraft:glass_pane` | the same shape with `c:dusts/redstone` and `c:glass_panes` (26.3 ships no `c:` tags) |
@@ -630,7 +665,9 @@ recorded above, not by reproducing a broken behaviour.
   `blocked(colon-call: library-receiver)` discharged in 0.2.40);
   parenthesis-free call arguments minted in 0.2.39, see slice 40;
   library tables as values minted in 0.2.40, see slice 41, with
-  mutation through a stored copy `blocked(libvalues: alias-mutation)`),
+  mutation through a stored copy `blocked(libvalues: alias-mutation)`;
+  the remaining bare names (`term`/`coroutine`/`rednet`) minted in
+  0.2.41, see slice 42),
   table library (0.2.27 done: `insert`/`remove`/`concat`/
   `pack`/`unpack`/`move`/`sort` over value tables, see slice 28),
   math library (0.2.28 done: floor/ceil/abs/min/max, sqrt/exp/log, trig
@@ -1667,7 +1704,7 @@ Green: **162 tests** (149 before + 13), clippy `-D warnings` 0, `fmt --check` cl
 | `rednet.lookup` (table), `rednet.lookup(protocol, hostname)` | **tested** | unit; in game phase X: sender prints lookup `8<TAB>1` and hostname `8`; the wire-level DNS packet dance is not emitted (native scan instead) |
 | `rednet.host` / `unhost` (`localhost` reserved, name-in-use) | **tested** | unit (reserved refusal); in game: receiver hosts `testsvc`/`recvhost` before the sender's lookup; conflict refusal is unit-covered by the scan rule, not re-proven in game |
 | `rednet.receive`/`lookup` timeouts | **blocked(no-timer)** | accepted and ignored (no timers in the subset); an untimed receive suspends correctly |
-| `rednet.CHANNEL_BROADCAST`/`CHANNEL_REPEAT`/`MAX_ID_CHANNELS` as Lua values | **not ported** | constants exist in `src/rednet.rs` for the glue; reading them from Lua (`rednet.CHANNEL_BROADCAST`) is not carried |
+| `rednet.CHANNEL_BROADCAST`/`CHANNEL_REPEAT`/`MAX_ID_CHANNELS` as Lua values | **tested (slice 42)** | unit: dotted and stored-table reads answer 65535/65533/65500; in game phase AY (65535); the constants were not carried before slice 42 |
 | the repeater (`CHANNEL_REPEAT` rebroadcast) + cable-graph wired routing | **blocked(cable-graph)** | wired rednet is bounded by the peer scan; no cable network exists to repeat over |
 | phase V (event queue) + phase W (tables) regression | **tested** | same default run, before X: `65536<TAB>hello`, `3<TAB>2` |
 
@@ -5009,7 +5046,7 @@ names stay nil in this slice (the five libraries are slice 41's scope).
 | field assignment on the bare library materialises it as the global | **tested** | unit: `string.extra = 7` reads back `7` beside `HI`, and a minted `string.upper` answers through the named door |
 | mutation through a stored copy (`blocked(libvalues: alias-mutation)`) | **tested (blocked)** | unit: the copy reads `7`, a later bare mint reads `nil` — pinned as the deviation, never silently aliased |
 | a suspension inside a stored-field call | **tested** | unit: `local o = os` then `o.pullEvent(...)` awaits silent, then prints exactly the replayed answer once; the minted field value takes the same door |
-| snapshot boundary and the unsliced bare names | **tested** | unit: queueing a minted library refuses as a function value; `term`/`coroutine`/`rednet` still print `nil` |
+| snapshot boundary and the unsliced bare names | **tested** | unit: queueing a minted library refuses as a function value; `term`/`coroutine`/`rednet` still print `nil` here and are minted in slice 42 (see its coverage table) |
 | phases V (events) through AW (call sugar) regression | **tested** | same default run, before AX |
 
 **Semantics adopted (each unit-tested):** `library_value` mints, per
@@ -5145,41 +5182,227 @@ carried by blanket lease.
 > stored-field call replays identically. Complete CCPL source
 > inside the package.
 
+## Slice 42 (0.2.41) — the remaining bare library names as values
+
+**The gap line it comes from** (slice 41's `## Next slice`): *"the
+remaining bare library names as values — probe first, then mint
+`term`/`coroutine`/`rednet` as table values a program can read, store
+and call through. Gap line: slice 41 minted the five libraries its
+brief named and pinned the other three bare names still printing
+`nil` — `term` (slice 34 fields already mint on a dotted read, the
+bare name does not), `coroutine` (slice 33, same shape) and `rednet`
+(named doors only, slices 15/21) — where Lua and CC read the library
+tables, so `local t = term`, `print(coroutine)` and a stored `rednet`
+reference cannot work today."* The probe is
+`../_shared/evidence/computercraft/repin-11cd443/libvalues2-probe-0.2.41.md`
+(sha256 `5302e26500ea6130b9175a3d8395f57a5058ae3012cc28809b284222340deca6`;
+oracle script and log beside it, stock Lua 5.4.9 on this box, exit 0,
+sha256 `eb091732e451bb4cd1b6f45e712d2f0076b8dbcae5f2aac686562b025a0e2131`
+and `8c13d09c5c03802c66888d77c4b354b1742207cb25fbf3c879862d677b8dcf69`;
+CC's Cobalt is Lua 5.2, and the library-as-table shapes are unchanged;
+`term`/`rednet` are modelled in the oracle as tables with the CC field
+names the named doors already answer, their CC-specific answers pinned
+from slices 34/15/21).
+
+**Probe first (recorded measurement).** The pinned elements, verbatim
+from the slice-41 brief: `local t = term` then `print(t.getSize())`
+prints exactly 16 and 10 (a real tab between them), and
+`print(term.getSize())` still prints exactly 16 and 10 through the
+named door. Per library and shape the probe pins: a bare read answers
+the table; a stored library calls through dot; a field value is
+callable; a colon call passes the table as self (refused by the
+first-argument check, except term's no-argument reads which ignore
+the extra argument as their named doors do); identity holds for the
+name and a stored copy; enumeration walks 29 term keys (both colour
+spellings, `redirect`/`current`/`native` included), 6 coroutine keys
+and 12 rednet keys (9 functions plus the three channel constants);
+an unknown field answers nil; shadowing and materialisation follow
+slice 41's gates. Two coroutine/rednet specifics the probe decides:
+a stored-table resume (`local c = coroutine` then `c.resume(co)`)
+lands its updated thread on the plain-name argument through slice
+33's existing `resolved_callee` intercept, and a stored rednet
+receive/lookup suspends and replays through the same `invoke_multi`
+door as its named call. No shape is left
+`blocked(libvalues2: part)`: term and coroutine mint over their
+existing builtin values, and rednet gains nine builtin variants over
+its named doors (the slice-41 os/peripheral pattern). Slice 41's
+`blocked(libvalues: alias-mutation)` stays open unchanged (the
+slice-13 owned-copy rule; the probe proves no new aliasing).
+
+**Coverage of the libvalues2 slice**
+
+| family | state | how |
+|---|---|---|
+| bare reads (`print(term, coroutine, rednet)` answer `table`) | **tested** | unit: all three names print `table`; in game phase AY (`table` three times) |
+| stored term calls through dot (`t.getSize()` 16 and 10 in game, `t.write`) and the named door unchanged | **tested** | unit (51 by 19 on the unit terminal); in game phase AY (16 and 10 both ways, `hi`) |
+| blocked term kin in the minted table (`setTextColour`, `native`) | **tested** | unit: present fields refusing on call with their blocked symbols, as dotted reads answer |
+| stored coroutine create/yield/resume with plain-name write-back, wrap through the stored table | **tested** | unit: two `c.resume(co)` calls answer 42 then 7 on one thread (a dropped write-back re-answers 42); in game phase AY (`true` 42, `true` 7, `suspended`) |
+| stored rednet open/send/receive and channel constants, dotted constant reads, stored-field `send`/`receive` values | **tested** | unit (stub world: send recorded, constants 65535/65533/65500, lookup through the stored table); in game phase AY (stored receive answered by a stored send prints the sender id and `stored`; constants print 65535) |
+| a suspension inside a stored rednet receive | **tested** | unit: awaits silent, then prints exactly the replayed sender/message/protocol once; the minted field value takes the same door |
+| colon calls (bare and stored) and calling the library tables themselves | **tested** | unit: `term:getSize()` answers the size; `t:write`, `coroutine:create`, `c:resume`, `rednet:send` refuse the table self by their first-argument checks; `term()`/`coroutine()`/`rednet()` answer attempt-to-call-a-table |
+| identity and enumeration (`==`, `pairs` counts and first keys, `next`, `#`) | **tested** | unit: self/stored equality, counts 29/6/12, first keys `blit`/`create`/`CHANNEL_BROADCAST`; in game phase AY (term count 29) |
+| shadowing, unknown fields, field assignment materialising the global | **tested** | unit per shape for all three names |
+| mutation through a stored copy (`blocked(libvalues: alias-mutation)`) | **tested (blocked)** | unit: the copy reads the mutation, a later bare mint reads the original — pinned as the deviation, unchanged from slice 41 |
+| snapshot boundary | **tested** | unit: queueing any minted library (the three included) refuses as a function-holding table |
+| phases V (events) through AX (library values) regression | **tested** | same default run, before AY |
+
+**Semantics adopted (each unit-tested):** `library_value` mints, per
+read and per pass, a table of the subset's fields for the three names
+too — the existing `Term*`/`Coroutine*` builtin values for term and
+coroutine (both colour spellings naming one variant, as the named
+doors do), and new `Rednet*` builtin values for rednet that route
+through `invoke_multi` under their named callee, so suspension,
+timers and multi-value answers ride one door either way. Rednet's
+three channel constants ride the minted table and the dotted read as
+plain numbers (65535/65533/65500 from `src/rednet.rs`), closing slice
+15's "constants not carried as Lua values" row. A dotted read on the
+undefined `rednet` root mints the same values (before this slice it
+indexed nil). `Expr::Name` answers the minted table only while no
+frame defines the name; calling a bare minted name answers
+attempt-to-call-a-table through the generic slice-41 check. Nothing
+is snapshotted and replay re-mints identically.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-11cd443/red-0.2.41-libvalues2.log`, sha256 `644adb01cc3949ba2acd868f09edf0247c681c0087c6bdade2f08f1667444f71`).**
+```
+test result: FAILED. 434 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out
+RED_EXIT:101
+```
+Every failure is the absent surface (`attempt to call a nil value`
+for a stored `term`, the nil-index dotted rednet reads, `print(term)`
+still `nil`). The two pre-existing assertions that pinned the old
+bare-nil surface were updated to the minted behaviour (the slice-41
+snapshot test's bare-name pin and `print(term)` in the slice-34 term
+test). Green first try (`libvalues2-0.2.41-green1.log`, sha256
+`4b02279b4ddce8dbdf576a02ff63396d657ce3d99d25538872f438468cbf4ea0`):
+**442 passed** (436 before + 6 new), GREEN_EXIT:0. The first forwarded
+ladder read `FMT_EXIT:1` (clippy 0, 442 passed in that run); the fmt
+step then ran scoped-local for that exact step
+(`libvalues2-0.2.41-fmt.log`, sha256
+`0dcdaee1ddbacd287ef254ab9475b93c6f06afdb49ea1d94fbb7c0b3c75733f1`,
+FMT_APPLY_EXIT:0), after which the forwarded ladder is clean
+(`libvalues2-0.2.41-ladder.log`, sha256
+`6885ba5bbf8a6498a8681c3a0185e7aa09daef2b70a2565bbbcd7986dd416b40`
+— the clean rerun overwrote the first ladder log in place; the first
+run's `FMT_EXIT:1` is recorded from that run): fmt --check 0, clippy
+`-D warnings` 0, **442 passed**, TEST_EXIT:0. `runtime.rs` sha256
+`81ad49745f3cccfe6bc3e21d762f0b3dfc796e253360dfc9628e3b837bf8c2e5`.
+
+**In game** (`../_shared/evidence/computercraft/repin-11cd443/e2e-default.log`,
+sha256 `4297c0de01c1655d63476f71a7fe1a0a707ffa265a61b0c78e49c90a2d31ff47`,
+phases A–AY, G; the launcher build logged `Compiling computercraft
+(1 of 1)`, `computercraft 0.2.41`):
+```
+== AY: remaining library tables as values — stored term/coroutine/rednet ==
+  the stored term library size: 16<TAB>10
+  the named term library size: 16<TAB>10
+  the stored term library write: hi
+  the bare term/coroutine/rednet reads: table|table|table
+  the stored coroutine library resumes: true<TAB>42|true<TAB>7|suspended
+  the rednet channel constant: 65535
+  the term library enumeration count: 29
+  the stored-rednet receiver suspended silent:
+  stored-rednet receiver screen after the send: 7<TAB>stored
+  the stored rednet receiver's print(s, m): 7<TAB>stored
+  the stored rednet sender's send and constant: true|65535
+  the third computer unchanged by the libvalues2 programs: nil
+```
+Phases V through AX are green earlier in the same run.
+`SELFTEST=libvalues2` expects 16 and 11 and ends
+`FAIL: the stored term library size: expected [16<TAB>11], got
+[16<TAB>10] …` + `EXIT:1` at phase AY
+(`e2e-selftest-libvalues2.log`, sha256
+`93bcc17a3085e744fb0b818378c8ccaaa99098f5a73b3cf9f55c65bd1df7f054`,
+copied to `../_shared/evidence/computercraft/`; V–AX green before
+it in that run). One scoped-local e2e attempt first exited 127 on a
+harness path mistake (the script named relative to the campaign
+root); corrected to the port-relative script path the same leg then
+passed above. No screenshot leg was run (`--offscreen` chat/screen
+readouts only; the claim has no rendered output), so no visual check
+is claimed. The older `SELFTEST` legs were not re-run at 0.2.41;
+their logs remain the earlier runs and are not claimed here.
+
+**Delivered package 0.2.41:** **291,387 B**, sha256
+`2f96d65c98538163821985f6b779184c7cd28357f5c2c5a8e2f49c2cbb5f6be2`, 186
+entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`libvalues2-0.2.41-build.log`, sha256
+`8d580287d75a55def1ef961dabc456e8bb2477bacc931f11afcf2310019db147`,
+forwarded). `check` exit 0 (`computercraft 0.2.41 (native-mod, format
+native-1/11cd443…/e59da909…, for 26.3)`) and `fits` exit 0
+(`11cd443  made for`, with `HORIZON_SDK_BASE` at the pin channel
+and `--build` naming the full pin sha), forwarded in
+`libvalues2-0.2.41-check-fits.log` (sha256
+`5c484f0d98a17a07a660e49c136c1f218550a7ea70feb7557c092ed6293b30ab`);
+`verify-sdk-package.py computercraft` exit 0 fresh (1/1; runtime
+byte-identical `81ad49745f3c`; its tests line reads the stale
+evidence `sdk-test.log` (95), the same reading as slices 28–41 —
+the fresh count is the ladder log's 442)
+(`libvalues2-0.2.41-verify-package.log`, sha256
+`9594f7463c9be7aadb5ac9ca1270d767a2db185d619f4c267f21faa40c9cd38b`).
+The launcher build logged a forwarded `LAUNCHER_BUILD_EXIT:127`
+(remote cwd, `libvalues2-0.2.41-launcher-build-fwd.log`, sha256
+`af8ecb5c865857e4aee93408133e71ea2c76225afeed20a2e61604b059ac4f85`);
+the scoped-local retry compiled clean (`Compiling computercraft
+(1 of 1)`, `computercraft 0.2.41`, `LAUNCHER_BUILD_EXIT:0`,
+`libvalues2-0.2.41-launcher-build.log`, sha256
+`cd40ece634739a598f076eb3f6fe95367bf9d1b64ff1a90c79b9198a9f66d798`).
+Build coordinates for this slice: the red test lease, the green
+test lease, the final ladder, both package-build leases and
+check/fits ran forwarded (`BUILD_LOCAL` unset); `cargo fmt` (after
+its forwarded `FMT_EXIT:1`), the launcher build and both e2e legs
+ran scoped-local (`BUILD_LOCAL=1`, each after its logged forwarded
+failure for that exact step — `libvalues2-0.2.41-e2e-fwd.log`,
+sha256 `25067e14e9faf4f08bbd29ceea1e1708abd25a95e53b12066fdfbd998c30b9b9`,
+for the e2e step: forwarded "missing GAME" `EXIT:1` —
+launcher/e2e parent-shell env precedent, with the launcher env
+evaluated in the parent shell and `SELFTEST` exported in the
+parent shell for the counterfactual), stated here rather than
+carried by blanket lease.
+
+### Changelog for the update (append to the 0.2.40 record)
+
+> Changes in 0.2.41 — **the remaining bare library names as values**.
+> The bare term, coroutine and rednet names now read as the library
+> table itself: local t = term stores the term library and
+> print(t.getSize()) prints 16 and 10, local c = coroutine creates,
+> yields and resumes threads through the stored table with its
+> plain-name write-back intact, and local r = rednet opens, sends and
+> receives over the modem network through the stored table, its three
+> channel constants reading as 65535, 65533 and 65500. A stored rednet
+> receive suspends and replays exactly as the named call does.
+> Mutation through a stored copy stays copy-local
+> (blocked(libvalues: alias-mutation)). Complete CCPL source
+> inside the package.
+
+
 ## Next slice
 
-**Family:** **the remaining bare library names as values — probe
-first, then mint `term`/`coroutine`/`rednet` as table values a program
-can read, store and call through.**
-**Gap line:** slice 41 minted the five libraries its brief named and
-pinned the other three bare names still printing `nil` — `term`
-(slice 34 fields already mint on a dotted read, the bare name does
-not), `coroutine` (slice 33, same shape) and `rednet` (named doors
-only, slices 15/21) — where Lua and CC read the library tables, so
-`local t = term`, `print(coroutine)` and a stored `rednet` reference
-cannot work today.
-**What the probe must decide:** per name, which fields mint through
-the doors that already exist (term/coroutine builtin values; rednet
-would need named-door variants routed like slice 41's os/peripheral),
-how the blocked term kin (`blocked(term-colour-screen)`,
-`blocked(term-cursor-blink)`, `blocked(term-redirect)` for
-`term.native`) sit in a minted table (fields present, refusing on
-call, as their dotted reads already answer), coroutine resume's
-plain-name write-back through a stored table (`local c = coroutine`
-then `c.resume(co)`), rednet's suspending multi-value doors through
-a stored field (`receive`/`lookup`), shadowing, and enumeration —
-each name minted with a unit test or kept `blocked(libvalues2: part)`
+**Family:** **Lua 5.2 `goto` and labels — probe first, then mint
+`goto <label>` and `::<label>::` in the subset a program can jump
+with.**
+**Gap line:** the Gaps language-features bullet still lists `goto`
+among the unimplemented Lua forms — the lexer/parser has no `goto`
+keyword and no label syntax, so a CC program using the idiomatic
+labelled-exit shape cannot run, where Lua 5.2 (and CC's Cobalt)
+parse and execute it.
+**What the probe must decide:** forward and backward jumps within a
+block and across nested blocks; a label at the end of a block;
+jumping over a local declaration (Lua 5.2 refuses a goto that enters
+the scope of a local, and a jump past a local's scope end); `goto`
+inside loops and functions wanting the same flow-signal discipline
+as `break`/`return` (transient per pass, replay-identical, refused
+across a function boundary); interaction with `repeat … until` body
+scope and with a suspension between the goto and its label — each
+shape minted with a unit test or kept `blocked(goto: part)`
 precisely.
-**Why it fits the tier (`deep`):** the same per-pass minting over
-existing named doors as slices 27 and 41, pure `runtime.rs` under
-deterministic replay; no new Horizon API is needed.
-**In-game assertion:** the probe pins the exact first elements
-before minting; candidate shapes — `local t = term print(t.getSize())`
-printing exactly `16<TAB>10`, and `print(term.getSize())` still
-printing exactly `16<TAB>10` through the named door, with
-`SELFTEST=libvalues2` inverting the first element (to `16<TAB>11`)
-to `FAIL`/`EXIT:1` at the new phase, phases V–AX green in the same
+**Why it fits the tier (`deep`):** pure `runtime.rs` parser and
+evaluator flow control under deterministic replay, the established
+slice-17/18 pattern; no new Horizon API is needed.
+**In-game assertion:** the probe pins the exact first element before
+minting; candidate shape — `goto skip print("bad") ::skip:: print("ok")`
+printing exactly `ok`, with `SELFTEST=goto` inverting it (to `bad`)
+to `FAIL`/`EXIT:1` at the new phase, phases V–AY green in the same
 run. (`require`/`dofile` and the `os.run` family stay
-`blocked(fs-loadfile)`; slice 41's
+`blocked(fs-loadfile)`; slice 41/42's
 `blocked(libvalues: alias-mutation)` stays recorded open, with
 slices 34/35/36's term blocks, slice 37's
 `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
@@ -5191,7 +5414,31 @@ slice 33's coroutine blocks, slice 32's
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.40, 288,033 B, sha256 `39bf9a6ed8bca5875d0fc1e8db075ffde599b5416067ffd10e997c6930ecea8e`, 186 entries, at the pin
+**Current — 0.2.41, 291,387 B, sha256 `2f96d65c98538163821985f6b779184c7cd28357f5c2c5a8e2f49c2cbb5f6be2`, 186 entries, at the pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-42 logs are in
+`../_shared/evidence/computercraft/repin-11cd443/`: `libvalues2-probe-0.2.41.md` (the
+per-shape probe with the oracle values; `libvalues2-oracle-0.2.41.lua`/`.log`
+beside it, exit 0),
+`red-0.2.41-libvalues2.log` (the runtime red run, `434 passed; 8 failed`, `RED_EXIT:101`),
+`libvalues2-0.2.41-green1.log` (the green run, **442 passed**),
+`libvalues2-0.2.41-ladder.log` (fmt --check 0 after the scoped-local fmt step, clippy `-D warnings` 0, **442 passed**; the clean rerun overwrote the first ladder log in place, whose `FMT_EXIT:1` is recorded in Slice 42),
+`libvalues2-0.2.41-build.log` (two lock-free builds `cmp`-identical),
+`libvalues2-0.2.41-check-fits.log` (`check` 0 and `fits` 0, `--build` naming the full pin sha),
+`libvalues2-0.2.41-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.41`; the forwarded launcher attempt's
+exit 127 is in `libvalues2-0.2.41-launcher-build-fwd.log`, and the
+forwarded e2e step's logged failure is in `libvalues2-0.2.41-e2e-fwd.log`),
+`libvalues2-0.2.41-verify-package.log` (the fresh verify run, exit 0),
+and `e2e-default.log` (phases A–AY, G;
+phase AY printing exactly 16 and 10 (tab-separated) stored and named, `hi`, `table|table|table`,
+`true` 42 / `true` 7 / `suspended`, `65535`, `29`, the stored sender and `true|65535`, `nil`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK/AL/AM/AN/AO/AP/AQ/AR/AS/AT/AU/AV/AW/AX green earlier in the same run) /
+`e2e-selftest-libvalues2.log` (`FAIL` + `EXIT:1` at phase AY, expected
+16 and 11, got 16 and 10) — the same selftest log is copied
+to `../_shared/evidence/computercraft/`. The older `SELFTEST` legs were not re-run at
+0.2.41; `check-e2e-logs.py computercraft --strict` counts both copies (76 logs).
+
+**Previous — 0.2.40, 288,033 B, sha256 `39bf9a6ed8bca5875d0fc1e8db075ffde599b5416067ffd10e997c6930ecea8e`, 186 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-41 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `libvalues-probe-0.2.40.md` (the
 per-shape probe with the oracle values; `libvalues-oracle-0.2.40.lua`/`.log`

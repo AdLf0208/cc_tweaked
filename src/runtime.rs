@@ -2116,7 +2116,10 @@ pub enum LuaValue {
 /// The `Os*`/`Peripheral*` variants are the os and peripheral libraries
 /// (slice 41): a field read mints the value and a named call reaches the
 /// same implementation through `invoke_multi`, so suspension, timers and
-/// multi-value answers ride one door either way.
+/// multi-value answers ride one door either way. The `Rednet*` variants
+/// are the rednet library (slice 42), the same pattern over the named
+/// rednet doors, so a stored `receive`/`lookup` suspends and replays
+/// exactly as its named call does.
 /// Every other named builtin (`print`, …)
 /// stays a name, not a value, as before. Equality is
 /// by kind, as a function's identity is; a builtin never equals a
@@ -2333,6 +2336,24 @@ pub enum BuiltinFunction {
     PeripheralFind,
     /// `peripheral.call`: one method call on a side's peripheral.
     PeripheralCall,
+    /// `rednet.open`: open a modem side for rednet (slice 42).
+    RednetOpen,
+    /// `rednet.close`: close one side, or every open side.
+    RednetClose,
+    /// `rednet.isOpen`: whether rednet is open (on that side).
+    RednetIsOpen,
+    /// `rednet.send`: transmit a message to a recipient id.
+    RednetSend,
+    /// `rednet.broadcast`: transmit a message to every computer.
+    RednetBroadcast,
+    /// `rednet.host`: register this computer as hosting a protocol.
+    RednetHost,
+    /// `rednet.unhost`: stop hosting a protocol.
+    RednetUnhost,
+    /// `rednet.lookup`: the ids hosting a protocol.
+    RednetLookup,
+    /// `rednet.receive`: take the next rednet message, or suspend.
+    RednetReceive,
 }
 
 /// A Lua function value: parameters, a body (owned AST), and the captured
@@ -3142,14 +3163,53 @@ fn peripheral_callee(builtin: BuiltinFunction) -> &'static str {
     }
 }
 
-/// The minted table a bare library name reads as a value (slice 41):
-/// `string`/`table`/`math`/`os`/`peripheral` when no program frame defines
-/// the name (the caller checks), rebuilt fresh on every read and never
-/// snapshotted — the slice-27 minted-builtin rule for tables. Its fields
-/// are the same builtin values a dotted read mints (plus math's `pi`/
-/// `huge` numbers and the os alias spellings), so a stored library calls
-/// through exactly the doors the named calls use. `None` for every other
-/// name: `term`/`coroutine`/`rednet` stay nil in this slice.
+/// The rednet-library builtin a field name denotes (slice 42): the
+/// named-call doors in `invoke_multi`/`invoke` and the minting read for
+/// `local f = rednet.send` share it through [`rednet_callee`], so the
+/// two spellings can never disagree. The three channel constants are
+/// numbers, not builtins, answered by the minting reads directly. An
+/// unknown field is `None` (answers nil on a read, an attempt-to-call
+/// error on a call).
+fn rednet_builtin_of(field: &str) -> Option<BuiltinFunction> {
+    Some(match field {
+        "open" => BuiltinFunction::RednetOpen,
+        "close" => BuiltinFunction::RednetClose,
+        "isOpen" => BuiltinFunction::RednetIsOpen,
+        "send" => BuiltinFunction::RednetSend,
+        "broadcast" => BuiltinFunction::RednetBroadcast,
+        "host" => BuiltinFunction::RednetHost,
+        "unhost" => BuiltinFunction::RednetUnhost,
+        "lookup" => BuiltinFunction::RednetLookup,
+        "receive" => BuiltinFunction::RednetReceive,
+        _ => return None,
+    })
+}
+
+/// The callee name a rednet builtin's errors carry.
+fn rednet_callee(builtin: BuiltinFunction) -> &'static str {
+    match builtin {
+        BuiltinFunction::RednetOpen => "rednet.open",
+        BuiltinFunction::RednetClose => "rednet.close",
+        BuiltinFunction::RednetIsOpen => "rednet.isOpen",
+        BuiltinFunction::RednetSend => "rednet.send",
+        BuiltinFunction::RednetBroadcast => "rednet.broadcast",
+        BuiltinFunction::RednetHost => "rednet.host",
+        BuiltinFunction::RednetUnhost => "rednet.unhost",
+        BuiltinFunction::RednetLookup => "rednet.lookup",
+        BuiltinFunction::RednetReceive => "rednet.receive",
+        _ => unreachable!("non-rednet builtins have no rednet callee name"),
+    }
+}
+
+/// The minted table a bare library name reads as a value (slices 41/42):
+/// `string`/`table`/`math`/`os`/`peripheral`/`term`/`coroutine`/`rednet`
+/// when no program frame defines the name (the caller checks), rebuilt
+/// fresh on every read and never snapshotted — the slice-27
+/// minted-builtin rule for tables. Its fields are the same builtin
+/// values a dotted read mints (plus math's `pi`/`huge` numbers, the os
+/// alias spellings and rednet's three channel constants), so a stored
+/// library calls through exactly the doors the named calls use. `None`
+/// for every other name.
 fn library_value(name: &str) -> Option<Value> {
     const STRING_FIELDS: [&str; 13] = [
         "byte", "char", "find", "format", "gmatch", "gsub", "len", "lower", "match", "rep",
@@ -3219,6 +3279,49 @@ fn library_value(name: &str) -> Option<Value> {
         "isPresent",
         "wrap",
     ];
+    const TERM_FIELDS: [&str; 29] = [
+        "blit",
+        "clear",
+        "clearLine",
+        "current",
+        "getBackgroundColor",
+        "getBackgroundColour",
+        "getCursorBlink",
+        "getCursorPos",
+        "getPaletteColor",
+        "getPaletteColour",
+        "getSize",
+        "getTextColor",
+        "getTextColour",
+        "isColor",
+        "isColour",
+        "native",
+        "nativePaletteColor",
+        "nativePaletteColour",
+        "redirect",
+        "scroll",
+        "setBackgroundColor",
+        "setBackgroundColour",
+        "setCursorBlink",
+        "setCursorPos",
+        "setPaletteColor",
+        "setPaletteColour",
+        "setTextColor",
+        "setTextColour",
+        "write",
+    ];
+    const COROUTINE_FIELDS: [&str; 6] = ["create", "resume", "running", "status", "wrap", "yield"];
+    const REDNET_FIELDS: [&str; 9] = [
+        "broadcast",
+        "close",
+        "host",
+        "isOpen",
+        "lookup",
+        "open",
+        "receive",
+        "send",
+        "unhost",
+    ];
     fn minted(fields: &[&str], builtin_of: fn(&str) -> Option<BuiltinFunction>) -> LuaTable {
         let mut table = LuaTable::default();
         for field in fields {
@@ -3248,6 +3351,30 @@ fn library_value(name: &str) -> Option<Value> {
         }
         "os" => minted(&OS_FIELDS, os_builtin_of),
         "peripheral" => minted(&PERIPHERAL_FIELDS, peripheral_builtin_of),
+        "term" => minted(&TERM_FIELDS, term_builtin_of),
+        "coroutine" => minted(&COROUTINE_FIELDS, coroutine_builtin_of),
+        "rednet" => {
+            let mut table = minted(&REDNET_FIELDS, rednet_builtin_of);
+            for (field, value) in [
+                (
+                    "CHANNEL_BROADCAST",
+                    Value::Number(crate::rednet::CHANNEL_BROADCAST as f64),
+                ),
+                (
+                    "CHANNEL_REPEAT",
+                    Value::Number(crate::rednet::CHANNEL_REPEAT as f64),
+                ),
+                (
+                    "MAX_ID_CHANNELS",
+                    Value::Number(crate::rednet::MAX_ID_CHANNELS as f64),
+                ),
+            ] {
+                if let Ok(key) = TableKey::of(&Value::Str(field.to_owned())) {
+                    table.entries.insert(key, value);
+                }
+            }
+            table
+        }
         _ => return None,
     };
     Some(Value::Table(Box::new(table)))
@@ -4503,6 +4630,21 @@ impl Machine<'_> {
             | BuiltinFunction::PeripheralFind
             | BuiltinFunction::PeripheralCall => {
                 self.invoke_multi(peripheral_callee(builtin), arguments)
+            }
+            // The rednet library through a minted value (slice 42): one
+            // door, both spellings — the named door owns suspension
+            // (receive/lookup), timers and multi-value answers, so a
+            // stored field replays exactly as its named call does.
+            BuiltinFunction::RednetOpen
+            | BuiltinFunction::RednetClose
+            | BuiltinFunction::RednetIsOpen
+            | BuiltinFunction::RednetSend
+            | BuiltinFunction::RednetBroadcast
+            | BuiltinFunction::RednetHost
+            | BuiltinFunction::RednetUnhost
+            | BuiltinFunction::RednetLookup
+            | BuiltinFunction::RednetReceive => {
+                self.invoke_multi(rednet_callee(builtin), arguments)
             }
         }
     }
@@ -8886,8 +9028,8 @@ impl Machine<'_> {
                 // `coroutine` (slice 33): a known field mints its
                 // builtin value, an unknown field answers nil, and a
                 // defined `coroutine` shadows the library exactly as
-                // `string`/`table`/`math` do. The bare name stays nil
-                // (slice 41 mints only its five libraries).
+                // `string`/`table`/`math` do. The bare name reads the
+                // minted table since slice 42.
                 if let Expr::Name(root) = &**base
                     && root == "coroutine"
                     && !self.is_defined("coroutine")
@@ -8904,7 +9046,8 @@ impl Machine<'_> {
                 // (blocked kin included, erroring on call), an unknown
                 // field answers nil, and a defined `term` shadows the
                 // library exactly as `string`/`table`/`math`/`coroutine`
-                // do. The bare name stays nil (slice 41's five).
+                // do. The bare name reads the minted table since
+                // slice 42.
                 if let Expr::Name(root) = &**base
                     && root == "term"
                     && !self.is_defined("term")
@@ -8945,6 +9088,40 @@ impl Machine<'_> {
                     return Ok(match &key {
                         Value::Str(field) => {
                             peripheral_builtin_of(field).map_or(Value::Nil, Value::Builtin)
+                        }
+                        _ => Value::Nil,
+                    });
+                }
+                // The same minting read for the undefined global `rednet`
+                // (slice 42): a known function field mints its builtin
+                // value — through `invoke_multi`, so a stored
+                // `rednet.receive` suspends and replays like the named
+                // call — the three channel constants answer as plain
+                // numbers, an unknown field answers nil, and a defined
+                // `rednet` shadows the library exactly as `peripheral`
+                // does. Before this slice a `rednet.*` read indexed nil.
+                if let Expr::Name(root) = &**base
+                    && root == "rednet"
+                    && !self.is_defined("rednet")
+                {
+                    return Ok(match &key {
+                        Value::Str(field) => {
+                            if let Some(builtin) = rednet_builtin_of(field) {
+                                Value::Builtin(builtin)
+                            } else {
+                                match field.as_str() {
+                                    "CHANNEL_BROADCAST" => {
+                                        Value::Number(crate::rednet::CHANNEL_BROADCAST as f64)
+                                    }
+                                    "CHANNEL_REPEAT" => {
+                                        Value::Number(crate::rednet::CHANNEL_REPEAT as f64)
+                                    }
+                                    "MAX_ID_CHANNELS" => {
+                                        Value::Number(crate::rednet::MAX_ID_CHANNELS as f64)
+                                    }
+                                    _ => Value::Nil,
+                                }
+                            }
                         }
                         _ => Value::Nil,
                     });
@@ -13611,16 +13788,241 @@ mod tests {
     }
 
     #[test]
-    fn libvalues_snapshot_boundary_and_unsliced_bare_names() {
+    fn libvalues_snapshot_boundary_and_libvalues2_bare_names() {
         // A minted library table holds builtin values, so it has no
         // snapshot form at the queue boundary.
-        let error = err(r#"os.queueEvent("x", string)"#);
-        assert!(
-            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to queue a function value")),
-            "unexpected error: {error}"
+        for name in ["string", "term", "coroutine", "rednet"] {
+            let error = err(&format!(r#"os.queueEvent("x", {name})"#));
+            assert!(
+                matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to queue a function value")),
+                "unexpected error for {name}: {error}"
+            );
+        }
+        // term/coroutine/rednet bare names read their minted tables
+        // since slice 42 (the slice-41 nil pin is updated here).
+        assert_eq!(
+            out(r#"print(term, coroutine, rednet)"#),
+            ["table\ttable\ttable"]
         );
-        // term/coroutine/rednet bare names stay nil in this slice.
-        assert_eq!(out(r#"print(term, coroutine, rednet)"#), ["nil\tnil\tnil"]);
+    }
+
+    #[test]
+    fn libvalues2_term_bare_reads_store_and_calls_through_dot() {
+        // The pinned elements, verbatim from slice 41's Next slice (the
+        // unit terminal is 51x19; the in-game 16x10 is phase AY's pin).
+        assert_eq!(
+            out(r#"local t = term print(t.getSize()) print(term.getSize())"#),
+            ["51\t19", "51\t19"]
+        );
+        assert_eq!(
+            out(
+                r#"local t = term t.write("hi") print(t.getCursorPos()) print(t.isColor(), t.isColour())"#
+            ),
+            ["hi", "3\t1", "false\tfalse"]
+        );
+        // The blocked kin sit in the minted table refusing on call,
+        // exactly as their dotted reads answer (slices 34/36).
+        for (program, needle) in [
+            (
+                r#"local t = term t.setTextColour(1)"#,
+                "term.setTextColour is blocked(term-colour-screen)",
+            ),
+            (
+                r#"local t = term t.native()"#,
+                "term.native is blocked(term-redirect)",
+            ),
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Runtime { message, .. } if message.contains(needle)),
+                "unexpected error for {program}: {error}"
+            );
+        }
+        // Stored redirect/current ride the same builtin door.
+        assert_eq!(
+            out(
+                r#"local t = term local old = t.current() local prev = t.redirect({}) t.redirect(old) print(prev == old, t.current() == old)"#
+            ),
+            ["true\ttrue"]
+        );
+    }
+
+    #[test]
+    fn libvalues2_coroutine_store_resume_writeback_and_yield() {
+        // Two resumes through a stored table continue ONE thread: the
+        // second yield is 7, not 42 again — the updated thread value
+        // must land back on `co` (slice 33's plain-name write-back
+        // through the stored field `c.resume`).
+        assert_eq!(
+            out(
+                r#"local c = coroutine local co = c.create(function() coroutine.yield(42) coroutine.yield(7) return 1 end) print(c.resume(co)) print(c.resume(co)) print(c.status(co)) print(coroutine.status(co))"#
+            ),
+            ["true\t42", "true\t7", "suspended", "suspended"]
+        );
+        // A stored-table yield inside the body, and resume arguments
+        // answering it, through the stored table the whole way.
+        assert_eq!(
+            out(
+                r#"local c = coroutine local co = c.create(function(x) local y = c.yield(x) return y end) print(c.resume(co, 41)) print(c.resume(co, 9))"#
+            ),
+            ["true\t41", "true\t9"]
+        );
+        // wrap through the stored table, called by its plain name.
+        assert_eq!(
+            out(
+                r#"local c = coroutine local w = c.wrap(function() coroutine.yield(1) return 2 end) print(w()) print(w())"#
+            ),
+            ["1", "2"]
+        );
+    }
+
+    #[test]
+    fn libvalues2_rednet_store_constants_and_calls_through_dot() {
+        let mut world = RednetStub::default();
+        assert_eq!(
+            out_rednet(
+                r#"local r = rednet print(r.CHANNEL_BROADCAST, r.CHANNEL_REPEAT, r.MAX_ID_CHANNELS) print(rednet.CHANNEL_BROADCAST) r.open('right') print(r.isOpen(), rednet.isOpen()) print(r.send(9, 'hello')) local f = rednet.send print(f(9, 'again')) r.close('right') print(r.isOpen())"#,
+                &mut world,
+            ),
+            [
+                "65535\t65533\t65500",
+                "65535",
+                "true\ttrue",
+                "true",
+                "true",
+                "false"
+            ]
+        );
+        assert_eq!(
+            world.sent,
+            vec![
+                (9, LuaValue::Str("hello".to_owned()), None),
+                (9, LuaValue::Str("again".to_owned()), None),
+            ]
+        );
+        // Lookup through the stored table answers like the named door.
+        let mut world = RednetStub::default();
+        world.rednet_host("testsvc", "recvhost").expect("hosting");
+        assert_eq!(
+            out_rednet(
+                r#"local r = rednet local t = r.lookup('testsvc') print(t[1], #t) print(r.lookup('testsvc', 'recvhost'))"#,
+                &mut world,
+            ),
+            ["7\t2", "7"]
+        );
+    }
+
+    #[test]
+    fn libvalues2_stored_rednet_receive_replays_on_suspension() {
+        // A stored-table receive suspends and replays like the named
+        // door: the table is re-minted per pass, never snapshotted.
+        let program = "local r = rednet local s, m, p = r.receive() print(s, m, p)";
+        let mut terminal = Terminal::new(51, 19);
+        let outcome = run_events_with(program, &mut terminal, &mut RednetStub::default(), &[])
+            .expect("the program runs or suspends");
+        assert!(matches!(outcome, Outcome::Awaiting { .. }));
+        assert!(terminal.lines().is_empty());
+        let events = vec![crate::events::Event::rednet_message(
+            7,
+            LuaValue::Str("hello".to_owned()),
+            Some("chat"),
+        )];
+        let mut terminal = Terminal::new(51, 19);
+        let outcome = run_events_with(program, &mut terminal, &mut RednetStub::default(), &events)
+            .expect("the program runs");
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(terminal.lines(), ["7\thello\tchat"]);
+        // The minted field value takes the same door.
+        let mut terminal = Terminal::new(51, 19);
+        let outcome = run_events_with(
+            "local rcv = rednet.receive local s, m = rcv() print(s, m)",
+            &mut terminal,
+            &mut RednetStub::default(),
+            &events,
+        )
+        .expect("the program runs");
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(terminal.lines(), ["7\thello"]);
+    }
+
+    #[test]
+    fn libvalues2_identity_enumeration_shadowing_and_alias_mutation() {
+        assert_eq!(
+            out(
+                r#"print(term == term, coroutine == coroutine, rednet == rednet) local t = term print(t == term, t.getSize == term.getSize)"#
+            ),
+            ["true\ttrue\ttrue", "true\ttrue"]
+        );
+        // Enumeration walks the minted subset field sets (term 29 with
+        // both colour spellings, coroutine 6, rednet 9 functions + 3
+        // constants) in deterministic key order.
+        assert_eq!(
+            out(
+                r#"local function n(t) local c = 0 for k in pairs(t) do c = c + 1 end return c end print(n(term), n(coroutine), n(rednet)) for k in pairs(term) do print(k) break end for k in pairs(coroutine) do print(k) break end for k in pairs(rednet) do print(k) break end"#
+            ),
+            ["29\t6\t12", "blit", "create", "CHANNEL_BROADCAST"]
+        );
+        assert_eq!(
+            out(
+                r#"print(#term, #coroutine, #rednet) print(term.nope, coroutine.nope, rednet.nope, rednet.CHANNEL_NOPE)"#
+            ),
+            ["0\t0\t0", "nil\tnil\tnil\tnil"]
+        );
+        assert_eq!(
+            out(r#"local k, v = next(rednet) print(k, v)"#),
+            ["CHANNEL_BROADCAST\t65535"]
+        );
+        // Shadowing: a local (even nil) wins over the mint.
+        assert_eq!(out(r#"local term = {} print(term.getSize)"#), ["nil"]);
+        assert_eq!(out(r#"local coroutine = nil print(coroutine)"#), ["nil"]);
+        // Field assignment on the bare library materialises it.
+        assert_eq!(out(r#"term.extra = 7 print(term.extra)"#), ["7"]);
+        assert_eq!(
+            out(r#"rednet.CHANNEL_BROADCAST = 1 print(rednet.CHANNEL_BROADCAST, rednet.isOpen)"#),
+            ["1\tfunction"]
+        );
+        // blocked(libvalues: alias-mutation) stays: a mutation of a
+        // stored copy does not reach a later bare mint (slice 41).
+        assert_eq!(
+            out(
+                r#"local t = term t.extra = 7 print(t.extra, term.extra) local r = rednet r.CHANNEL_BROADCAST = 1 print(r.CHANNEL_BROADCAST, rednet.CHANNEL_BROADCAST)"#
+            ),
+            ["7\tnil", "1\t65535"]
+        );
+    }
+
+    #[test]
+    fn libvalues2_colon_calls_and_calling_the_tables() {
+        // term's no-argument read ignores the colon self, as the
+        // named door ignores extra arguments (probe verdict).
+        assert_eq!(out(r#"print(term:getSize())"#), ["51\t19"]);
+        for (program, needle) in [
+            (
+                r#"local t = term t:write("x")"#,
+                "bad argument #1 to 'term.write' (string expected, got table)",
+            ),
+            (
+                r#"coroutine:create(function() end)"#,
+                "bad argument #1 to 'coroutine.create' (function expected, got table)",
+            ),
+            (
+                r#"local c = coroutine local co = c.create(function() end) c:resume(co)"#,
+                "bad argument #1 to 'coroutine.resume' (thread expected, got table)",
+            ),
+            (
+                r#"rednet:send(9, "x")"#,
+                "bad argument #1 to 'rednet.send' (number expected, got table)",
+            ),
+            (r#"term("x")"#, "attempt to call a table value"),
+            (r#"coroutine()"#, "attempt to call a table value"),
+            (r#"rednet()"#, "attempt to call a table value"),
+        ] {
+            let error = err(program);
+            assert!(
+                matches!(&error, LuaError::Runtime { message, .. } if message.contains(needle)),
+                "unexpected error for {program}: {error}"
+            );
+        }
     }
 
     // ------------------------------------------------------------- table library
@@ -14977,7 +15379,7 @@ mod tests {
             out("local w = term.write w(\"hi\") local x, y = term.getCursorPos() print(x, y)"),
             ["hi", "3\t1"]
         );
-        assert_eq!(out("print(term)"), ["nil"]);
+        assert_eq!(out("print(term)"), ["table"]);
         assert_eq!(out("print(term.bogus)"), ["nil"]);
         let error = err("term = {} term.write(\"hi\")");
         assert!(
