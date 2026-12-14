@@ -9634,7 +9634,11 @@ impl Machine<'_> {
     /// a literal registered field as the first protected argument
     /// registers the protected function's first parameter in the
     /// field's own outer tracks and shifts its return tracks
-    /// verbatim, with no adoption arm of its own.
+    /// verbatim, with no adoption arm of its own. Slice 52: a
+    /// nested call as the first protected argument registers the
+    /// protected function's first parameter in the tracks the
+    /// nested call's first value itself arrived through and shifts
+    /// its return tracks verbatim, likewise with no adoption arm.
     fn pcall_writeback(
         &mut self,
         arguments: &[Value],
@@ -9698,6 +9702,57 @@ impl Machine<'_> {
             && let Some(expression @ Expr::Index { .. }) = expressions.get(1)
             && matches!(arguments.get(1), Some(Value::Table(_)))
             && Self::literal_index_path(expression).is_some()
+            && arg_tracks.get(1).is_some_and(|tracks| !tracks.is_empty())
+        {
+            let function = (**function).clone();
+            let pending: Vec<(usize, usize)> =
+                arg_tracks[1].iter().map(|&track| (0, track)).collect();
+            self.pending_param_tracks = Some(pending);
+            let called = self.call_function(&function, arguments.get(1..).unwrap_or(&[]));
+            self.pending_param_tracks = None;
+            return match called {
+                Ok(values) => {
+                    let mut out = vec![Value::Bool(true)];
+                    out.extend(values);
+                    self.shift_pcall_return_frame(None, &[]);
+                    Ok(Some(out))
+                }
+                Err(Abort::Error(error)) => {
+                    self.clear_top_return_frame();
+                    Ok(Some(vec![
+                        Value::Bool(false),
+                        Value::Str(error.message().to_owned()),
+                    ]))
+                }
+                Err(
+                    aborted @ Abort::Suspend { .. }
+                    | aborted @ Abort::Halt
+                    | aborted @ Abort::Yield(_),
+                ) => Err(aborted),
+            };
+        }
+        // Slice 52: a function callee whose first protected
+        // argument is a nested call (`id(x)`, `id(id(x))`, a helper
+        // returning the nested call, a computed-callee call)
+        // registers its first parameter in the outer live tracks
+        // the nested call's first value arrived through
+        // (`arg_tracks`, computed by the named door's tracked
+        // evaluation before this call) — no track is armed here, so
+        // mutations through the parameter sync the outer tracks
+        // directly, and the protected function's return tracks are
+        // outer indices verbatim, shifted past the status boolean
+        // exactly as the field arm above shifts them. A nested
+        // return with no tracks (fresh, equal-content, rebound or
+        // vararg values, a truncation-first-fresh multi-return, a
+        // status-first nested pcall, or chunk level where no track
+        // is live) has empty first-value tracks or a non-table
+        // first value and declines below, keeping its precise
+        // blocked symbol; only the first parameter registers, so a
+        // tracked second value of a multi-return stays copy-local.
+        if let Value::Function(function) = callee
+            && let Some(expression) = expressions.get(1)
+            && matches!(expression, Expr::Call { .. } | Expr::CallValue { .. })
+            && matches!(arguments.get(1), Some(Value::Table(_)))
             && arg_tracks.get(1).is_some_and(|tracks| !tracks.is_empty())
         {
             let function = (**function).clone();
@@ -16739,14 +16794,18 @@ mod tests {
             ),
             ["true\t3\t1\t2"]
         );
-        // A nested call as the inner protected argument likewise
-        // keeps the standing symbol (blocked(pcall-table-writeback:
-        // call-return-alias: nested-call-arg: pcall-argument)).
+        // A nested call as the inner protected argument is minted
+        // at slice 52 (see
+        // pcall_table_writeback_nested_call_arg_pcall_argument);
+        // its declined parts (second-parameter, status-first and
+        // chunk-level shapes) keep the standing symbol
+        // (blocked(pcall-table-writeback: call-return-alias:
+        // nested-call-arg: pcall-argument)).
         assert_eq!(
             out(
                 "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
         // A direct index pick of the pcall result, with no
         // receiver slot to register, adopts nothing: the index
@@ -17725,6 +17784,249 @@ mod tests {
             "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) local e, c = os.pullEvent('modem_message') return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])",
             "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) return z end, box.v) local e, c = os.pullEvent('modem_message') table.sort(y) end, t) print(ok, t[1], t[2], t[3])",
             "local seen = false local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) return z end, box.v) table.sort(y, function(a, b) if not seen then seen = true local e, c = os.pullEvent('modem_message') end return a < b end) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            let (outcome, lines) = events_run(program, &[]);
+            assert_eq!(
+                outcome,
+                Outcome::Awaiting {
+                    filter: Some("modem_message".to_owned()),
+                    cursor: 0,
+                    timer: None,
+                },
+                "program: {program}"
+            );
+            assert!(
+                lines.is_empty(),
+                "a suspended pass prints nothing: {lines:?}"
+            );
+            let (outcome, lines) = events_run(program, &events);
+            assert_eq!(outcome, Outcome::Done, "program: {program}");
+            assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_nested_call_arg_pcall_argument() {
+        // Slice 52: an alias received through pcall's returns whose
+        // protected argument is a nested call registers the inner
+        // parameter from the nested call's own return tracks (the
+        // candidate from slice 51's Next slice).
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Double and triple nests.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, id(id(x))) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, id(id(id(x)))) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A helper returning the nested call.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function h(y) return id(y) end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, h(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A helper receiving the tracked value and making the nested call.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function s(u) local ok2, y = pcall(function(z) return z end, id(u)) table.sort(y) end local t = {3, 1, 2} local ok = pcall(function(x) s(x) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A direct sort inside the inner function, read back inside.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2 = pcall(function(z) table.sort(z) end, id(x)) print(ok2, x[1], x[2], x[3]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3", "true\t1\t2\t3"]
+        );
+        // Multi-return picks through the nested-call argument.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, a, y = pcall(function(z) return 0, z end, id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, a, b = pcall(function(z) return z, z end, id(x)) table.sort(b) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A nested multi-return whose first value is tracked.
+        assert_eq!(
+            out(
+                "local function twin(y) return y, {3, 1, 2} end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z, w) return z end, twin(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Error path: the partial mutation before the inner error
+        // persists; the error answer carries no tracks.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, e = pcall(function(z) z[1] = 9 error(\"x\") return z end, id(x)) print(ok2, e, x[1], x[2], x[3]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\tx\t9\t1\t2", "true\t9\t1\t2"]
+        );
+        // Sorting through the alias, then an outer error.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok, e = pcall(function(x) local ok2, y = pcall(function(z) return z end, id(x)) table.sort(y) error(\"after\") end, t) print(ok, e, t[1], t[2], t[3])"
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // Insert through the alias.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, id(x)) table.insert(y, 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A helper sorting inside the inner function.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function s(u) table.sort(u) end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) s(z) return z end, id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The nested call not in the last slot (first-value tracks).
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, id(x), 99) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A computed-callee nested call.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, (id)(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A plain-assignment receiver.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y ok2, y = pcall(function(z) return z end, id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // An aliased argument through the nested call.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local a = x local ok2, y = pcall(function(z) return z end, id(a)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Bounds adopt nothing, slot-precisely: a nested multi-return
+        // whose first value is fresh (truncation-first-fresh).
+        assert_eq!(
+            out(
+                "local function tf(y) return {3, 1, 2}, y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, tf(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // The tracked second value of a nested multi-return reaches
+        // only the second parameter, which this arm does not register
+        // (blocked(pcall-table-writeback: call-return-alias:
+        // nested-call-arg: pcall-argument), second-parameter part).
+        assert_eq!(
+            out(
+                "local function tf(y) return {3, 1, 2}, y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(a, b) return b end, tf(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // An equal-content distinct table through the nested call.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local other = {3, 1, 2} local ok2, y = pcall(function(z) return z end, id(other)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A fresh-copy nested return.
+        assert_eq!(
+            out(
+                "local function fresh(y) return {y[1], y[2], y[3]} end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, fresh(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A parameter-rebinding helper as the nested call.
+        assert_eq!(
+            out(
+                "local function reb(y) y = {3, 1, 2} return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, reb(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A parameter-rebinding inner function.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) z = {9, 8, 7} return z end, id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A vararg protected identity: the pack carries no slot tracks
+        // (blocked(pcall-table-writeback: call-return-alias:
+        // vararg-return)).
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(...) return ... end, id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A vararg nested call likewise publishes no tracks
+        // (blocked(pcall-table-writeback: call-return-alias:
+        // vararg-return)).
+        assert_eq!(
+            out(
+                "local function idv(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, idv(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // At chunk level no track is live, so a nested-call argument
+        // registers nothing (blocked(pcall-table-writeback:
+        // call-return-alias: nested-call-arg: pcall-argument)).
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok2, y = pcall(function(z) return z end, id(t)) table.sort(y) print(ok2, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A nested pcall as the protected argument expands to its
+        // status boolean first, not a table, and declines
+        // (blocked(pcall-table-writeback: call-return-alias:
+        // nested-call-arg: pcall-argument), status-first part).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(a, b) return b end, pcall(function(w) return w end, x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_nested_call_arg_pcall_argument_suspension_replays() {
+        // Slice 52: a suspension inside the nested call, inside the
+        // inner protected fn, after the alias exists, and inside a
+        // comparator sorting through the alias each replay the
+        // registration and the forwarding exactly once.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        for program in [
+            "local function id(y) local e, c = os.pullEvent('modem_message') return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])",
+            "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) local e, c = os.pullEvent('modem_message') return z end, id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])",
+            "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, id(x)) local e, c = os.pullEvent('modem_message') table.sort(y) end, t) print(ok, t[1], t[2], t[3])",
+            "local function id(y) return y end local seen = false local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, id(x)) table.sort(y, function(a, b) if not seen then seen = true local e, c = os.pullEvent('modem_message') end return a < b end) end, t) print(ok, t[1], t[2], t[3])",
         ] {
             let (outcome, lines) = events_run(program, &[]);
             assert_eq!(
