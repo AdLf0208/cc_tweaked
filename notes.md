@@ -588,6 +588,54 @@ direct index pick of the pcall result, the vararg identity, a
 computed key, a call return into the field, a field on a tracked
 root and a method-call target stay blocked by their precise symbols
 beside the remaining table-field parts; `runtime.rs` changes again;
+`0.2.53` is **slice 54 — pcall write-back through a nested
+tracked-second pcall argument** (§"Slice 54" below): slice 52's
+call arm registers every protected parameter from its own
+expanded slot's tracks when the nested call is the sole protected
+argument expression (`arg_tracks[j]` at parameter `j - 1`), so
+`pcall(function(x) local ok2 = pcall(function(a, b) table.sort(b)
+end, two(x)) end, t)` with `two(y)` returning `{9}, y` inside
+`pcall` prints exactly `true`, `1`, `2`, `3` tab-separated from
+`{3, 1, 2}` — through a helper returning the nested call, a
+helper receiving the tracked second value, insert through the
+second parameter, both values tracked, a computed callee and a
+tracked third value, with a partial mutation persisting through
+an error and a suspension replaying exactly once; sorting through
+the fresh first parameter, a fresh or equal-content second
+value, a non-last nested call, a nested call outside the first
+protected slot, a rebound second parameter or helper and an
+error inside the nested call adopt nothing. The status-first
+nested pcall argument, the chunk-level form, a nil-first
+multi-return, a direct index pick, the vararg identity, a
+computed key, a call return into the field, a field on a tracked
+root and a method-call target stay blocked by their precise
+symbols beside the remaining table-field parts; `runtime.rs`
+changes again;
+`0.2.54` is **slice 55 — pcall write-back through a method-call
+nested pcall argument, re-cut at `7ec3f5b`** (§"Slice 55" below):
+the same arm also accepts a method call at `expressions[1]`, so
+`pcall(function(x) local ok2 = pcall(function(a, b)
+table.sort(b) end, obj:two(x)) end, t)` with `obj:two(y)`
+returning `{9}, y` prints exactly `true`, `1`, `2`, `3`
+tab-separated from `{3, 1, 2}` — through the return-`b` receiver,
+a helper returning the method call, a helper receiving the
+tracked value (both doors), insert through the second parameter,
+both values tracked, a computed receiver, a tracked third value,
+a tracked receiver returning `self`, an aliased argument and a
+read-back inside, with partial mutations persisting through an
+error and a suspension replaying exactly once; sorting through
+the fresh first parameter, a fresh or equal-content second
+value, a rebound second parameter, a fresh receiver returning
+`self`, a non-last method call, a method call outside the first
+protected slot and an error inside the method adopt nothing. The
+chunk-level form, a status-first method result, a nil-first
+method multi-return, a vararg method return, a method call as
+the protected builtin's argument, a direct index pick, the
+vararg identity, a computed key, a call return into the field
+and a field on a tracked root stay blocked by their precise
+symbols beside the remaining table-field parts; the package is
+re-cut at `7ec3f5b46c…` (the 0.2.53 recut bytes proven at phase
+BK before the oracle); `runtime.rs` changes again;
 
 ## Licence — CCPL-1.0, rank 1 (copyleft-style), publishable under the same licence
 
@@ -830,7 +878,23 @@ One block, one program, one observable:
    refused builtin, a comparator error and an error inside the
    direct call adopting nothing, the chunk-level, status-first,
    tracked-second-value, method-call-target and call-index parts
-   staying blocked by symbol; see slice 53),
+   staying blocked by symbol; see slice 53; 0.2.53: a tracked
+   second (or later) value of a nested multi-return registers the
+   protected function's second (or later) parameter from its own
+   slot's tracks when the nested call is the sole protected
+   argument — the candidate, a helper return, insert through the
+   second parameter, both values tracked, a computed callee and a
+   tracked third value minted, the status-first, chunk-level,
+   nil-first, non-last and non-first-slot parts staying blocked
+   by symbol; see slice 54; 0.2.54: a method call in that slot
+   registers identically from the method call's own per-value
+   return tracks, the colon receiver riding as the method's own
+   parameter 0 — the candidate, the return-`b` receiver, a helper
+   return, insert, both values tracked, a computed receiver, a
+   tracked receiver returning `self` and a read-back inside
+   minted, the status-first, chunk-level, nil-first, non-last,
+   non-first-slot, vararg-method and builtin-arm method parts
+   staying blocked by symbol; see slice 55),
    `break` (0.2.17),
    `repeat … until <cond>` (0.2.18),
    `--` and `--[[ ]]`
@@ -8281,59 +8345,368 @@ log's 483).
 > target stay blocked by symbol, beside the remaining
 > table-field parts. Complete CCPL source inside the package.
 
+## Slice 55 (0.2.54) — pcall write-back through a method-call nested pcall argument, at the 7ec3f5b pin
+
+**Recut first.** The 0.2.53 package at `11cd443` (327,258 B, sha256
+`0b9ca696e20c70dae346fe0acba8de3fb6deb7ff81594d9e3c70a6a1c6dc34e6`) was
+re-cut at the campaign pin `7ec3f5b46c2cd06bff377e8080bffef3e7edff19`:
+`horizon-mod.toml` `[native] horizon` flipped
+(`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` ->
+`7ec3f5b46c2cd06bff377e8080bffef3e7edff19`; `Cargo.toml` carries no
+pin), `.horizon/sdk` restaged from `ports/_shared/sdk/7ec3f5b/`
+(sdk.json, surface.json, api/ = Cargo.toml + Cargo.lock + crates,
+build marker = the full pin sha), and `runtime.rs` untouched by the
+recut (sha256 `43d34a0c91b550bcc55ffa76f9a3fa5e6257b436372a22c87aa1f494f3b8e92d`
+before and after). Runtime green at the new pin before any new
+behaviour: **483 passed** (`recut-0.2.53-test.log`, sha256
+`89c7efbb354c8782620b9cee9336b2ebc39b1a81cc094375da248e7c05473226`,
+forwarded; the first attempt passed `--locked` with no `Cargo.lock`
+in the port tree, exit 101, and was re-run forwarded without it).
+The recut package builds at the new pin (327,312 B, sha256
+`1ed1c6b02b351b988c78f0f63d6919654b307b1fd90a6e1a51fbf9bacabc26b3`,
+186 entries, `recut-0.2.53-build.log` sha256
+`0bc73695ad092e756042a5bb2b53317b638ca017fe99ad62cac493caaaa22620`),
+and phase BK is green on the recut bytes in game before any oracle
+work (`recut-0.2.53-e2e-default.log`, sha256
+`54c5341847230060f2aa0e453894ab828ce8ec556dc7320522384abefec38671`,
+PASS + `EXIT:0`; BK candidate `true`, `1`, `2`, `3` tab-separated).
+No signature-break adaptation was needed: the runtime compiles and
+tests identically at `7ec3f5b`.
+
+**The gap line it comes from** (slice 54's `## Next slice`): *"a
+method call as the nested protected argument — probe first, then
+mint it or keep the nested-call-arg symbol precisely for that
+shape"* — the call arm matches only `Expr::Call`/`Expr::CallValue`
+at `expressions[1]`, so a tracked value arriving through a colon
+call (`obj:two(x)`) as the nested multi-return stayed copy-local
+even though the method door publishes its per-value return tracks
+identically. The probe is
+`../_shared/evidence/computercraft/repin-7ec3f5b/pcallmethodarg-probe-0.2.54.md`
+(sha256 `f324ffff1f64743a6acb78d916c5de7da42541c944839b0b6c2ffad6817d2b0c`;
+oracle `pcallmethodarg-oracle-0.2.54.lua`/`.log` beside it, stock
+Lua 5.4.9, exit 0, sha256
+`346979a5eb14a42be0021592d7020d9efe98911adbcff30e78887c685e0f00b4`
+/ `e27a533a263d69479d4fa41da5e1f1f0aed586320e7c4ff7db0e342b1a6d86ce`;
+CC's Cobalt is Lua 5.2, and the shared-table `pcall`/`table.*`
+semantics are the same shape). The pinned candidate, verbatim
+from slice 54's Next slice in its wrapped form: `local obj = {}
+function obj:two(y) return {9}, y end local t = {3, 1, 2} local ok
+= pcall(function(x) local ok2 = pcall(function(a, b) table.sort(b)
+end, obj:two(x)) end, t) print(ok, t[1], t[2], t[3])` prints
+exactly `true`, `1`, `2`, `3` tab-separated (oracle S1, tabs
+re-read from the oracle log's parsed line).
+
+**Probe first (recorded measurement).** Twenty-six oracle shapes
+(S1–S26, with S4, S6 and S9 split): the candidate, the return-`b`
+receiver, a helper returning the method multi-return, a helper
+receiving the tracked second value (at the direct door and making
+the inner pcall), insert through the second parameter, both values
+tracked sorted through `b` and through `a`, sorting through the
+fresh first parameter (wrong parameter), a fresh second value, an
+equal-content distinct second value, a non-last method call, a
+method call outside the first protected slot, a computed
+(call-result) receiver, a tracked third value, a status-first
+method result, the chunk-level literal candidate, a sort through
+`b` before an outer error, a partial mutation through `b` before
+the inner error, an error inside the method call, a rebound second
+parameter, a fresh second return from a rebound method, a vararg
+method, a nil-first method multi-return, an aliased argument, a
+read-back inside, a tracked receiver returning `self`, a fresh
+receiver returning `self`, self identity, and a method call as the
+protected builtin's argument. Mechanism, cited from the probe:
+`evaluate_list_tracked` already expands a last-slot `Expr::MethodCall`
+and publishes its per-value return tracks (`runtime.rs:4750-4766`),
+and the method door captures the receiver's tracks from the base
+expression before the method lookup and argument evaluation
+(`runtime.rs:5104`), passing the base as its own parameter 0 and
+the written arguments shifted by one (`runtime.rs:5106-5111`,
+`5140-5149`). Colon self therefore never shifts the outer
+`arg_tracks` alignment (parameter `j - 1` of the protected function
+from `arg_tracks[j]` of the expanded method values); a tracked
+receiver returning `self` publishes the outer track at that return
+slot (S23, oracle sorted), a fresh receiver returning `self`
+publishes none (S24, oracle leaves `t` untouched too, because
+there `b` is the receiver itself). Minted here: slice 52/54's call
+arm also accepts `Expr::MethodCall` at `expressions[1]`. Kept
+copy-local under their precise symbols: the status-first method
+result and the chunk-level form (the first expanded value must be
+a table and a live track must exist), a nil-first method
+multi-return (same first-value gate), a non-last method call (no
+sole-slot expansion for later parameters) and a method call
+outside the first protected slot (the arm keys on
+`expressions[1]`), a vararg method return
+(`blocked(pcall-table-writeback: call-return-alias:
+vararg-return)`), and a method call as the protected builtin's
+argument (`blocked(pcall-table-writeback: call-return-alias:
+direct-call-arg: pcall-argument)`, method part — slice 53's
+builtin arm still adopts only `Expr::Call`/`CallValue` targets).
+The nested-call-arg symbol's method-call part is discharged for
+the sole-slot and slice-52 first-value shapes proper.
+
+**Coverage of the method-call nested pcall-argument slice**
+
+| family | state | how |
+|---|---|---|
+| method-call nested argument (the pinned candidate) | **tested** | unit: `true` then sorted; in game phase BL: exactly `true`, `1`, `2`, `3` tab-separated |
+| return-`b` receiver sorted outside | **tested** | unit and in game phase BL |
+| helper returning the method multi-return | **tested** | unit (already minted through the plain helper call, slice 54) and in game phase BL |
+| helper receiving the tracked second value (direct door and making the inner pcall) | **tested** | unit: both sorted (the direct door was slice 48's) |
+| insert through the second parameter | **tested** | unit and in game phase BL: `true`, `4`, `3`, `1`, `2`, `9` |
+| both values tracked (`obj:pair(x, x)`), sorted through `b` and through `a` | **tested** | unit: sorted both ways |
+| computed receiver (`getobj():two(x)`) | **tested** | unit: sorted |
+| tracked third value (`{7}, {9}, y` through `c`) | **tested** | unit: sorted (per-slot loop, not a hard-coded slot) |
+| tracked receiver returning `self` | **tested** | unit: sorted (self carries the receiver tracks) |
+| aliased argument `obj:two(a)`, `a = x` | **tested** | unit: sorted |
+| read-back inside the protected call | **tested** | unit: inner `1`, `1`, outer sorted |
+| sort through `b`, then outer error | **tested** | unit and in game phase BL: `false`, `1`, `2`, `3` |
+| partial mutation through `b`, then inner error | **tested** | unit: inner `false`, `x`; outer `true`, `9`, `1`, `2` |
+| wrong parameter (sort through the fresh first value) | **tested bound** | unit and in game phase BL: `true`, `3`, `1`, `2` |
+| fresh second value / equal-content distinct second value | **tested bound** | unit and in game phase BL: `true`, `3`, `1`, `2` both |
+| fresh receiver returning `self` | **tested bound** | unit: `true`, `3`, `1`, `2` (the oracle agrees: `b` is the receiver, not `t`) |
+| non-last method call / method call after a literal first argument | **tested bound** | unit: `true`, `3`, `1`, `2` both |
+| status-first method result | **tested bound** | unit: `true`, `3`, `1`, `2` — first expanded value is the status boolean, the table gate declines |
+| chunk-level literal candidate (no live track) | **tested bound** | unit: `true`, `3`, `1`, `2` |
+| nil-first method multi-return | **tested bound** | unit: `true`, `3`, `1`, `2` |
+| rebound second parameter / fresh second return from a rebound method | **tested bound** | unit: `true`, `3`, `1`, `2` both |
+| error inside the method call | **tested bound** | unit: `false`, `boom`, `3`, `1`, `2` |
+| vararg method | **blocked(pcall-table-writeback: call-return-alias: vararg-return)** | unit: pinned unsorted |
+| method call as the protected builtin's argument | **blocked(pcall-table-writeback: call-return-alias: direct-call-arg: pcall-argument)** | unit: pinned unsorted (slice 53's method part, oracle S26) |
+| call-index pick / field-argument: tracked-root / table-field computed-key, call-return-into-field and helper-return-field parts | **blocked(pcall-table-writeback: call-return-alias: <part>)** | unit: pinned (slices 44–54); the e2e bounds of those phases stand in the same default run |
+| suspension inside the method call / inside the inner fn / inside a comparator sorting through `b` | **tested** | unit: silent `Awaiting{modem_message}` then replay to exactly one sorted answer, all three positions |
+| phases V (events) through BK (nested tracked-second pcall argument) regression | **tested** | same default run, before BL; BK also green on the recut bytes before the oracle (above) |
+
+**Semantics adopted (each unit-tested):** slice 52/54's call arm
+of `pcall_writeback` keeps its gate — a function callee whose
+first protected argument expression is a call (`Expr::Call`,
+`Expr::CallValue` or, now, `Expr::MethodCall`) whose first
+expanded value is a table — and its trigger (non-empty first-slot
+tracks, or, when the nested call is the sole protected argument
+expression, any later expanded table value carrying tracks). The
+pending registrations are built per expanded slot exactly as
+slice 54 built them: parameter `j - 1` registers in every track
+of `arg_tracks[j]` when the expansion is the sole slot
+(`expressions.len() == 2`), and only parameter 0 from
+`arg_tracks[1]` otherwise (the slice-52 non-last shapes). The
+method door's own registration is unchanged: the receiver rides
+as the method's parameter 0 from the tracks captured from the
+base expression, and each written argument registers at its
+shifted index inside that call, so the published per-value return
+tracks already encode self identity precisely (a tracked receiver
+returning `self` publishes the outer track; a fresh one publishes
+none). No track is armed at this door, so mutations through any
+registered parameter sync the outer tracks directly, and the
+protected function's return tracks are outer indices verbatim,
+shifted past the status boolean as before. Alignment holds
+because a sole-slot method call is the last explist slot and
+expands, so every `arguments[j]`/`arg_tracks[j]` pair is one of
+its returned values. The Err path clears the frame exactly as
+today (partial mutations already synced persist), and a
+suspension propagates before any registration takes effect
+outside the abandoned pass, so deterministic replay re-derives
+the base evaluation, the receiver tracks, the method call, its
+return tracks, the registrations and the shift identically.
+Every declined shape (empty tracks at the slot sorted through, a
+non-table first expanded value, a non-call first protected
+expression, a non-sole-slot call, or no live track) keeps its
+precise blocked part.
+
+**Red first (verbatim, `../_shared/evidence/computercraft/repin-7ec3f5b/red-0.2.54-pcallmethodarg.log`, sha256 `6f09a422cfbd1dd8377229a8d0940ba9994fedf3e41e1220fc343df8f69bfc5e`).**
+```
+test result: FAILED. 483 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
+TEST_EXIT:101
+```
+The two new tests failed at the candidate (got the unsorted
+`true`, `3`, `1`, `2`); the new bound pins (wrong parameter, fresh
+and equal-content second values, non-last and non-first-slot
+method calls, status-first, chunk-level, nil-first, rebinds,
+vararg method, fresh-receiver `self`, builtin-arm method target,
+error inside the method) already passed at red, as bounds should,
+and the helper-return and direct-door pins passed at red too
+(already minted at slices 48/54). Green
+(`pcallmethodarg-0.2.54-green1.log`, sha256
+`f77b7e28f0ac26869d09ba700a8c827797c7cb849386ca4c0d3fdf4ec6fa2d75`):
+**485 passed** (483 + 2 new), TEST_EXIT:0. The forwarded ladder
+is clean first try
+(`pcallmethodarg-0.2.54-ladder.log`, sha256
+`f4aefe8660c94b1eacb2a664a1340347a2d17f21172129584f866813a9734e77`):
+fmt --check 0, clippy `-D warnings` 0, **485 passed**,
+TEST_EXIT:0. `runtime.rs` sha256
+`c3a508085b9b593507207aff27495abf6d67c479fba46efa623cee7d652e4ab8`.
+
+**In game** (`../_shared/evidence/computercraft/repin-7ec3f5b/e2e-default.log`,
+sha256 `759954ad3f0a6c911f056aa5dccd742749c5f0d8d32db10c007624a37b6be9f8`,
+phases A–BL, G; the launcher build logged `Compiling computercraft
+(1 of 1)`, `computercraft 0.2.54`):
+```
+== BL: table mutation through pcall via a method-call nested pcall argument ==
+  the pcall method-argument sort: true<TAB>1<TAB>2<TAB>3
+  the pcall method-argument receiver sort write-back: true<TAB>1<TAB>2<TAB>3
+  the pcall method-argument helper-return sort write-back: true<TAB>1<TAB>2<TAB>3
+  the pcall method-argument insert write-back: true<TAB>4<TAB>3<TAB>1<TAB>2<TAB>9
+  the pcall method-argument sort before the error: false<TAB>1<TAB>2<TAB>3
+  the pcall method-argument wrong-parameter sort left copy-local: true<TAB>3<TAB>1<TAB>2
+  the pcall method fresh second-value sort left copy-local: true<TAB>3<TAB>1<TAB>2
+  the pcall method equal-content second-value sort left copy-local: true<TAB>3<TAB>1<TAB>2
+  the third computer unchanged by the pcall-method-argument programs: nil
+```
+Phases V through BK are green earlier in the same run; the
+candidate line was re-read byte-exactly from the log (real tab
+characters between `true`, `1`, `2` and `3`); the
+wrong-parameter, fresh-second and equal-content-second bounds
+were likewise re-read parsed as `true`, `3`, `1`, `2`
+tab-separated. `SELFTEST=pcallmethodarg` (exported in the parent
+shell from the port directory) expects the unsorted `true`,
+`3`, `1`, `2` for the first program and ends `FAIL: the pcall
+method-argument sort: expected [true, 3, 1, 2], got [true, 1, 2,
+3]` + `EXIT:1` at phase BL
+(`e2e-selftest-pcallmethodarg.log`, sha256
+`e6eeeee62e9bd29c8ed96ef8633b58c52aa1e6c3ca9144380b108aad7fc5d2b2`
+— inside the two evidence copies; V–BK green before it in that
+run). No screenshot leg was run (`--offscreen` chat/screen
+readouts only; the claim has no rendered output), so no visual
+check is claimed. The older `SELFTEST` legs were not re-run at
+0.2.54; their logs remain the earlier runs and are not claimed
+here.
+
+**Delivered package 0.2.54:** **329,260 B**, sha256
+`d42c956da98643ac666d1089606238244e2111ed917fc9b598aa16a85e5fc574`, 186
+entries, no packed `Cargo.lock`; two builds `cmp`-identical
+(`pcallmethodarg-0.2.54-build.log`, sha256
+`d5ee72590b1572a49111d4cdbff4753aac26cd75c880a6f8b3bef1eadb485b6f`,
+forwarded). `check` exit 0 (`computercraft 0.2.54 (native-mod,
+format native-1/7ec3f5b…/e59da909…, for 26.3)`) and `fits` exit 0
+(`7ec3f5b  made for`, with `HORIZON_SDK_BASE` at the pin channel
+and `--build` naming the full pin sha), forwarded in
+`pcallmethodarg-0.2.54-check-fits.log` (sha256
+`e6deef5982c4b4f94f30fcb1a63e403dbfec6d579116387ad976340bb21e60fa`;
+the first forwarded check named the unsynced `target/` path,
+`CHECK_EXIT:1`/`FITS_EXIT:2`, and was re-run on the delivered
+root package). Build coordinates for this slice: the slot queue
+was saturated at every status read (5/5 running, 7–18 waiting),
+so every compile step forwarded first (`BUILD_LOCAL` unset):
+runtime test (recut, red, green), the fmt/clippy/test ladder,
+both package builds and check/fits. Scoped-local steps followed
+only the logged forwarded failures of those exact steps in this
+slice: the pin-built launcher tool build (forwarded link failure
+`rust-lld: error: unable to find library -lxkbcommon`, exit 101,
+`launcher-tool-build-fwd.log` sha256
+`f2e7da710e628c9b069b73e5be419680cb9a808f3f955d4b9781ddbabffabda5`;
+scoped-local exit 0, `launcher-tool-build-local.log` sha256
+`e72285b97a63a0ba0ac4c88b607d694418bd5a7394dd9be49d00d4a0a4f4cd7a`
+— the game legs themselves ran on the campaign pinbuilt launcher
+at `ports/_shared/bin/launcher-pinbuilt-7ec3f5b/horizon-launcher`
+via `HORIZON_LAUNCHER_OVERRIDE`, per the 2026-12-14 pin-upgrade
+checklist, the release 0.2.109 binary predating the SDK `calls`
+asset kind); both launcher game builds (forwarded
+`LAUNCHER_BUILD_EXIT:7` — the remote launcher cache has no
+`7ec3f5b` nightly and no Minecraft 26.3 install;
+`recut-0.2.53-launcher-build-fwd.log` and
+`pcallmethodarg-0.2.54-launcher-build-fwd.log` sha256
+`9b82836ab1bbf05456edf489a328fce80b1c988f038328a41cf8dc67cc7a9cd3`;
+scoped-local `Compiling computercraft (1 of 1)`, 0.2.53 recut
+then 0.2.54, `LAUNCHER_BUILD_EXIT:0`,
+`recut-0.2.53-launcher-build.log` sha256
+`6fed7d697690b17e1e460e9501707dc5b91bf9a43833b0a455a6bb0bed03033f`,
+`pcallmethodarg-0.2.54-launcher-build.log` sha256
+`ce9c5bd6c59d9df27f1c42db197f5a050245e634deb4db79a27408a26e520393`);
+and all three e2e legs (forwarded `EXIT:1` missing GAME,
+`recut-0.2.53-e2e-fwd.log` sha256
+`e22c258372884e29473585f30ccef5892247dd9dbdcece45eb15e0f74341bb5e`,
+`pcallmethodarg-0.2.54-e2e-fwd.log` sha256
+`b16f9f789746565c43525c944790bbdb6e042708e8fa194fd395511bcdd7ca00`;
+scoped-local with the launcher env evaluated in the parent shell
+and `SELFTEST` exported in the parent shell for the
+counterfactual, run from the port directory). No flake was
+observed in any leg of this slice. `verify-sdk-package.py
+computercraft` exit 0, 1/1 (`pcallmethodarg-0.2.54-verify-package.log`,
+sha256 `5de039cd83a99e29e2833df3d27434c0bdc3638f85c134db69ecfb98009d7121`;
+its tests line reads the stale evidence `sdk-test.log` (95), the
+same reading as slices 28–54 — the fresh count is the ladder
+log's 485).
+
+### Changelog for the update (append to the 0.2.53 record)
+
+> Changes in 0.2.54 — **pcall write-back through a method-call
+> nested pcall argument, re-cut at Horizon 7ec3f5b**. A mutation
+> made through pcall now follows the caller's table through a
+> method call received by the protected function (pcall(function(x)
+> local ok2 = pcall(function(a, b) table.sort(b) end, obj:two(x))
+> end, t) with obj:two(y) returning the fresh table {9} then y
+> prints exactly true, 1, 2, 3 tab-separated from {3, 1, 2}),
+> through the return-b receiver, a helper return, insert through
+> the second parameter, both values tracked, a computed receiver,
+> a tracked third value, a tracked receiver returning self, an
+> aliased argument and a read-back inside, with partial mutations
+> persisting through an error and a suspension replaying exactly
+> once. The following is slot-precise: sorting through the fresh
+> first parameter, a fresh or equal-content second value, a
+> rebound second parameter, a fresh receiver returning self, a
+> non-last method call, a method call outside the first protected
+> slot and an error inside the method adopt nothing. The
+> chunk-level form, a status-first method result, a nil-first
+> method multi-return, a vararg method return, a method call as
+> the protected builtin's argument, a direct index pick of the
+> pcall result, the vararg identity, a computed key, a call
+> return into the field and a field on a tracked root stay
+> blocked by symbol, beside the remaining table-field parts.
+> Complete CCPL source inside the package.
+
 
 ## Next slice
 
-**Family:** **a method call as the nested protected argument — probe
-first, then mint it or keep the nested-call-arg symbol precisely for
-that shape.**
-**Gap line:** slice 54 (0.2.53) minted slice 52's call arm per
-expanded slot for a sole-slot nested call (the candidate, the
-return-`b` receiver, a helper return, a helper receiving the
-tracked second value, insert through the second parameter, both
-values tracked, a computed callee, a tracked third value, an
-aliased argument and a read-back inside, error persistence and
-suspension replay, with the wrong-parameter, fresh-second,
-equal-content, non-last, non-first-slot, status-first,
-chunk-level, nil-first, rebind, vararg and error-inside bounds
-pinned) and thereby discharged the tracked-second part of the
-nested-call-arg: pcall-argument symbol for the sole-slot call
-shapes proper. Beside it stands the method-call shape, recorded
-unenumerated at slices 52–54: the call arm matches only
-`Expr::Call`/`Expr::CallValue` at `expressions[1]`, so a tracked
-value arriving through a colon call (`obj:two(x)`) as the nested
-multi-return stays copy-local even though the method door
-publishes its per-value return tracks identically.
-**What the probe must decide:** whether the call arm can also
-accept a method call at `expressions[1]` registering each
-parameter from its expanded slot's tracks, without letting the
-receiver's own registration (the method door forwards receiver
-tracks at its own argument 0), a computed receiver, a fresh or
-equal-content return, or a status-first method result adopt —
-the precision bounds slices 45–54 set — through a method
-returning the nested multi-return, a helper receiving through a
-method, insert through the second parameter, a non-last method
-call, a computed receiver and a suspension (inside the method
-call or a comparator) replaying exactly once, with a partial
-mutation before an error still persisting; the shape minted with
-a unit test or kept blocked by its precise symbol. The
-status-first nested pcall argument, the chunk-level forms, the
+**Family:** **a method call as the protected builtin's argument —
+probe first, then mint it or keep the direct-call-arg symbol
+precisely for that shape.**
+**Gap line:** slice 55 (0.2.54) minted the method-call part of
+slice 52/54's function arm (the candidate, the return-`b`
+receiver, a helper return, a helper receiving the tracked second
+value at both doors, insert through the second parameter, both
+values tracked, a computed receiver, a tracked third value, a
+tracked receiver returning `self`, an aliased argument and a
+read-back inside, error persistence and suspension replay, with
+the wrong-parameter, fresh-second, equal-content, fresh-receiver,
+non-last, non-first-slot, status-first, chunk-level, nil-first,
+rebind, vararg and error-inside bounds pinned; oracle S26 in the
+slice-55 probe). Beside it stands the builtin-arm method shape,
+enumerated at slice 55 and left copy-local there: slice 53's
+builtin arm adopts a direct-call target only for
+`Expr::Call`/`Expr::CallValue` at the target slot, so
+`pcall(table.sort, obj:id(x))` inside the outer pcall sorts a
+copy even though the method call's single returned value arrives
+through the outer track exactly as `id(x)`'s does.
+**What the probe must decide:** whether the builtin arm can also
+adopt onto the tracks a method-call target argument arrived
+through (`arg_tracks[index + 1]`, slice 53's rule at this door),
+without letting the receiver's own registration (the method door
+forwards receiver tracks at its own argument 0, a tracked receiver
+returning `self` as the builtin's sole argument included), a
+computed receiver, a fresh or equal-content return, a multi-return
+method whose first value is fresh, or a status-first method result
+adopt — the precision bounds slices 45–55 set — through a method
+returning the tracked table first, insert and remove and move
+through a method target, a helper receiving through a method, a
+non-last method call as the builtin's argument, a computed
+receiver and a suspension (inside the method call or a comparator)
+replaying exactly once, with a partial mutation before an error
+still persisting and a refused builtin or comparator error
+adopting nothing; the shape minted with a unit test or kept
+blocked by its precise symbol. The status-first nested pcall
+argument and method result, the chunk-level forms, the
 call-index, vararg-return, tracked-root field-argument and the
 three table-field parts stay blocked beside it unless the probe
 proves a slot-precise rule for them.
 **Why it fits the tier (`deep`):** pure `runtime.rs` call and
 write-back plumbing under deterministic replay, the
-slice-45/46/47/48/49/50/51/52/53/54 pattern; no new Horizon API
+slice-45/46/47/48/49/50/51/52/53/54/55 pattern; no new Horizon API
 is needed.
 **In-game assertion:** the probe pins the exact candidate before
-minting; candidate shape — `local obj = {} function obj:two(y)
-return {9}, y end local t = {3, 1, 2} local ok =
-pcall(function(x) local ok2 = pcall(function(a, b) table.sort(b)
-end, obj:two(x)) end, t) print(ok, t[1], t[2], t[3])` printing
-exactly `true`, `1`, `2`, `3` tab-separated, with
-`SELFTEST=pcallmethodarg` inverting it (to the unsorted `3`,
-`1`, `2`) to `FAIL`/`EXIT:1` at the new phase BL, phases V–BK
-green in the same run.
+minting; candidate shape — `local obj = {} function obj:id(y)
+return y end local t = {3, 1, 2} local ok = pcall(function(x)
+local ok2 = pcall(table.sort, obj:id(x)) end, t) print(ok, t[1],
+t[2], t[3])` printing exactly `true`, `1`, `2`, `3`
+tab-separated, with `SELFTEST=pcallmethodbuiltin` inverting it
+(to the unsorted `3`, `1`, `2`) to `FAIL`/`EXIT:1` at the new
+phase BM, phases V–BL green in the same run.
 (`require`/`dofile` and the `os.run` family stay
 `blocked(fs-loadfile)`; slice 41/42's
 `blocked(libvalues: alias-mutation)` stays recorded open, with
@@ -8347,7 +8720,34 @@ slice 33's coroutine blocks, slice 32's
 
 ## Verification (evidence in `../_shared/evidence/computercraft/`)
 
-**Current — 0.2.53, 327,258 B, sha256 `0b9ca696e20c70dae346fe0acba8de3fb6deb7ff81594d9e3c70a6a1c6dc34e6`, 186 entries, at the pin
+**Current — 0.2.54, 329,260 B, sha256 `d42c956da98643ac666d1089606238244e2111ed917fc9b598aa16a85e5fc574`, 186 entries, at the pin
+`7ec3f5b46c2cd06bff377e8080bffef3e7edff19` / mixins `e59da909…`.** Slice-55 logs are in
+`../_shared/evidence/computercraft/repin-7ec3f5b/`: `pcallmethodarg-probe-0.2.54.md` (the
+per-shape probe with the oracle values; `pcallmethodarg-oracle-0.2.54.lua`/`.log`
+beside it, exit 0),
+`recut-0.2.53-test.log` (the recut runtime run at the new pin, **483 passed**, forwarded),
+`recut-0.2.53-build.log` (the recut package build, 327,312 B `1ed1c6b0…`),
+`recut-0.2.53-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.53` at `7ec3f5b`; the forwarded launcher attempt's exit 7 is in `recut-0.2.53-launcher-build-fwd.log`, and the forwarded e2e step's logged failure is in `recut-0.2.53-e2e-fwd.log`),
+`recut-0.2.53-e2e-default.log` (phases A–BK, G on the recut bytes, PASS + `EXIT:0`; phase BK printing exactly `true`, `1`, `2`, `3` tab-separated),
+`red-0.2.54-pcallmethodarg.log` (the runtime red run, `483 passed; 2 failed`, `TEST_EXIT:101`),
+`pcallmethodarg-0.2.54-green1.log` (the green run, **485 passed**),
+`pcallmethodarg-0.2.54-ladder.log` (fmt --check 0, clippy `-D warnings` 0 and **485 passed**, all first try, forwarded),
+`pcallmethodarg-0.2.54-build.log` (two lock-free builds `cmp`-identical),
+`pcallmethodarg-0.2.54-check-fits.log` (`check` 0 and `fits` 0, `--build` naming the full pin sha),
+`pcallmethodarg-0.2.54-launcher-build.log`
+(`Compiling computercraft (1 of 1)`, `0.2.54`; the forwarded launcher attempt's exit 7 is in `pcallmethodarg-0.2.54-launcher-build-fwd.log`, the forwarded launcher-tool build's link failure is in `launcher-tool-build-fwd.log` and its scoped-local success in `launcher-tool-build-local.log`, and the forwarded e2e step's logged failure is in `pcallmethodarg-0.2.54-e2e-fwd.log`),
+`pcallmethodarg-0.2.54-verify-package.log` (the fresh verify run, exit 0; its tests line reads the stale evidence `sdk-test.log` (95), the same reading as slices 28–54 — the fresh count is the ladder log's 485),
+and `e2e-default.log` (phases A–BL, G;
+phase BL printing exactly `true`, `1`, `2`, `3` tab-separated (the method-argument candidate), `true` then sorted for the receiver and helper-return sorts, `true`, `4`, `3`, `1`, `2`, `9` for the insert, `false`, `1`, `2`, `3` for the sort before the error, `true`, `3`, `1`, `2` for the wrong-parameter, fresh-second and equal-content-second sorts, `nil`, phases
+V/W/X/Y/Z/AA/AB/AC/AD/AE/AF/AG/AH/AI/AJ/AK/AL/AM/AN/AO/AP/AQ/AR/AS/AT/AU/AV/AW/AX/AY/AZ/BA/BB/BC/BD/BE/BF/BG/BH/BI/BJ/BK green earlier in the same run) /
+`e2e-selftest-pcallmethodarg.log` (`FAIL` + `EXIT:1` at phase BL, expected
+the unsorted `true`, `3`, `1`, `2`, got `true`, `1`, `2`, `3`) — the same selftest log is copied
+to `../_shared/evidence/computercraft/` (whose `e2e-default.log` copy is the same run);
+`check-e2e-logs.py computercraft --strict` counts both copies. The older `SELFTEST` legs were
+not re-run at 0.2.54; their logs remain the earlier runs and are not claimed here.
+
+**Previous — 0.2.53, 327,258 B, sha256 `0b9ca696e20c70dae346fe0acba8de3fb6deb7ff81594d9e3c70a6a1c6dc34e6`, 186 entries, at the pin
 `11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` / mixins `e59da909…`.** Slice-54 logs are in
 `../_shared/evidence/computercraft/repin-11cd443/`: `pcallnestedsecond-probe-0.2.53.md` (the
 per-shape probe with the oracle values; `pcallnestedsecond-oracle-0.2.53.lua`/`.log`
