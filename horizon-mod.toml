@@ -378,8 +378,31 @@ name = "CC: Tweaked"
 # vararg identity, a computed key, a call return into the field, a
 # field on a tracked root and a method-call target stay copy-local,
 # blocked by symbol, beside the remaining table-field parts.
+# 0.2.53 registers a tracked second (or later) value of a nested
+# multi-return in the protected function's own parameter, probe
+# first: when the nested call is the sole protected argument
+# expression, each parameter registers from the tracks its own
+# expanded value arrived through (arg_tracks[j] at parameter
+# j - 1) -- `pcall(function(x) local ok2 = pcall(function(a, b)
+# table.sort(b) end, two(x)) end, t)` with two(y) returning
+# {9}, y prints exactly true, 1, 2, 3 tab-separated -- through a
+# helper returning the nested call, a helper receiving the
+# tracked second value, insert through the second parameter,
+# both values tracked, a computed callee, a tracked third value,
+# an aliased argument and a read-back inside, with a partial
+# mutation persisting through an error and a suspension
+# replaying exactly once; sorting through the fresh first
+# parameter, a fresh or equal-content second value, a non-last
+# nested call, a nested call outside the first protected slot, a
+# rebound second parameter or helper and an error inside the
+# nested call adopt nothing. The status-first nested pcall
+# argument, the chunk-level form, a nil-first multi-return, a
+# direct index pick of the pcall result, the vararg identity, a
+# computed key, a call return into the field, a field on a
+# tracked root and a method-call target stay copy-local, blocked
+# by symbol, beside the remaining table-field parts.
 # The registry entry, the file name and the release must agree.
-version = "0.2.52"
+version = "0.2.53"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -790,7 +813,25 @@ tracked second value of a nested multi-return, a direct index pick
 of the pcall result, the vararg identity, a computed key, a call
 return into the field, a field on a tracked root and a method-call
 target stay copy-local, blocked by symbol, beside the remaining
-table-field parts. Complete CCPL source inside the package."""
+table-field parts. At 0.2.53 a tracked second (or later) value of
+a nested multi-return also registers the protected function's
+second (or later) parameter -- `pcall(function(x) local ok2 =
+pcall(function(a, b) table.sort(b) end, two(x)) end, t)` with
+two(y) returning {9}, y prints exactly true, 1, 2, 3
+tab-separated -- through a helper returning the nested call, a
+helper receiving the tracked second value, insert through the
+second parameter, both values tracked, a computed callee and a
+tracked third value, with a partial mutation persisting through
+an error and a suspension replaying exactly once; sorting
+through the fresh first parameter, a fresh or equal-content
+second value, a non-last nested call, a rebound second parameter
+and an error inside the nested call adopt nothing. The
+chunk-level form, a status-first nested pcall argument, a
+nil-first multi-return, a direct index pick of the pcall result,
+the vararg identity, a computed key, a call return into the
+field, a field on a tracked root and a method-call target stay
+copy-local, blocked by symbol, beside the remaining table-field
+parts. Complete CCPL source inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as
 # LICENSE; LICENSE-NOTICE.md records where every notice was read. Copyleft-style, rank 1:
