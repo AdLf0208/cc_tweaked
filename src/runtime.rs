@@ -9639,6 +9639,9 @@ impl Machine<'_> {
     /// protected function's first parameter in the tracks the
     /// nested call's first value itself arrived through and shifts
     /// its return tracks verbatim, likewise with no adoption arm.
+    /// Slice 53: the builtin arm adopts its mutated copy onto the
+    /// tracks a direct-call target argument itself arrived through
+    /// (`arg_tracks[index + 1]`), slice 49's rule at this door.
     fn pcall_writeback(
         &mut self,
         arguments: &[Value],
@@ -9660,7 +9663,25 @@ impl Machine<'_> {
                     {
                         // Slice 47: a plain name, or a field of one
                         // (pcall(table.insert, box.v) and kin).
-                        self.writeback_table_arg(target, value)?;
+                        self.writeback_table_arg(target, value.clone())?;
+                        // Slice 53: a direct call target
+                        // (`pcall(table.sort, id(x))`) has no slot
+                        // to write, so the mutated copy is adopted
+                        // onto the tracks the argument value itself
+                        // arrived through — `arg_tracks[index + 1]`,
+                        // the pcall-slot twin of the builtin's own
+                        // write-back index. Empty tracks (fresh,
+                        // equal-content, rebound, vararg, status-
+                        // first or chunk-level values) adopt nothing.
+                        if matches!(target, Expr::Call { .. } | Expr::CallValue { .. })
+                            && matches!(arguments.get(index + 1), Some(Value::Table(_)))
+                        {
+                            let value_tracks =
+                                arg_tracks.get(index + 1).cloned().unwrap_or_default();
+                            for track in value_tracks {
+                                self.sync_track_snapshot(track, &value);
+                            }
+                        }
                     }
                     let mut out = vec![Value::Bool(true)];
                     out.extend(answered);
@@ -16726,10 +16747,12 @@ mod tests {
             ["true\t3\t1\t2"]
         );
         // table.sort(id(x)) is minted at slice 49 (see
-        // pcall_table_writeback_direct_call_arg); the direct call as
-        // the protected builtin's own argument stays copy-local
-        // (blocked(pcall-table-writeback: call-return-alias:
-        // direct-call-arg: pcall-argument)).
+        // pcall_table_writeback_direct_call_arg), and the direct
+        // call as the protected builtin's own argument is minted
+        // at slice 53 for tracked call targets (see
+        // pcall_table_writeback_direct_call_arg_pcall_argument);
+        // at chunk level no track is live, so this form stays
+        // copy-local under the same standing symbol.
         assert_eq!(
             out(
                 "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(table.sort, id(t)) print(ok, t[1], t[2], t[3])"
@@ -18027,6 +18050,270 @@ mod tests {
             "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) local e, c = os.pullEvent('modem_message') return z end, id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])",
             "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, id(x)) local e, c = os.pullEvent('modem_message') table.sort(y) end, t) print(ok, t[1], t[2], t[3])",
             "local function id(y) return y end local seen = false local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, id(x)) table.sort(y, function(a, b) if not seen then seen = true local e, c = os.pullEvent('modem_message') end return a < b end) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            let (outcome, lines) = events_run(program, &[]);
+            assert_eq!(
+                outcome,
+                Outcome::Awaiting {
+                    filter: Some("modem_message".to_owned()),
+                    cursor: 0,
+                    timer: None,
+                },
+                "program: {program}"
+            );
+            assert!(
+                lines.is_empty(),
+                "a suspended pass prints nothing: {lines:?}"
+            );
+            let (outcome, lines) = events_run(program, &events);
+            assert_eq!(outcome, Outcome::Done, "program: {program}");
+            assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_direct_call_arg_pcall_argument() {
+        // Slice 53: the pinned candidate — a direct call as the
+        // protected builtin's own argument adopts the builtin's
+        // mutated copy onto the tracks the call's first value
+        // arrived through (slice 49's rule at arg_tracks[index + 1]).
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, id(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A double nest into the builtin composes per level.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, id(id(x))) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A helper returning the nested call, and a helper receiving
+        // the tracked value and making the direct call itself.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function h(y) return id(y) end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, h(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function s(u) return pcall(table.sort, id(u)) end local t = {3, 1, 2} local ok = pcall(function(x) s(x) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The stored-builtin, field-builtin and computed-builtin
+        // callees, and a computed callee for the direct call.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local f = table.sort local ok = pcall(function(x) pcall(f, id(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local lib = {sort = table.sort} local ok = pcall(function(x) pcall(lib.sort, id(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall((table.sort), id(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, (id)(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert and remove through a helper return at index 0.
+        assert_eq!(
+            out(
+                "local function h(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.insert, h(x), 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        assert_eq!(
+            out(
+                "local function h(y) return y end local t = {3, 1, 2} local r local ok = pcall(function(x) local ok2, v = pcall(table.remove, h(x)) r = v end, t) print(ok, r, #t, t[1], t[2])"
+            ),
+            ["true\t2\t2\t3\t1"]
+        );
+        // table.move: the destination direct call sits at builtin
+        // index 4, the source-only form at index 0; both adopt onto
+        // arg_tracks[index + 1], never a hard-coded slot.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.move, id(x), 1, 1, 2, id(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t3\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.move, id(x), 1, 1, 2) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t3\t2"]
+        );
+        // Multi-return expansion in the last slot: the builtin's
+        // target is the first expanded value (the comparator rides
+        // second), and a wrapper taking the second return of a
+        // fresh-first multi-return publishes x's tracks as the
+        // direct call's own first return.
+        assert_eq!(
+            out(
+                "local function two(a, b) return a, b end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, two(x, function(a, b) return a < b end)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function tf(y) return {3, 1, 2}, y end local function second(a, b) return b end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, second(tf(x))) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // An aliased argument forwards through the direct call, and
+        // the read-back inside sees the adopted snapshot.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local a = x pcall(table.sort, id(a)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, id(x)) print(x[1], t[1]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["1\t1", "true\t1\t2\t3"]
+        );
+        // Mutations completed before a later error persist: the sync
+        // lands on the outer track during the inner pcall.
+        assert_eq!(
+            out(
+                r#"local function id(y) return y end local t = {3, 1, 2} local ok, e = pcall(function(x) pcall(table.sort, id(x)) error("after") end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                r#"local function id(y) return y end local t = {3, 1, 2} local ok, e = pcall(function(x) pcall(table.insert, id(x), 9) error("after") end, t) print(ok, e, #t, t[4])"#
+            ),
+            ["false\tafter\t4\t9"]
+        );
+        // Precision bounds: a truncation-first-fresh pick (non-last
+        // into insert, last into sort) arrives trackless.
+        assert_eq!(
+            out(
+                "local function two(a, b) return b, a end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.insert, two(x, {9}), 99) end, t) print(ok, #t, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function tf(y) return {3, 1, 2}, y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, tf(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // Precision bounds: equal-content, fresh-copy, rebound-helper
+        // and rebound-parameter returns adopt nothing.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, id({3, 1, 2})) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function copy(y) return {y[1], y[2], y[3]} end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, copy(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function copy(y) return {y[1], y[2], y[3]} end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, id(copy(x))) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function idr(y) y = {9, 8, 7} return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, idr(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) x = {3, 1, 2} pcall(table.sort, id(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A comparator error and a refused comparator adopt nothing
+        // (the atomic clone answers no mutated copy).
+        assert_eq!(
+            out(
+                r#"local function id(y) return y end local t = {3, 2, 1} local ok = pcall(function(x) pcall(table.sort, id(x), function(a, b) error("cmp") end) end, t) print(ok, t[1], t[2], t[3])"#
+            ),
+            ["true\t3\t2\t1"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, id(x), 42) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // An error inside the direct call itself adopts nothing.
+        assert_eq!(
+            out(
+                r#"local function boom(y) error("boom") end local t = {3, 1, 2} local ok, e = pcall(function(x) pcall(table.sort, boom(x)) end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tboom\t3\t1\t2"]
+        );
+        // Copy-local bounds that stand: the chunk-level form (no
+        // live track), a status-first nested pcall argument, and a
+        // vararg identity (blocked(pcall-table-writeback:
+        // call-return-alias: vararg-return)).
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(table.sort, id(t)) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function tf(y) return {3, 1, 2}, y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, pcall(function(a, b) return b end, tf(x))) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function idv(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, idv(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // Wrong-index guard: the direct call is insert's value, not
+        // its target; the destination plain name takes the mutation
+        // and the value's table is untouched.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local dest = {7} local ok2 = pcall(table.insert, dest, id(x)) print(ok2, dest[1], dest[2] == x) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t7\ttrue", "true\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_direct_call_arg_pcall_argument_suspension_replays() {
+        // Slice 53: a suspension inside the direct call and inside
+        // the sort comparator each replay the whole evaluation and
+        // adopt exactly once.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        for program in [
+            "local function ids(y) local e, c = os.pullEvent('modem_message') return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, ids(x)) end, t) print(ok, t[1], t[2], t[3])",
+            "local seen = false local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, id(x), function(a, b) if not seen then seen = true local e, c = os.pullEvent('modem_message') end return a < b end) end, t) print(ok, t[1], t[2], t[3])",
         ] {
             let (outcome, lines) = events_run(program, &[]);
             assert_eq!(

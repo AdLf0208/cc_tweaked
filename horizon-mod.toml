@@ -359,8 +359,27 @@ name = "CC: Tweaked"
 # and a field on a tracked root stay copy-local, blocked by
 # symbol, beside the direct-call builtin argument and the other
 # table-field parts.
+# 0.2.52 carries that write-back through a direct call as the
+# protected builtin's own argument, probe first: the pcall builtin
+# arm adopts its mutated copy onto the tracks the target argument
+# itself arrived through (arg_tracks[index + 1], slice 49's rule)
+# -- `pcall(function(x) pcall(table.sort, id(x)) end, t)` prints
+# exactly 1, 2, 3 tab-separated from {3, 1, 2} -- through a double
+# nest, a helper return into insert, remove and move (source and
+# destination indices), multi-return expansion, a stored, field or
+# computed builtin and a computed callee, with partial mutations
+# persisting through an error and a suspension replaying exactly
+# once; a truncation-first-fresh pick, an equal-content or
+# fresh-copy return and a parameter-rebinding helper or protected
+# function adopt nothing, and a refused builtin or comparator
+# error adopts nothing. The chunk-level form, a status-first
+# nested pcall argument, a tracked second value of a nested
+# multi-return, a direct index pick of the pcall result, the
+# vararg identity, a computed key, a call return into the field, a
+# field on a tracked root and a method-call target stay copy-local,
+# blocked by symbol, beside the remaining table-field parts.
 # The registry entry, the file name and the release must agree.
-version = "0.2.51"
+version = "0.2.52"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -755,7 +774,23 @@ chunk-level form, a direct index pick of the pcall result, the
 vararg identity, a computed key, a call return into the field and
 a field on a tracked root stay copy-local, blocked by symbol,
 beside the direct-call builtin argument and the other table-field
-parts. Complete CCPL source inside the package."""
+parts. At 0.2.52 the write-back also follows a direct call as the
+protected builtin's own argument -- `pcall(function(x)
+pcall(table.sort, id(x)) end, t)` prints exactly 1, 2, 3
+tab-separated from {3, 1, 2} -- through a double nest, a helper
+return into insert, remove and move at source and destination
+indices, multi-return expansion, a stored, field or computed
+builtin and a computed callee, with partial mutations persisting
+through an error and a suspension replaying exactly once; a
+truncation-first-fresh pick, an equal-content or fresh-copy return
+and a parameter-rebinding helper or protected function adopt
+nothing, and a refused builtin or comparator error adopts nothing.
+The chunk-level form, a status-first nested pcall argument, a
+tracked second value of a nested multi-return, a direct index pick
+of the pcall result, the vararg identity, a computed key, a call
+return into the field, a field on a tracked root and a method-call
+target stay copy-local, blocked by symbol, beside the remaining
+table-field parts. Complete CCPL source inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as
 # LICENSE; LICENSE-NOTICE.md records where every notice was read. Copyleft-style, rank 1:
