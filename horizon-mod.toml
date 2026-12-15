@@ -421,8 +421,28 @@ name = "CC: Tweaked"
 # pcall result, the vararg identity, a computed key, a call return
 # into the field and a field on a tracked root stay copy-local,
 # blocked by symbol, beside the remaining table-field parts.
+# 0.2.55 is a method call as the protected builtin's argument,
+# probe first: `pcall(function(x) pcall(table.sort, obj:id(x)) end,
+# t)` with obj:id(y) returning y prints exactly true, 1, 2, 3
+# tab-separated from {3, 1, 2} -- through a double nest, a helper
+# returning the method call, a helper receiving the tracked value,
+# insert and remove and move through a method target, a stored or
+# field builtin callee, a computed receiver, a tracked third
+# value in a multi-return method, a tracked receiver returning
+# self, an aliased argument and a read-back inside, with partial
+# mutations persisting through an error and a suspension replaying
+# exactly once; a fresh or equal-content method return, a
+# fresh-copy return, a rebound method or protected parameter, a
+# fresh receiver returning self, a truncation-first-fresh pick, a
+# non-last method target, a refused builtin or comparator error
+# and an error inside the method adopt nothing. The chunk-level
+# form, a status-first method result, a nil-first method
+# multi-return, a vararg method return, a direct index pick of
+# the pcall result, a computed key, a call return into the field
+# and a field on a tracked root stay copy-local, blocked by
+# symbol, beside the remaining table-field parts.
 # The registry entry, the file name and the release must agree.
-version = "0.2.54"
+version = "0.2.55"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a
@@ -873,7 +893,29 @@ a method call as the protected builtin's argument, a direct index
 pick of the pcall result, the vararg identity, a computed key, a
 call return into the field and a field on a tracked root stay
 copy-local, blocked by symbol, beside the remaining table-field
-parts. Complete CCPL source inside the package."""
+parts. At 0.2.55 a method call as the protected builtin's own
+argument also adopts the builtin's mutated copy onto the tracks
+the method call's returned value itself arrived through --
+`pcall(function(x) pcall(table.sort, obj:id(x)) end, t)` with
+obj:id(y) returning y prints exactly true, 1, 2, 3 tab-separated
+from {3, 1, 2} -- through a double nest, a helper returning the
+method call, a helper receiving the tracked value, insert and
+remove and move through a method target, a stored or field
+builtin callee, a computed receiver, a multi-return method with
+a tracked first value, a tracked receiver returning self, an
+aliased argument and a read-back inside, with partial mutations
+persisting through an error and a suspension replaying exactly
+once; a fresh or equal-content method return, a fresh-copy
+return, a rebound method or protected parameter, a fresh
+receiver returning self, a truncation-first-fresh pick, a
+non-last method target, a refused builtin or comparator error
+and an error inside the method adopt nothing. The chunk-level
+form, a status-first method result, a nil-first method
+multi-return, a vararg method return, a direct index pick of
+the pcall result, a computed key, a call return into the field
+and a field on a tracked root stay copy-local, blocked by
+symbol, beside the remaining table-field parts. Complete CCPL
+source inside the package."""
 authors = ["Daniel Ratcliffe", "Aaron Mills", "SquidDev", "AdLf0208"]
 # The upstream licence, read in full from the jar's manifest URL and carried verbatim as
 # LICENSE; LICENSE-NOTICE.md records where every notice was read. Copyleft-style, rank 1:

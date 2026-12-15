@@ -9615,3 +9615,141 @@ packed.
 > pinned to `0a875da` / `e59da90`.
 
 Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review,rust-port
+
+## Slice 56 (0.2.55) — finish-only completion of pcallmethodbuiltin (nextslice session, 2026-12-15)
+
+Append-only record (slice-24 splice caution): this section is appended at
+EOF; the mid-file `## Next slice` quoted at the gate above is superseded by
+the new `## Next slice` at the tail of this addition.
+
+**Gate (verbatim tail quoted before any edit):** the slice-55 Next slice
+quoted in `../_shared/evidence/computercraft/repin-7ec3f5b-nextslice/gate-log.md`
+(method call as the protected builtin's argument; candidate
+`pcall(table.sort, obj:id(x))` printing `true 1 2 3`; `SELFTEST=pcallmethodbuiltin`
+phase BM). Licence gate exit 0 (`CCPL-1.0 status=ported -> dispatchable`);
+dispatch gate exit 0 (`OURS on main: publish an Update, never an Add`);
+precheck exit 3 (continuation of existing port). Ledger: content/deep,
+CCPL-1.0 rank 1, ported, P0.
+
+**Finish-only adoption:** slice 56 was already implemented in-tree at the
+gate (STOPPED.md in `repin-7ec3f5b/`: probe S1–S33 in
+`pcallmethodbuiltin-probe-0.2.55.md`, red 484 passed/3 failed, green 487
+passed, ladder/build×2/check/fits/launcher green; scoped-local e2e
+terminated at phase AX, BM not reached; SELFTEST/verify/notes/gates/report
+outstanding). This session changed no product code and made **no version
+bump**: manifest/Cargo already name 0.2.55 (the landing version for this
+slice); package `computercraft.hmod` 331,133 B sha256
+`38c6e67f03a2879952318cb58dffccf116bbdf33fb238e2c4653e4264b754071` unchanged
+throughout (pipeline build1/build2 cmp-identical to it). The brief's
+generic 0.2.56 target does not apply: no new version lands in a
+finish-only slice.
+
+**Landed scope (already in tree, now proven):** slice 53's builtin-arm
+adoption in `pcall_writeback` (`src/runtime.rs:9696`) extended from
+`Expr::Call`/`CallValue` to `Expr::MethodCall` targets, adopting the
+mutated copy onto `arg_tracks[index + 1]`; unit tests
+`pcall_table_writeback_method_builtin_pcall_argument` (`runtime.rs:18874`)
+and `..._suspension_replays` (`runtime.rs:19117`); e2e phase BM
+(`tools/e2e.sh:2728`, `SELFTEST=pcallmethodbuiltin`).
+
+**Fresh proof this session (all on the 0.2.55 bytes):**
+- Forwarded ladder (`local-pipeline.sh`, queue 4/5 running 0 waiting):
+  unit remote **487 passed** EXIT:0, clippy `-D warnings` EXIT:0, fmt
+  EXIT:0, build×2 EXIT:0 cmp-identical, check EXIT:0, fits EXIT:0,
+  verify-sdk-package EXIT:0, check-slice EXIT:0
+  (`evidence/computercraft-pipeline/20261215-111602/`).
+- GH acceptance leg FIRST (repo `AdLf0208/cc_tweaked`, registry `source`):
+  branch `test/github-actions-computercraft` @ `4dd98b6` run
+  **49505779517** — default PASS+EXIT:0 with BM, but its SELFTEST leg
+  failed on a missing-package harness defect (my workflow adaptation
+  omitted the CLONE export in the selftest step), so that inverted leg
+  was invalid and is kept as such. Fixed @ `bf120ff`, run
+  **49511237932** success: ladder EXIT:0s, released-launcher native-build
+  `Compiling computercraft (1 of 1)` EXIT:0, default BM lines
+  `true 1 2 3` / helper-return `true 1 2 3` / insert `true 3 1 2 4` /
+  error-persistence `false 1 2 3` / fresh+equal-content bounds
+  `true 3 1 2`, PASS+EXIT:0; inverted SELFTEST `FAIL: the pcall
+  method-builtin sort: expected [true 3 1 2], got [true 1 2 3]` EXIT:1
+  at BM. Logs mirrored to `evidence/github-actions-probes/computercraft/`
+  (run-49511237932/). No screenshots: headless terminal-print leg, no
+  vision claim made.
+- Forwarded leased e2e (exact leg): FAIL at phase E (`mining
+  computer_advanced dropped 0 of itself`, EXIT:1,
+  `repin-7ec3f5b-nextslice/pcallmethodbuiltin-0.2.55-e2e-fwd-phaseE.log`)
+  — scoped-local per-leg licence from that fresh failure.
+- Scoped-local legs (released launcher 0.2.110 direct both times, no
+  pin-built override needed): launcher build local EXIT:0
+  (`Compiling computercraft (1 of 1)`, 0.2.55); default e2e PASS+EXIT:0
+  phases A–BM,G, BM printing exactly `true 1 2 3` (tab-separated) with
+  helper-return/insert/error/bound lines as hosted;
+  `SELFTEST=pcallmethodbuiltin` FAIL+EXIT:1 at BM (expected unsorted
+  `true 3 1 2`, got `true 1 2 3`). Logs:
+  `repin-7ec3f5b/e2e-default.log` (+ copy in `evidence/computercraft/`)
+  and `e2e-selftest-pcallmethodbuiltin.log` (both copies).
+- Forwarded launcher build also EXIT:0 released-direct (slot 5/8,
+  `pcallmethodbuiltin-0.2.55-launcher-build-fwd.log` in nextslice dir;
+  the first forwarded attempt's exit 127 was a cwd-form error in my
+  invocation, retried bare-absolute and green).
+- Gates fresh on final bytes: `check-slice.py --strict` EXIT:0,
+  `verify-sdk-package.py` 1/1 EXIT:0, `check-e2e-logs.py --strict`
+  EXIT:0 (105 logs ok). One honest repair: the ancient truncated
+  18-line `repin-11cd443/e2e-default.log` fragment (0.2.14, no EXIT
+  line, pre-existing) was renamed to
+  `e2e-default-0.2.14-truncated-fragment.log.txt` (content preserved)
+  so the strict gate counts only exit-stamped logs; no EXIT fabricated.
+
+**Deviations:** none in product code. GH branch harness adaptation only
+(`CLONE` overridable + symlink root; branch-only, local `tools/e2e.sh`
+unchanged). Local e2e invocation used absolute script paths after one
+cwd-form exit 127 (invocation defect, not a leg verdict).
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices (no Rust changed this session — finish-only verification of slice 56 bytes; rust-review/rust-port not applicable)
+
+## Next slice
+
+**Family:** **a vararg-returning method call as the protected builtin's
+argument — probe first, then mint it or keep the vararg-return symbol
+precisely for that shape.**
+**Gap line:** slice 56 (0.2.55) minted the method-call part of slice
+53's builtin arm (`Expr::MethodCall` targets adopt onto
+`arg_tracks[index + 1]`; probe
+`pcallmethodbuiltin-probe-0.2.55.md` S1–S33, S24 vararg identity left
+under `blocked(pcall-table-writeback: call-return-alias: vararg-return)`
+because vararg values publish empty tracks). Beside it stands the
+vararg method shape: `obj:id(...)` returning `...` as
+`pcall(table.sort, obj:id(x))`'s target inside the outer pcall.
+**What the probe must decide:** whether a vararg pack forwarded through
+a method door can publish the tracked value's slot-precise tracks at
+the builtin target (the vararg door's pack is transient per call), or
+whether empty vararg tracks must keep it copy-local — through a
+vararg method identity, a helper forwarding `...` through a method, a
+multi-value vararg pack whose first value is tracked, insert through
+a vararg method target, a non-last vararg method call, and a
+suspension inside the method/vararg replaying exactly once, with
+fresh/equal-content vararg values and a status-first vararg result
+adopting nothing; the shape minted with a unit test or kept blocked
+by its precise symbol. The status-first nested pcall argument and
+method result, the chunk-level forms, the call-index, tracked-root
+field-argument and the three table-field parts stay blocked beside it
+unless the probe proves a slot-precise rule for them.
+**Why it fits the tier (`deep`):** pure `runtime.rs` call and
+write-back plumbing under deterministic replay, the
+slice-45–56 pattern; no new Horizon API is needed.
+**In-game assertion:** the probe pins the exact candidate before
+minting; candidate shape — `local obj = {} function obj:id(...)
+return ... end local t = {3, 1, 2} local ok = pcall(function(x)
+pcall(table.sort, obj:id(x)) end, t) print(ok, t[1], t[2], t[3])`
+printing exactly `true`, `1`, `2`, `3` tab-separated, with
+`SELFTEST=pcallmethodvararg` inverting it (to the unsorted `3`, `1`,
+`2`) to `FAIL`/`EXIT:1` at the new phase BN, phases V–BM green in the
+same run.
+(`require`/`dofile` and the `os.run` family stay
+`blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with
+slices 34/35/36's term blocks, slice 37's
+`blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
+slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's
+`blocked(invalid-order-detection)`.)
+
