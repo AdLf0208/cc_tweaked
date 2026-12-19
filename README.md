@@ -14,8 +14,8 @@ One flat `.hmod` (mod API `0.2`), built by the launcher against Horizon
 of PR #788.
 
 The slice list below is the slice-9 snapshot of this file; `notes.md` carries
-every later slice (the current one is slice 80, a root forwarded through a call
-in the return slot) and is the authoritative record of
+every later slice (the current one is slice 81, a call result as another call's
+argument) and is the authoritative record of
 what is implemented and what is still a gap.
 
 ## What this slice implements
