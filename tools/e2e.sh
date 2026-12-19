@@ -248,6 +248,40 @@
 #                        t[3])` must print the unsorted 3<TAB>1<TAB>2
 #                        after true, so the run reaches phase BL
 #                        and fails there
+#   SELFTEST=pcallcallindex (0.2.59) the call-index candidate
+#                        inverted: `local function wrap(y) return
+#                        {y} end local t = {3, 1, 2} local ok =
+#                        pcall(function(x) pcall(table.sort,
+#                        wrap(x)[1]) end, t) print(ok, t[1], t[2],
+#                        t[3])` must print the unsorted 3<TAB>1<TAB>2
+#                        after true, so the run reaches phase BR
+#                        and fails there
+#   SELFTEST=pcallpicklocals (0.2.58) the vararg pick candidate
+#                        inverted: `local obj = {} function
+#                        obj:pick(...) local a, b = ... return b
+#                        end local t = {3, 1, 2} local ok =
+#                        pcall(function(x) pcall(table.sort,
+#                        obj:pick(9, x)) end, t) print(ok, t[1],
+#                        t[2], t[3])` must print the unsorted
+#                        3<TAB>1<TAB>2 after true, so the run
+#                        reaches phase BQ and fails there
+#   SELFTEST=pcallvarargdirect (0.2.57) the plain vararg direct
+#                        candidate inverted: `local function
+#                        idv(...) return ... end local t = {3, 1, 2}
+#                        local ok = pcall(function(x)
+#                        pcall(table.sort, idv(x)) end, t)
+#                        print(ok, t[1], t[2], t[3])` must print
+#                        the unsorted 3<TAB>1<TAB>2 after true, so
+#                        the run reaches phase BO and fails there
+#   SELFTEST=pcallmethodvararg (0.2.56) the vararg-method-builtin
+#                        candidate inverted: `local obj = {}
+#                        function obj:id(...) return ... end
+#                        local t = {3, 1, 2} local ok =
+#                        pcall(function(x) pcall(table.sort,
+#                        obj:id(x)) end, t) print(ok, t[1], t[2],
+#                        t[3])` must print the unsorted 3<TAB>1<TAB>2
+#                        after true, so the run reaches phase BN
+#                        and fails there
 #   SELFTEST=pcallmethodbuiltin (0.2.55) the method-builtin
 #                        candidate inverted: `local obj = {}
 #                        function obj:id(y) return y end
@@ -256,6 +290,129 @@
 #                        obj:id(x)) end, t) print(ok, t[1], t[2],
 #                        t[3])` must print the unsorted 3<TAB>1<TAB>2
 #                        after true, so the run reaches phase BM
+#                        and fails there
+#   SELFTEST=pcallhelperfield (0.2.63) the helper-return-field
+#                        candidate inverted: `local function get(b)
+#                        return b.v end local t = {3, 1, 2} local ok =
+#                        pcall(function(x) local box = {v = x}
+#                        local y = get(box) table.sort(y) end, t)
+#                        print(ok, t[1], t[2], t[3])` must print the
+#                        unsorted 3<TAB>1<TAB>2 after true, so the run
+#                        reaches phase BV and fails there
+
+#   SELFTEST=pcallwholefield (0.2.64) the whole-root-return
+#                        candidate inverted: `local function whole(b)
+#                        return b end local t = {3, 1, 2} local ok =
+#                        pcall(function(x) local box = {v = x}
+#                        local y = whole(box) table.sort(y.v) end, t)
+#                        print(ok, t[1], t[2], t[3])` must print the
+#                        unsorted 3<TAB>1<TAB>2 after true, so the run
+#                        reaches phase BW and fails there
+#   SELFTEST=pcallchainreturn (0.2.65) the chain-return-field
+#                        candidate inverted: `local function whole(b)
+#                        return b end local function outer(b)
+#                        return whole(b) end local t = {3, 1, 2}
+#                        local ok = pcall(function(x) local box =
+#                        {v = x} local y = outer(box) table.sort(y.v)
+#                        end, t) print(ok, t[1], t[2], t[3])` must print
+#                        the unsorted 3<TAB>1<TAB>2 after true, so the
+#                        run reaches phase BX and fails there
+#   SELFTEST=pcallcomputedkey (0.2.66) the computed-inner-key
+#                        candidate inverted: `local function whole(b)
+#                        return b end local t = {3, 1, 2} local ok =
+#                        pcall(function(x) local box = {v = x}
+#                        local y = whole(box) local k = "v"
+#                        table.sort(y[k]) end, t) print(ok, t[1], t[2],
+#                        t[3])` must print the unsorted 3<TAB>1<TAB>2
+#                        after true, so the run reaches phase BY and
+#                        fails there
+#   SELFTEST=pcallmethodfield (0.2.67) the method-return-field
+#                        candidate inverted: `local t = {3, 1, 2}
+#                        local ok = pcall(function(x) local o = {v = x}
+#                        o.get = function(self) return self.v end
+#                        pcall(table.sort, o:get()) end, t)
+#                        print(ok, t[1], t[2], t[3])` must print the
+#                        unsorted 3<TAB>1<TAB>2 after true, so the run
+#                        reaches phase BZ and fails there
+#   SELFTEST=pcallmethodargfield (0.2.68) the method-argument-field
+#                        candidate inverted: `local t = {3, 1, 2}
+#                        local ok = pcall(function(x) local box = {v = x}
+#                        local o = {} o.pass = function(self, b)
+#                        return b.v end pcall(table.sort, o:pass(box))
+#                        end, t) print(ok, t[1], t[2], t[3])` must print
+#                        the unsorted 3<TAB>1<TAB>2 after true, so the
+#                        run reaches phase CA and fails there
+#   SELFTEST=pcallmethodargcomputed (0.2.69) the method-argument-field
+#                        candidate with a computed key inverted:
+#                        `local t = {3, 1, 2} local ok =
+#                        pcall(function(x) local box = {v = x}
+#                        local o = {} o.pass = function(self, b)
+#                        local k = 'v' return b[k] end
+#                        pcall(table.sort, o:pass(box)) end, t)
+#                        print(ok, t[1], t[2], t[3])` must print the
+#                        unsorted 3<TAB>1<TAB>2 after true, so the run
+#                        reaches phase CB and fails there
+#   SELFTEST=pcallmethodsecond (0.2.70) the method's non-first
+#                        multi-return field consumed by the second
+#                        parameter inverted: `local t = {3, 1, 2}
+#                        local ok = pcall(function(x) local o = {v = x}
+#                        o.pair = function(self) return {9}, self.v end
+#                        pcall(function(a, b) table.sort(b) end,
+#                        o:pair()) end, t) print(ok, t[1], t[2], t[3])`
+#                        must print the unsorted 3<TAB>1<TAB>2 after
+#                        true, so the run reaches phase CC and fails there
+#   SELFTEST=pcallmethodargkeycall (0.2.71) the method-argument-field
+#                        candidate with a call-expression key inverted:
+#                        `local t={3,1,2} local ok =
+#                        pcall(function(x) local bx={v=x} local o={}
+#                        local p=function() return "v" end
+#                        o.f=function(_,b) return b[p()] end
+#                        pcall(table.sort,o:f(bx)) end,t)
+#                        print(ok,t[1],t[2],t[3])` must print the
+#                        unsorted 3<TAB>1<TAB>2 after true, so the run
+#                        reaches phase CD and fails there
+#   SELFTEST=pcallmethodcallresultreceiver (0.2.72) the method-call-
+#                        result-receiver candidate inverted: `local t={3,1,2}
+#                        local ok=pcall(function(x) local b={v=x} local o={}
+#                        o.f=function(_,y) return y.v end local function
+#                        g() return o end pcall(table.sort,g():f(b)) end,t)
+#                        print(ok,t[1],t[2],t[3])` must print the unsorted
+#                        3<TAB>1<TAB>2 after true, so the run reaches phase CE
+#                        and fails there
+#   SELFTEST=pcallmethodtrackedroot (0.2.73) the method-call-result
+#                        receiver whose field sits on a tracked root
+#                        inverted: `local t={3,1,2} local ok=pcall(function(x)
+#                        local o=x o.v=x o.g=function(s) return s.v end local
+#                        function m() return o end pcall(table.sort,m():g())
+#                        end,t) print(ok,t[1],t[2],t[3])` must print the
+#                        unsorted 3<TAB>1<TAB>2 after true, so the run reaches
+#                        phase CF and fails there
+#   SELFTEST=pcallmethodwholeroot (0.2.73 evidence) the whole-root-return
+#                        candidate inverted: `local t={3,1,2} local ok =
+#                        pcall(function(x) local o={v=x} o.g=function(s)
+#                        return s end pcall(table.sort,o:g()) end,t)
+#                        print(ok,t[1],t[2],t[3])` prints the copy-local
+#                        true<TAB>3<TAB>1<TAB>2 by default (stock Lua 5.5.1
+#                        agrees: the receiver is a fresh table, sorting it does
+#                        not touch the protected argument); the inverted leg
+#                        expects the hypothetical mint true<TAB>1<TAB>2<TAB>3,
+#                        so the run reaches phase CG and fails there
+#   SELFTEST=pcallmethodforwardedroot (0.2.74) the method-returned root
+#                        forwarded through a call inverted: `local t={3,1,2}
+#                        local ok=pcall(function(x) local o=x o.v=x local
+#                        function id(y) return y end o.get=function(self)
+#                        return id(self) end local function mk() return o end
+#                        pcall(table.sort,mk():get()) end,t)
+#                        print(ok,t[1],t[2],t[3])` must print the unsorted
+#                        3<TAB>1<TAB>2 after true, so the run reaches phase CH
+#                        and fails there
+#   SELFTEST=pcallmethodchainedroot (0.2.75) the chained-call root
+#                        inverted: `local t={3,1,2} local function d(y)return y
+#                        end local k=pcall(function(x) local o=x o.v=x
+#                        o.g=function(s)return s.v end local function
+#                        m()return d(d(o))end pcall(table.sort,m():g())end,t)
+#                        print(k,t[1],t[2],t[3])` must print the unsorted
+#                        3<TAB>1<TAB>2 after true, so the run reaches phase CI
 #                        and fails there
 
 #   GAME=$CONTROL_GAME   the same Nightly without the package: the first
@@ -408,8 +565,8 @@
 #   G  a computer placed by hand from two yaws faces the player (the block moment)
 set -euo pipefail
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/computercraft
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-11cd443/horizon-ctl}
 # The launcher-built game; there is no per-port `horizon.py build` any more.
 GAME=${GAME:-}
@@ -2373,9 +2530,9 @@ echo "== BD: table mutation through pcall via a table field =="
 # 46's Next slice): local t = {3, 1, 2} pcall(function(x) local
 # box = {v = x} table.sort(box.v) end, t) print(t[1], t[2], t[3])
 # prints exactly 1<TAB>2<TAB>3. `SELFTEST=pcallfield` expects the
-# unsorted 3<TAB>2<TAB>1 for the first, failing here. Blocked parts
-# stay copy-local, asserted unsorted: a call return into a
-# constructor field (call-return-into-field).
+# unsorted 3<TAB>2<TAB>1 for the first, failing here. The call return
+# into a constructor field was copy-local until slice 66 minted it
+# (phase BU); it asserts the adopted sort here too.
 PF_EXPECTED=$(printf '1\t2\t3')
 if [ "$SELFTEST" = pcallfield ]; then
     echo "  selftest pcallfield: asserting the pcall field sort prints unsorted 3|2|1 (must FAIL)"
@@ -2401,7 +2558,7 @@ ctl wait 6 >/dev/null
 expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall insert-through-field write-back"
 run_program "$RX" "$RZ" 'local function id(y) return y end local t={3,1,2} local ok=pcall(function(x) local box={v=id(x)} table.sort(box.v) end,t) print(ok,t[1],t[2],t[3])'
 ctl wait 6 >/dev/null
-expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall call-return-into-field sort left copy-local"
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall call-return-into-field sort write-back"
 expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-field programs"
 
 echo "== BE: table mutation through pcall via a nested call argument =="
@@ -2759,30 +2916,754 @@ ctl wait 6 >/dev/null
 expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method equal-content argument sort left copy-local"
 expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-method-builtin programs"
 
+echo "== BN: table mutation through pcall via a vararg method-call protected builtin argument =="
+# 0.2.56 (slice 57). Candidate: local obj = {} function obj:id(...)
+# return ... end local t = {3, 1, 2} local ok = pcall(function(x)
+# pcall(table.sort, obj:id(x)) end, t) print(ok, t[1], t[2], t[3])
+# prints exactly true<TAB>1<TAB>2<TAB>3. `SELFTEST=pcallmethodvararg`
+# expects unsorted true<TAB>3<TAB>1<TAB>2, failing here. Bounds stay
+# copy-local: fresh/equal-content vararg values and a pack picked
+# into locals. (Helper-forward minted at 0.2.57 BO.)
+PMV_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallmethodvararg ]; then
+    echo "  selftest pcallmethodvararg: asserting the pcall vararg-method sort prints unsorted true|3|1|2 (must FAIL)"
+    PMV_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local obj={} function obj:id(...) return ... end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,obj:id(x)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PMV_EXPECTED" "the pcall vararg-method sort"
+run_program "$RX" "$RZ" 'local obj={} function obj:id(...) return ... end local function s(u) return pcall(table.sort,obj:id(u)) end local t={3,1,2} local ok=pcall(function(x) s(x) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall vararg-method helper-receives sort write-back"
+run_program "$RX" "$RZ" 'local obj={} function obj:id(...) return ... end local t={3,1,2} local ok=pcall(function(x) pcall(table.insert,obj:id(x),9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall vararg-method insert write-back"
+run_program "$RX" "$RZ" 'local obj={} function obj:id(...) return ... end local t={3,1,2} local ok,e=pcall(function(x) pcall(table.sort,obj:id(x)) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall vararg-method sort before the error"
+run_program "$RX" "$RZ" 'local obj={} function obj:give(...) return {3,1,2} end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,obj:give(x)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall vararg-method fresh-return sort left copy-local"
+run_program "$RX" "$RZ" 'local obj={} function obj:id(...) return ... end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,obj:id({3,1,2})) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall vararg-method equal-content sort left copy-local"
+run_program "$RX" "$RZ" 'local obj={} function obj:id(...) return ... end local function h(...) return obj:id(...) end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,h(x)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall vararg-method helper-forward sort write-back (0.2.57 BO flip)"
+run_program "$RX" "$RZ" 'local obj={} function obj:pick(...) local a,b = ... return b end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,obj:pick(9,x)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall vararg-method pick sort write-back (0.2.58 BQ flip)"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-vararg-method programs"
+
+echo "== BO: table mutation through pcall via a plain vararg identity protected builtin argument =="
+# 0.2.57 (slice 58). Candidate: local function idv(...) return ...
+# end local t = {3, 1, 2} local ok = pcall(function(x)
+# pcall(table.sort, idv(x)) end, t) print(ok, t[1], t[2], t[3])
+# prints exactly true<TAB>1<TAB>2<TAB>3. `SELFTEST=pcallvarargdirect`
+# expects unsorted true<TAB>3<TAB>1<TAB>2, failing here. Bounds stay
+# copy-local: fresh/equal-content values and a pack picked into
+# locals.
+PVD_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallvarargdirect ]; then
+    echo "  selftest pcallvarargdirect: asserting the pcall vararg-direct sort prints unsorted true|3|1|2 (must FAIL)"
+    PVD_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local function idv(...) return ... end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,idv(x)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PVD_EXPECTED" "the pcall vararg-direct sort"
+run_program "$RX" "$RZ" 'local function idv(...) return ... end local function h(...) return idv(...) end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,h(x)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall vararg-direct helper-forward sort write-back"
+run_program "$RX" "$RZ" 'local function idv(...) return ... end local t={3,1,2} local ok=pcall(function(x) pcall(table.insert,idv(x),9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall vararg-direct insert write-back"
+run_program "$RX" "$RZ" 'local function idv(...) return ... end local t={3,1,2} local ok,e=pcall(function(x) pcall(table.sort,idv(x)) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall vararg-direct sort before the error"
+run_program "$RX" "$RZ" 'local function give(...) return {3,1,2} end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,give(x)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall vararg-direct fresh-return sort left copy-local"
+run_program "$RX" "$RZ" 'local function idv(...) return ... end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,idv({3,1,2})) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall vararg-direct equal-content sort left copy-local"
+run_program "$RX" "$RZ" 'local function pick(...) local a,b = ... return b end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,pick(9,x)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall vararg-direct pick sort write-back (0.2.58 BQ flip)"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-vararg-direct programs"
+
+echo "== BQ: table mutation through pcall via a vararg pack picked into locals =="
+# 0.2.58 (slice 60). Candidate: local obj = {} function
+# obj:pick(...) local a, b = ... return b end local t = {3, 1, 2}
+# local ok = pcall(function(x) pcall(table.sort, obj:pick(9, x))
+# end, t) print(ok, t[1], t[2], t[3]) prints exactly
+# true<TAB>1<TAB>2<TAB>3. `SELFTEST=pcallpicklocals` expects
+# unsorted true<TAB>3<TAB>1<TAB>2, failing here. Bounds stay
+# copy-local: a fresh second pack value and a rebound picked
+# local.
+PPL_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallpicklocals ]; then
+    echo "  selftest pcallpicklocals: asserting the pcall pick sort prints unsorted true|3|1|2 (must FAIL)"
+    PPL_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local obj={} function obj:pick(...) local a,b = ... return b end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,obj:pick(9,x)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PPL_EXPECTED" "the pcall pick sort"
+run_program "$RX" "$RZ" 'local function pick(...) local a,b = ... return b end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,pick(9,x)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall plain pick sort write-back"
+run_program "$RX" "$RZ" 'local obj={} function obj:pick(...) local a,b = ... return b end local t={3,1,2} local ok=pcall(function(x) pcall(table.insert,obj:pick(9,x),9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall pick insert write-back"
+run_program "$RX" "$RZ" 'local obj={} function obj:pick(...) local a,b = ... return b end local t={3,1,2} local ok,e=pcall(function(x) pcall(table.sort,obj:pick(9,x)) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall pick sort before the error"
+run_program "$RX" "$RZ" 'local obj={} function obj:pick(...) local a,b = ... return b end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,obj:pick(9,{3,1,2})) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall pick fresh-second sort left copy-local"
+run_program "$RX" "$RZ" 'local obj={} function obj:pick(...) local a,b = ... b={3,1,2} return b end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,obj:pick(9,x)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall pick rebound sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-pick programs"
+
+echo "== BR: table mutation through pcall via an indexed constructor-return element =="
+# 0.2.59 (slice 62). Candidate: local function wrap(y) return {y}
+# end local t = {3, 1, 2} local ok = pcall(function(x)
+# pcall(table.sort, wrap(x)[1]) end, t) print(ok, t[1], t[2], t[3])
+# prints exactly true<TAB>1<TAB>2<TAB>3. `SELFTEST=pcallcallindex`
+# expects unsorted true<TAB>3<TAB>1<TAB>2, failing here. Bounds
+# stay copy-local: fresh/equal-content elements and a computed
+# key (0.2.60 mints the named-table field return at BS).
+PCI_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallcallindex ]; then
+    echo "  selftest pcallcallindex: asserting the pcall call-index sort prints unsorted true|3|1|2 (must FAIL)"
+    PCI_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local function wrap(y) return {y} end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,wrap(x)[1]) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PCI_EXPECTED" "the pcall call-index sort"
+run_program "$RX" "$RZ" 'local function wrap(y) return {y} end local function h(y) return wrap(y)[1] end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,h(x)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall call-index helper-return sort write-back"
+run_program "$RX" "$RZ" 'local function wrap(y) return {y} end local t={3,1,2} local ok=pcall(function(x) pcall(table.insert,wrap(x)[1],9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall call-index insert write-back"
+run_program "$RX" "$RZ" 'local function wrap(y) return {y} end local t={3,1,2} local ok,e=pcall(function(x) pcall(table.sort,wrap(x)[1]) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall call-index sort before the error"
+run_program "$RX" "$RZ" 'local function wrap(y) return {{3,1,2}} end local t={3,1,2} local ok=pcall(function(x) pcall(table.sort,wrap(x)[1]) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall call-index fresh-element sort left copy-local"
+run_program "$RX" "$RZ" 'local function wrap(y) return {y} end local t={3,1,2} local ok=pcall(function(x) local k=1 pcall(table.sort,wrap(x)[k]) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall call-index computed-key sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-call-index programs"
+
+echo "== BS: table mutation through pcall via a named-table field return =="
+# 0.2.60 (slice 63). Candidate: local t = {3, 1, 2} local ok =
+# pcall(function(x) local box = {v = x} local function get()
+# return box end pcall(table.sort, get().v) end, t) print(ok,
+# t[1], t[2], t[3]) prints exactly true<TAB>1<TAB>2<TAB>3.
+# `SELFTEST=pcallfieldreturn` expects unsorted true<TAB>3<TAB>1<TAB>2,
+# failing here. Bounds stay copy-local: a fresh equal-content
+# field and a computed key.
+PFR_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallfieldreturn ]; then
+    echo "  selftest pcallfieldreturn: asserting the pcall field-return sort prints unsorted true|3|1|2 (must FAIL)"
+    PFR_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={v=x} local function get() return box end pcall(table.sort,get().v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PFR_EXPECTED" "the pcall field-return sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={v=x} local function get() return box end local function h() return get().v end pcall(table.sort,h()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall field-return helper-return sort write-back"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={v=x} local function get() return box end pcall(table.insert,get().v,9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall field-return insert write-back"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok,e=pcall(function(x) local box={v=x} local function get() return box end pcall(table.sort,get().v) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall field-return sort before the error"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={v={3,1,2}} local function get() return box end pcall(table.sort,get().v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall field-return fresh-field sort left copy-local"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={v=x} local function get() return box end local k="v" pcall(table.sort,get()[k]) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall field-return computed-key sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-field-return programs"
+
+echo "== BT: table mutation through pcall via a deep named-table field return =="
+# 0.2.61 (slice 64). Candidate: local t = {3, 1, 2} local ok =
+# pcall(function(x) local box = {w = {v = x}} local function get()
+# return box end pcall(table.sort, get().w.v) end, t) print(ok,
+# t[1], t[2], t[3]) prints exactly true<TAB>1<TAB>2<TAB>3.
+# `SELFTEST=pcalldeepfieldreturn` expects unsorted
+# true<TAB>3<TAB>1<TAB>2, failing here. Bounds stay copy-local:
+# a fresh inner field and a computed inner key.
+PDF_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcalldeepfieldreturn ]; then
+    echo "  selftest pcalldeepfieldreturn: asserting the pcall deep-field-return sort prints unsorted true|3|1|2 (must FAIL)"
+    PDF_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={w={v=x}} local function get() return box end pcall(table.sort,get().w.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PDF_EXPECTED" "the pcall deep-field-return sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={w={v=x}} local function get() return box end local function h() return get().w.v end pcall(table.sort,h()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall deep-field-return helper-return sort write-back"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={w={v=x}} local function get() return box end pcall(table.insert,get().w.v,9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall deep-field-return insert write-back"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok,e=pcall(function(x) local box={w={v=x}} local function get() return box end pcall(table.sort,get().w.v) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall deep-field-return sort before the error"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={w={v={3,1,2}}} local function get() return box end pcall(table.sort,get().w.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall deep-field-return fresh-inner-field sort left copy-local"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={w={v=x}} local function get() return box end local k="v" pcall(table.sort,get().w[k]) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall deep-field-return computed-inner-key sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-deep-field-return programs"
+
+echo "== BU: table mutation through pcall via a call return into a same-frame table field =="
+# 0.2.62 (slice 66). Candidate: local function id(y) return y end local t =
+# {3, 1, 2} local ok = pcall(function(x) local box = {v = id(x)}
+# table.sort(box.v) end, t) print(ok, t[1], t[2], t[3]) prints exactly
+# true<TAB>1<TAB>2<TAB>3. `SELFTEST=pcallcallintofield` expects unsorted
+# true<TAB>3<TAB>1<TAB>2, failing here. Bounds stay copy-local: a
+# fresh-copy return, an equal-content distinct return and a whole-field
+# rebind after the call.
+PCF_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallcallintofield ]; then
+    echo "  selftest pcallcallintofield: asserting the pcall call-into-field sort prints unsorted true|3|1|2 (must FAIL)"
+    PCF_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local function id(y) return y end local t={3,1,2} local ok=pcall(function(x) local box={v=id(x)} table.sort(box.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PCF_EXPECTED" "the pcall call-into-field sort"
+run_program "$RX" "$RZ" 'local function id(y) return y end local t={3,1,2} local ok=pcall(function(x) local box={} box.v=id(x) table.sort(box.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall field-assignment sort write-back"
+run_program "$RX" "$RZ" 'local function id(y) return y end local t={3,1,2} local ok=pcall(function(x) local box={v=id(x)} table.insert(box.v,9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall call-into-field insert write-back"
+run_program "$RX" "$RZ" 'local function id(y) return y end local t={3,1,2} local ok,e=pcall(function(x) local box={v=id(x)} table.sort(box.v) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall call-into-field sort before the error"
+run_program "$RX" "$RZ" 'local function copy(y) return {y[1],y[2],y[3]} end local t={3,1,2} local ok=pcall(function(x) local box={v=copy(x)} table.sort(box.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall call-into-field fresh-copy sort left copy-local"
+run_program "$RX" "$RZ" 'local function id(y) return y end local t={3,1,2} local ok=pcall(function(x) local box={v=id(x)} box.v={3,1,2} table.sort(box.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall call-into-field rebound sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-call-into-field programs"
+
+echo "== BV: table mutation through pcall via a helper returning a registered field =="
+# 0.2.63 (slice 67). Candidate: local function get(b) return b.v end local t =
+# {3, 1, 2} local ok = pcall(function(x) local box = {v = x}
+# local y = get(box) table.sort(y) end, t) print(ok, t[1], t[2], t[3]) prints
+# exactly true<TAB>1<TAB>2<TAB>3. `SELFTEST=pcallhelperfield` expects unsorted
+# true<TAB>3<TAB>1<TAB>2, failing here. Bounds stay copy-local: a fresh field,
+# a rebound field, an equal-content unregistered twin and a computed argument.
+PHF_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallhelperfield ]; then
+    echo "  selftest pcallhelperfield: asserting the pcall helper-return-field sort prints unsorted true|3|1|2 (must FAIL)"
+    PHF_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local function get(b) return b.v end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y=get(box) table.sort(y) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PHF_EXPECTED" "the pcall helper-return-field sort"
+run_program "$RX" "$RZ" 'local function get(b) return b.v end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y=get(box) table.insert(y,9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall helper-return-field insert write-back"
+run_program "$RX" "$RZ" 'local function get2(a,b) return b.v end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y=get2(7,box) table.sort(y) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall helper-return-field second-parameter sort"
+run_program "$RX" "$RZ" 'local function get(b) return b.v end local t={3,1,2} local ok,e=pcall(function(x) local box={v=x} local y=get(box) table.sort(y) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall helper-return-field sort before the error"
+run_program "$RX" "$RZ" 'local function get(b) return b.v end local t={3,1,2} local ok=pcall(function(x) local box={v={3,1,2}} local y=get(box) table.sort(y) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall helper-return-field fresh-field sort left copy-local"
+run_program "$RX" "$RZ" 'local function get(b) return b.v end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local twin={v={3,1,2}} local y=get(twin) table.sort(y) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall helper-return-field unregistered twin sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-helper-field programs"
+
+echo "== BW: table mutation through pcall via a call-returned field consumed by the receiving local =="
+# 0.2.64 (slice 68). Candidate: local function whole(b) return b end local t =
+# {3, 1, 2} local ok = pcall(function(x) local box = {v = x}
+# local y = whole(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3]) prints
+# exactly true<TAB>1<TAB>2<TAB>3. `SELFTEST=pcallwholefield` expects unsorted
+# true<TAB>3<TAB>1<TAB>2, failing here. Bounds stay copy-local: a fresh field
+# and an equal-content twin; a helper chain forwards (slice 69) and a
+# computed inner key adopts (slice 70).
+PWF_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallwholefield ]; then
+    echo "  selftest pcallwholefield: asserting the pcall whole-root-return sort prints unsorted true|3|1|2 (must FAIL)"
+    PWF_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local function whole(b) return b end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y=whole(box) table.sort(y.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PWF_EXPECTED" "the pcall whole-root-return sort"
+run_program "$RX" "$RZ" 'local function whole(b) return b end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y y=whole(box) table.sort(y.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall whole-root-return assignment receiver sort"
+run_program "$RX" "$RZ" 'local function whole(b) return b end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y=whole(box) table.insert(y.v,9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall whole-root-return insert write-back"
+run_program "$RX" "$RZ" 'local function whole(b) return b end local t={3,1,2} local ok,e=pcall(function(x) local box={v=x} local y=whole(box) table.sort(y.v) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall whole-root-return sort before the error"
+run_program "$RX" "$RZ" 'local function whole(b) return b end local t={3,1,2} local ok=pcall(function(x) local box={v={3,1,2}} local y=whole(box) table.sort(y.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall whole-root-return fresh-field sort left copy-local"
+run_program "$RX" "$RZ" 'local function whole(b) return b end local t={3,1,2} local ok=pcall(function(x) local twin={v={3,1,2}} local y=whole(twin) table.sort(y.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall whole-root-return equal-content twin sort left copy-local"
+run_program "$RX" "$RZ" 'local function whole(b) return b end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y=whole(box) local k="v" table.sort(y[k]) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall whole-root-return computed-inner-key sort adopted"
+run_program "$RX" "$RZ" 'local function whole(b) return b end local t={3,1,2} local function outer(b) return whole(b) end local ok=pcall(function(x) local box={v=x} local y=outer(box) table.sort(y.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall whole-root-return helper-chain sort forwarded"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-whole-root programs"
+
+echo "== BX: table mutation through pcall via a call-returned field forwarded through a return =="
+# 0.2.65 (slice 69). Candidate: local function w(b) return b end local
+# function o(b) return w(b) end local t = {3, 1, 2} local ok =
+# pcall(function(x) local box = {v = x} local y = o(box)
+# table.sort(y.v) end, t) print(ok, t[1], t[2], t[3]) prints exactly
+# true<TAB>1<TAB>2<TAB>3. `SELFTEST=pcallchainreturn` expects unsorted
+# true<TAB>3<TAB>1<TAB>2, failing here. Bounds stay copy-local: an
+# equal-content twin and a value before the forwarding call (the fields
+# are aligned by value index).
+PCR_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallchainreturn ]; then
+    echo "  selftest pcallchainreturn: asserting the pcall chain-return-field sort prints unsorted true|3|1|2 (must FAIL)"
+    PCR_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+# Every program stays under the chat line's 256-character cap (the command
+# prefix counts), so no program is truncated mid-expression.
+run_program "$RX" "$RZ" 'local function w(b) return b end local function o(b) return w(b) end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y=o(box) table.sort(y.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PCR_EXPECTED" "the pcall chain-return-field sort"
+run_program "$RX" "$RZ" 'local function w(b) return b end local function o(b) return w(b) end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y=o(box) table.insert(y.v,9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall chain-return-field insert write-back"
+run_program "$RX" "$RZ" 'local function w(b) return b end local function o(b) return w(b) end local t={3,1,2} local ok,e=pcall(function(x) local box={v=x} local y=o(box) table.sort(y.v) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall chain-return-field sort before the error"
+run_program "$RX" "$RZ" 'local function w(b) return b end local function o(b) return w(b) end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y y=o(box) table.sort(y.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall chain-return-field assignment receiver sort"
+run_program "$RX" "$RZ" 'local function w(b) return b end local t={3,1,2} local z={v={9,8}} local function o(b) return z, w(b) end local ok=pcall(function(x) local box={v=x} local y=o(box) table.sort(y.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall chain-return-field second-value-before alignment sort left copy-local"
+run_program "$RX" "$RZ" 'local function w(b) return b end local function o(b) return w(b) end local t={3,1,2} local ok=pcall(function(x) local twin={v={3,1,2}} local y=o(twin) table.sort(y.v) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall chain-return-field equal-content twin sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-chain-return programs"
+
+echo "== BY: table mutation through pcall via a computed inner key on a call-returned field =="
+# 0.2.66 (slice 70). Candidate: local function whole(b) return b end local t =
+# {3, 1, 2} local ok = pcall(function(x) local box = {v = x}
+# local y = whole(box) local k = "v" table.sort(y[k]) end, t) print(ok, t[1],
+# t[2], t[3]) prints exactly true<TAB>1<TAB>2<TAB>3.
+# `SELFTEST=pcallcomputedkey` expects unsorted true<TAB>3<TAB>1<TAB>2, failing
+# here. Bounds stay copy-local: a key that differs between registration and
+# read. A key that arrived from a call return adopts: at the read it is a plain
+# name holding the literal, indistinguishable from a literal key (stock Lua
+# resolves it too).
+PCK_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallcomputedkey ]; then
+    echo "  selftest pcallcomputedkey: asserting the pcall computed-inner-key sort prints unsorted true|3|1|2 (selftest: must fail)"
+    PCK_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local function whole(b) return b end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y=whole(box) local k="v" table.sort(y[k]) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PCK_EXPECTED" "the pcall computed-inner-key sort"
+run_program "$RX" "$RZ" 'local function whole(b) return b end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y=whole(box) local k="v" table.insert(y[k],9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall computed-inner-key insert write-back"
+run_program "$RX" "$RZ" 'local function whole(b) return b end local t={3,1,2} local ok,e=pcall(function(x) local box={v=x} local y=whole(box) local k="v" table.sort(y[k]) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall computed-inner-key sort before the error"
+run_program "$RX" "$RZ" 'local function whole(b) return b end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y y=whole(box) local k="v" table.sort(y[k]) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall computed-inner-key assignment receiver sort"
+run_program "$RX" "$RZ" 'local function whole(b) return b end local t={3,1,2} local other={9,8} local ok=pcall(function(x) local box={v=x,w=other} local y=whole(box) local k="w" table.sort(y[k]) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall computed-inner-key differing-key sort left copy-local"
+run_program "$RX" "$RZ" 'local function whole(b) return b end local function pick() return "v" end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y=whole(box) local k=pick() table.sort(y[k]) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall computed-inner-key call-returned-key sort adopted"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-computed-key programs"
+
+echo "== BZ: table mutation through pcall via a method returning its receiver's field =="
+# 0.2.67 (slice 72). Candidate: local t = {3, 1, 2} local ok =
+# pcall(function(x) local o = {v = x} o.get = function(self) return self.v
+# end pcall(table.sort, o:get()) end, t) print(ok, t[1], t[2], t[3]) prints
+# exactly true<TAB>1<TAB>2<TAB>3. `SELFTEST=pcallmethodfield` expects
+# unsorted true<TAB>3<TAB>1<TAB>2, failing here. Bounds stay copy-local: a
+# fresh receiver field and an equal-content twin. (The notes-tail shape
+# `function obj:get()` + `o:get()` is not used: the method would not exist on
+# the receiver - the stock-Lua oracle prints false<TAB>3<TAB>1<TAB>2 for it.)
+PMF_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallmethodfield ]; then
+    echo "  selftest pcallmethodfield: asserting the pcall method-return-field sort prints unsorted true|3|1|2 (selftest: must fail)"
+    PMF_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o={v=x} o.get=function(self) return self.v end pcall(table.sort,o:get()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PMF_EXPECTED" "the pcall method-return-field sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o={v=x} o.get=function(self) return self.v end pcall(table.insert,o:get(),9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall method-return-field insert write-back"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o={v=x} o.get=function(self) return self.v end pcall(table.sort,o:get()) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall method-return-field sort before the error"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o={v={3,1,2}} o.get=function(self) return self.v end pcall(table.sort,o:get()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-return-field fresh-field sort left copy-local"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local twin={v={3,1,2}} twin.get=function(self) return self.v end pcall(table.sort,twin:get()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-return-field equal-content twin sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-method-field programs"
+
+echo "== CA: table mutation through pcall via a method returning its argument's field =="
+# 0.2.68 (slice 73). Candidate: local t = {3, 1, 2} local ok =
+# pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b)
+# return b.v end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2],
+# t[3]) prints exactly true<TAB>1<TAB>2<TAB>3. `SELFTEST=pcallmethodargfield`
+# expects unsorted true<TAB>3<TAB>1<TAB>2, failing here. Bounds stay
+# copy-local: a rebound argument field, a fresh field and an equal-content
+# twin.
+PMA_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallmethodargfield ]; then
+    echo "  selftest pcallmethodargfield: asserting the pcall method-argument-field sort prints unsorted true|3|1|2 (selftest: must fail)"
+    PMA_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={v=x} local o={} o.pass=function(self,b) return b.v end pcall(table.sort,o:pass(box)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PMA_EXPECTED" "the pcall method-argument-field sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={v=x} local o={} o.pass=function(self,b) return b.v end pcall(table.insert,o:pass(box),9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall method-argument-field insert write-back"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok,e=pcall(function(x) local box={v=x} local o={} o.pass=function(self,b) return b.v end pcall(table.sort,o:pass(box)) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall method-argument-field sort before the error"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={v=x} box.v={3,1,2} local o={} o.pass=function(self,b) return b.v end pcall(table.sort,o:pass(box)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-argument-field rebound-field sort left copy-local"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={v={3,1,2}} local o={} o.pass=function(self,b) return b.v end pcall(table.sort,o:pass(box)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-argument-field fresh-field sort left copy-local"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local twin={v={3,1,2}} local o={} o.pass=function(self,b) return b.v end pcall(table.sort,o:pass(twin)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-argument-field equal-content twin sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-method-argument-field programs"
+
+echo "== CB: table mutation through pcall via a method returning its argument's computed-key field =="
+# 0.2.69 (slice 74). Candidate: local t = {3, 1, 2} local ok =
+# pcall(function(x) local box = {v = x} local o = {} o.pass = function(self,
+# b) local k = 'v' return b[k] end pcall(table.sort, o:pass(box)) end, t)
+# print(ok, t[1], t[2], t[3]) prints exactly true<TAB>1<TAB>2<TAB>3.
+# `SELFTEST=pcallmethodargcomputed` expects unsorted true<TAB>3<TAB>1<TAB>2,
+# failing here. Bounds stay copy-local: a differing key and a rebound
+# argument field; a call-returned key is a plain name at the read and
+# adopts (stock Lua resolves it too).
+PMCK_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallmethodargcomputed ]; then
+    echo "  selftest pcallmethodargcomputed: asserting the pcall method-argument-computed-key sort prints unsorted true|3|1|2 (selftest: must fail)"
+    PMCK_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={v=x} local o={} o.pass=function(self,b) local k="v" return b[k] end pcall(table.sort,o:pass(box)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PMCK_EXPECTED" "the pcall method-argument-computed-key sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={v=x} local o={} o.pass=function(self,b) local k="v" return b[k] end pcall(table.insert,o:pass(box),9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall method-argument-computed-key insert write-back"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok,e=pcall(function(x) local box={v=x} local o={} o.pass=function(self,b) local k="v" return b[k] end pcall(table.sort,o:pass(box)) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall method-argument-computed-key sort before the error"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={v=x} local o={} local function pick() return "v" end o.pass=function(self,b) local k=pick() return b[k] end pcall(table.sort,o:pass(box)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall method-argument-computed-key call-returned key adopts at the read"
+run_program "$RX" "$RZ" 'local function pass(b) return b end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local k="v" local y=pass(box[k]) table.sort(y) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the computed argument through a helper adopts"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o={v=x} o.getk=function(self,k) return self[k] end pcall(table.sort,o:getk("v")) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the method parameter computed key adopts"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={v=x} box.v={3,1,2} local o={} o.pass=function(self,b) local k="v" return b[k] end pcall(table.sort,o:pass(box)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-argument-computed-key rebound-field sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-method-argument-computed-key programs"
+
+echo "== CC: table mutation through pcall via a method's non-first multi-return field consumed by the second parameter =="
+# 0.2.70 (slice 75). Candidate: local t = {3, 1, 2} local ok =
+# pcall(function(x) local o = {v = x} o.pair = function(self) return {9},
+# self.v end pcall(function(a, b) table.sort(b) end, o:pair()) end, t)
+# print(ok, t[1], t[2], t[3]) prints exactly true<TAB>1<TAB>2<TAB>3.
+# `SELFTEST=pcallmethodsecond` expects unsorted true<TAB>3<TAB>1<TAB>2,
+# failing here. Bounds stay copy-local: a rebound second parameter and an
+# equal-content twin as the second value.
+PM2_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallmethodsecond ]; then
+    echo "  selftest pcallmethodsecond: asserting the pcall method-second-return sort prints unsorted true|3|1|2 (selftest: must fail)"
+    PM2_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o={v=x} o.pair=function(self) return {9}, self.v end pcall(function(a,b) table.sort(b) end, o:pair()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PM2_EXPECTED" "the pcall method-second-return sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o={v=x} o.pair=function(self) return {9}, self.v end pcall(function(a,b) table.insert(b,9) end, o:pair()) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall method-second-return insert write-back"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local box={v=x} local o={} o.pair=function(self) return {9}, box end pcall(function(a,b) table.sort(b.v) end, o:pair()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall method-second-return parameter field sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok,e=pcall(function(x) local o={v=x} o.pair=function(self) return {9}, self.v end pcall(function(a,b) table.sort(b) end, o:pair()) error("after") end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall method-second-return sort before the error"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o={v=x} o.pair=function(self) return {9}, self.v end pcall(function(a,b) b={3,1,2} table.sort(b) end, o:pair()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-second-return rebound-parameter sort left copy-local"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o={v=x} o.pair=function(self) return {9}, {3,1,2} end pcall(function(a,b) table.sort(b) end, o:pair()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-second-return equal-content twin sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-method-second-return programs"
+
+echo "== CD: table mutation through pcall via a method returning its argument's call-keyed field =="
+# 0.2.71 (slice 76). Candidate: local t={3,1,2} local ok =
+# pcall(function(x) local bx={v=x} local o={} local p=function() return "v"
+# end o.f=function(_,b) return b[p()] end pcall(table.sort,o:f(bx)) end,t)
+# print(ok,t[1],t[2],t[3]) prints exactly true<TAB>1<TAB>2<TAB>3.
+# `SELFTEST=pcallmethodargkeycall` expects unsorted true<TAB>3<TAB>1<TAB>2,
+# failing here. Bounds stay copy-local: a differing key, a rebound key local
+# and an equal-content twin. (Short names and short programs on purpose: a
+# vanilla chat line is capped at 256 characters, so the longest program must
+# stay well below it.)
+PMCALL_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallmethodargkeycall ]; then
+    echo "  selftest pcallmethodargkeycall: asserting the pcall method-argument-key-call sort prints unsorted true|3|1|2 (selftest: must fail)"
+    PMCALL_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local bx={v=x} local o={} local p=function() return "v" end o.f=function(_,b) return b[p()] end pcall(table.sort,o:f(bx)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$PMCALL_EXPECTED" "the pcall method-argument-key-call sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local bx={v=x} local o={} local p=function() return "v" end o.f=function(_,b) return b[p()] end pcall(table.insert,o:f(bx),9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall method-argument-key-call insert write-back"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok,e=pcall(function(x) local bx={v=x} local o={} local p=function() return "v" end o.f=function(_,b) return b[p()] end pcall(table.sort,o:f(bx)) error(7) end,t) print(ok,e,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t7\t1\t2\t3')" "the pcall method-argument-key-call sort before the error"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local bx={v=x,w={3,1,2}} local o={} local p=function() return "w" end o.f=function(_,b) return b[p()] end pcall(table.sort,o:f(bx)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-argument-key-call differing-key sort left copy-local"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local bx={v=x,w={9,8}} local k="v" local o={} local p=function() return k end o.f=function(_,b) return b[p()] end k="w" pcall(table.sort,o:f(bx)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-argument-key-call rebound-key sort left copy-local"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local twin={v={3,1,2}} local o={} local p=function() return "v" end o.f=function(_,b) return b[p()] end pcall(table.sort,o:f(twin)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-argument-key-call equal-content twin sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-method-argument-key-call programs"
+
+echo "== CE: table mutation through pcall via a method called on a call result =="
+# 0.2.72 (slice 77). Candidate: local t={3,1,2} local ok=pcall(function(x)
+# local b={v=x} local o={} o.f=function(_,y) return y.v end local function
+# g() return o end pcall(table.sort,g():f(b)) end,t) print(ok,t[1],t[2],t[3])
+# prints exactly true<TAB>1<TAB>2<TAB>3.
+# `SELFTEST=pcallmethodcallresultreceiver` expects unsorted true<TAB>3<TAB>1<TAB>2,
+# failing here. The second program is the receiver's own registered field
+# read through the call result; the third pins a fresh receiver as
+# copy-local. (Short names and short programs on purpose: a vanilla chat line
+# is capped at 256 characters.)
+CERR_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallmethodcallresultreceiver ]; then
+    echo "  selftest pcallmethodcallresultreceiver: asserting the pcall method-call-result-receiver sort prints unsorted true|3|1|2 (selftest: must fail)"
+    CERR_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local b={v=x} local o={} o.f=function(_,y) return y.v end local function g() return o end pcall(table.sort,g():f(b)) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$CERR_EXPECTED" "the pcall method-call-result-receiver sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local function mk(v) return {v=v,f=function(self) return self.v end} end local ok=pcall(function(x) pcall(table.sort,mk(x):f()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall method-call-result receiver own-field sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local function mk() return {v={3,1,2},f=function(self) return self.v end} end local ok=pcall(function(x) pcall(table.sort,mk(x):f()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-call-result receiver fresh-field sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-method-call-result-receiver programs"
+
+echo "== CF: table mutation through pcall via a method on a call result whose field sits on a tracked root =="
+# 0.2.73 (slice 78). Candidate: local t={3,1,2} local ok=pcall(function(x)
+# local o=x o.v=x o.g=function(s) return s.v end local function m() return o
+# end pcall(table.sort,m():g()) end,t) print(ok,t[1],t[2],t[3]) prints
+# exactly true<TAB>1<TAB>2<TAB>3. `SELFTEST=pcallmethodtrackedroot` expects
+# unsorted true<TAB>3<TAB>1<TAB>2, failing here. Bounds stay copy-local: a
+# twin field on the root and a rebound root. (Short names and short
+# programs on purpose: a vanilla chat line is capped at 256 characters.)
+CTR_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallmethodtrackedroot ]; then
+    echo "  selftest pcallmethodtrackedroot: asserting the pcall method-tracked-root sort prints unsorted true|3|1|2 (selftest: must fail)"
+    CTR_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o=x o.v=x o.g=function(s) return s.v end local function m() return o end pcall(table.sort,m():g()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$CTR_EXPECTED" "the pcall method-tracked-root sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o=x o.v=x o.w={9,8} o.g=function(s) return s.v end local function m() return o end pcall(table.sort,m():g()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall method-tracked-root registered-beside-fresh-field sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o=x o.v=x o.g=function(s) return s.v end local function m() return o end pcall(table.insert,m():g(),9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall method-tracked-root insert write-back"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o=x o.v=x o.w={3,1,2} o.g=function(s) return s.w end local function m() return o end pcall(table.sort,m():g()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-tracked-root twin-field sort left copy-local"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o=x o.v=x o.g=function(s) return s.v end local f={v={3,1,2}} f.g=o.g o=f local function m() return o end pcall(table.sort,m():g()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-tracked-root rebound-root sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-method-tracked-root programs"
+
+echo "== CG: table mutation through pcall via a method returning the whole receiver =="
+# 0.2.73 evidence (no product change). Candidate: local t={3,1,2} local ok =
+# pcall(function(x) local o={v=x} o.g=function(s) return s end
+# pcall(table.sort,o:g()) end,t) print(ok,t[1],t[2],t[3]) prints exactly
+# true<TAB>3<TAB>1<TAB>2 - the receiver is a fresh table holding x at [v], so
+# sorting it does not touch the protected argument, and stock Lua 5.5.1
+# prints the same (probed: the earlier notes-tail claim of true 1 2 3 was
+# wrong). `SELFTEST=pcallmethodwholeroot` expects the hypothetical mint
+# true<TAB>1<TAB>2<TAB>3, failing here. Root receivers (the receiver is the
+# tracked table itself) do adopt and stay asserted beside it.
+CWR_EXPECTED=$(printf 'true\t3\t1\t2')
+if [ "$SELFTEST" = pcallmethodwholeroot ]; then
+    echo "  selftest pcallmethodwholeroot: asserting the pcall whole-root-return sort prints minted true|1|2|3 (selftest: must fail)"
+    CWR_EXPECTED=$(printf 'true\t1\t2\t3')
+fi
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o={v=x} o.g=function(s) return s end pcall(table.sort,o:g()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$CWR_EXPECTED" "the pcall whole-root-return sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o=x o.g=function(s) return s end pcall(table.sort,o:g()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall whole-root-return tracked-receiver sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o=x o.v=x o.g=function(s) return s end pcall(table.sort,o:g()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall whole-root-return snapshot-field receiver sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o=x o.g=function(s) return s end pcall(table.insert,o:g(),9) end,t) print(ok,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall whole-root-return insert write-back"
+run_program "$RX" "$RZ" 'local t={3,1,2} local ok=pcall(function(x) local o={v={3,1,2}} o.g=function(s) return s end pcall(table.sort,o:g()) end,t) print(ok,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall whole-root-return equal-content twin sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-whole-root-return programs"
+
+echo "== CH: table mutation through a method returning the root forwarded by a call =="
+# 0.2.74 (slice 80). Candidate: local t={3,1,2} local k=pcall(function(x)
+# local o=x o.v=x local function d(y) return y end o.get=function(s)
+# return d(s) end local function m() return o end
+# pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3]) prints
+# exactly true<TAB>1<TAB>2<TAB>3. `SELFTEST=pcallmethodforwardedroot` expects
+# unsorted true<TAB>3<TAB>1<TAB>2, failing here. Bounds stay copy-local: an
+# equal-content twin wrapper, a rebound root and a call returning a fresh
+# table. (Short names and short programs on purpose: a vanilla chat line is
+# capped at 256 characters, and the /computercraft prefix counts.)
+CFR_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallmethodforwardedroot ]; then
+    echo "  selftest pcallmethodforwardedroot: asserting the pcall method-forwarded-root sort prints unsorted true|3|1|2 (selftest: must fail)"
+    CFR_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local t={3,1,2} local k=pcall(function(x) local o=x o.v=x local function d(y) return y end o.get=function(s) return d(s) end local function m() return o end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$CFR_EXPECTED" "the pcall method-forwarded-root sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local k=pcall(function(x) local o=x o.v=x local function d(y) return y end o.get=function(s) return d(s) end local function m() return o end pcall(table.insert,m():get(),9) end,t) print(k,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall method-forwarded-root insert write-back"
+run_program "$RX" "$RZ" 'local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o=x o.v=x o.get=function(s) return s.v end local function m() return d(o) end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t1\t2\t3')" "the pcall method-forwarded-root snapshot-field sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local k=pcall(function(x) local o={v={3,1,2}} local function d(y) return y end o.get=function(s) return d(s) end local function m() return o end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-forwarded-root equal-content twin sort left copy-local"
+run_program "$RX" "$RZ" 'local t={3,1,2} local k=pcall(function(x) local o=x local function d(y) return y end o.g=function(s) return d(s) end o={v={3,1,2},g=o.g} local function m() return o end pcall(table.sort,m():g()) end,t) print(k,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-forwarded-root rebound-root sort left copy-local"
+run_program "$RX" "$RZ" 'local t={3,1,2} local k=pcall(function(x) local function d(y) return y end local function m() local o={v={3,1,2}} o.get=function(s) return d(s) end return o end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-forwarded-root fresh call return sort left copy-local"
+run_program "$RX" "$RZ" 'local t={3,1,2} local k=pcall(function(x) local o=x o.v=x local function d(y) return y end o.get=function(s) return d(s) end local function m() return o end pcall(table.sort,m():get()) error(7) end,t) print(k,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall method-forwarded-root sort before the error"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-method-forwarded-root programs"
+
+echo "== CI: table mutation through a call result as another call's argument =="
+# 0.2.75 (slice 81). Candidate: local t={3,1,2} local function d(y)return y end
+# local k=pcall(function(x) local o=x o.v=x o.g=function(s)return s.v end
+# local function m()return d(d(o))end pcall(table.sort,m():g())end,t)
+# print(k,t[1],t[2],t[3]) prints exactly true<TAB>1<TAB>2<TAB>3.
+# `SELFTEST=pcallmethodchainedroot` expects unsorted true<TAB>3<TAB>1<TAB>2,
+# failing here. Bounds stay copy-local: an equal-content twin wrapper, a
+# rebound root and a call returning a fresh table. (Short names on purpose:
+# a vanilla chat line is capped at 256 characters.)
+CCR_EXPECTED=$(printf 'true\t1\t2\t3')
+if [ "$SELFTEST" = pcallmethodchainedroot ]; then
+    echo "  selftest pcallmethodchainedroot: asserting the pcall method-chained-root sort prints unsorted true|3|1|2 (selftest: must fail)"
+    CCR_EXPECTED=$(printf 'true\t3\t1\t2')
+fi
+run_program "$RX" "$RZ" 'local t={3,1,2} local function d(y)return y end local k=pcall(function(x) local o=x o.v=x o.g=function(s)return s.v end local function m()return d(d(o))end pcall(table.sort,m():g())end,t)print(k,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$CCR_EXPECTED" "the pcall method-chained-root sort"
+run_program "$RX" "$RZ" 'local t={3,1,2} local function d(y)return y end local k=pcall(function(x) local o=x o.v=x o.g=function(s)return s.v end local function m()return d(d(o))end pcall(table.insert,m():g(),9)end,t)print(k,t[1],t[2],t[3],#t)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2\t4')" "the pcall method-chained-root insert write-back"
+run_program "$RX" "$RZ" 'local t={3,1,2} local function d(y)return y end local k=pcall(function(x) local o=x o.v=x o.g=function(s)return s.v end local function m()return d(d(o))end pcall(table.sort,m():g()) error(7)end,t)print(k,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'false\t1\t2\t3')" "the pcall method-chained-root sort before the error"
+run_program "$RX" "$RZ" 'local t={3,1,2} local function d(y)return y end local k=pcall(function(x) local o={v={3,1,2}} o.g=function(s)return s.v end local function m()return d(d(o))end pcall(table.sort,m():g())end,t)print(k,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-chained-root equal-content twin sort left copy-local"
+run_program "$RX" "$RZ" 'local t={3,1,2} local function d(y)return y end local k=pcall(function(x) local o=x o.g=function(s)return s.v end o={v={3,1,2},g=o.g} local function m()return d(d(o))end pcall(table.sort,m():g())end,t)print(k,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-chained-root rebound-root sort left copy-local"
+run_program "$RX" "$RZ" 'local t={3,1,2} local function d(y)return y end local k=pcall(function(x) local function m() local o={v={3,1,2}} o.g=function(s)return s.v end return d(d(o))end pcall(table.sort,m():g())end,t)print(k,t[1],t[2],t[3])'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'true\t3\t1\t2')" "the pcall method-chained-root fresh call return sort left copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the pcall-method-chained-root programs"
+
 echo "== G: a computer placed by hand faces the player (the block moment) =="
 # `state_for_placement` is a block moment, so `/setblock` never exercises it: the item has to be
 # placed by a player. The expected facing is `runtime::facing_for_placement`'s own table (yaw 0 =
 # looking south -> the block's front faces north, towards the player standing north of it).
 hand_place() { # hand_place BLOCK BX BZ PX PZ YAW WANT
-    local block=$1 bx=$2 bz=$3 px=$4 pz=$5 yaw=$6 want=$7 placed
-    ctl command "execute in minecraft:the_end run setblock $bx $Y $bz minecraft:air" >/dev/null
+    local block=$1 bx=$2 bz=$3 px=$4 pz=$5 yaw=$6 want=$7 placed seen tries=0
     ctl command "execute in minecraft:the_end run tp @s $px $Y $pz" >/dev/null \
         || fail "cannot teleport to $px,$Y,$pz"
-    ctl look "$yaw" 0 >/dev/null || fail "cannot look yaw $yaw"
     ctl command "clear @s" >/dev/null
-    ctl wait 3 >/dev/null
-    ctl command "item replace entity @s hotbar.0 with $block 1" >/dev/null
-    ctl wait 3 >/dev/null
-    ctl place "$bx" "$Y" "$bz" --item "$block" >"$SCRATCH/place.log" 2>&1 \
-        || fail "ctl place of $block at $bx,$Y,$bz failed: $(cat "$SCRATCH/place.log")"
-    ctl wait 5 >/dev/null
-    placed=$(block_state "$bx" "$Y" "$bz")
-    case "$placed" in
-        "$block[facing=$want,state=on]"|"$block[facing=$want,state=off]") echo "  $block hand-placed facing $want" ;;
-        *) fail "a hand-placed $block is '$placed', expected facing=$want" ;;
-    esac
+    # The block moment reads the view yaw at place time, and the yaw can be
+    # reset by the level sync between the look and the next tick (the
+    # intermittent north-at-90 flake): place immediately after the look and
+    # re-do the whole moment when the read-back says the yaw did not take.
+    # A broken block moment fails every attempt, so the assertion still bites.
+    while [ "$tries" -lt 8 ]; do
+        tries=$((tries + 1))
+        ctl command "execute in minecraft:the_end run setblock $bx $Y $bz minecraft:air" >/dev/null
+        ctl command "item replace entity @s hotbar.0 with $block 1" >/dev/null
+        ctl wait 3 >/dev/null
+        ctl look "$yaw" 0 >/dev/null || fail "cannot look yaw $yaw"
+        seen=$(ctl state | jq -r '.yaw')
+        ctl place "$bx" "$Y" "$bz" --item "$block" >"$SCRATCH/place.log" 2>&1 \
+            || fail "ctl place of $block at $bx,$Y,$bz failed: $(cat "$SCRATCH/place.log")"
+        ctl wait 3 >/dev/null
+        placed=$(block_state "$bx" "$Y" "$bz")
+        case "$placed" in
+            "$block[facing=$want,state=on]"|"$block[facing=$want,state=off]")
+                echo "  $block hand-placed facing $want (attempt $tries)"
+                return 0
+                ;;
+        esac
+        echo "  attempt $tries: $block placed '$placed', wanted facing=$want (yaw read $seen before place); retrying" >&2
+    done
+    fail "a hand-placed $block is '$placed', expected facing=$want"
 }
 hand_place "$ADVANCED" 200 -2 200.5 -3.5 0 north
 hand_place "$COMMAND" 203 -2 204.5 -1.5 90 east
 
-echo "PASS: (0.2.27) on three computers with wireless modems, the receiver opened channel 65536, read isOpen(left,65536) true, and after one /computercraft modemsend showed the artefact's modem_message line (channel, reply channel, message, distance) under its own READY line while a third computer a channel away kept exactly its boot lines; modemclose turned isOpen false, channel 0 was refused with the artefact's Invalid channel number, and the same send then reported no receivers; and all three computers (normal, advanced, command) exist and place with the jar's state property (blinking accepted, dancing refused), each boots its own terminal, a program loaded into the advanced one left the other two unchanged, the readout names the block and position it read, all sixteen carried recipes (three computers, two monitors, a disk drive, a floppy, a speaker, a printer, four modem blocks, the wired-modem item, both of its full conversions and the revisited redstone relay) crafted in a table with their ingredients consumed while the advanced pattern with a stone instead of gold made nothing, each block broke and dropped exactly one of itself, a stone block answered that there is no computer, an unregistered id was refused, a powered-off computer ran nothing through a load and ten ticks before power-on ran the loaded program, a computer facing north called peripheral.call('right','getType'), getNames('right'), echo and add on the harness block beside it through computercraft:peripheral and printed computercraft:harness, add echo, hi and 5 while the same calls on a plain stone neighbour and on the air above printed nil and a method the harness does not have raised an error, both of the jar's monitor blocks placed beside the computer, reported the exact sixteen-column-wrapped computercraft:mo|nitor type and left a plain stone neighbour answering exactly nil, both monitor recipes crafted (one normal and four advanced) with their ingredients consumed, each monitor dropped itself, a computer placed by hand from two different yaws faced the player both times, the jar's disk drive placed beside the computer and reported the exact sixteen-column-wrapped computercraft:dr|ive type while a stone neighbour answered exactly nil, and peripheral.call('right','isDiskPresent') read false empty and true at the jar's state=full (a floppy inserted), the jar's speaker placed beside the computer and reported the exact sixteen-column-wrapped computercraft:sp|eaker type while a stone neighbour answered exactly nil, and peripheral.call('right','getVolume') reported the artefact's real unknown-method error rather than a number, the jar's printer placed beside the computer and reported the exact sixteen-column-wrapped computercraft:pr|inter type while a stone neighbour answered exactly nil, and its top/bottom tray booleans were accepted and read back, and the jar's redstone relay placed beside the computer at facing=north and reported the exact sixteen-column-wrapped computercraft:re|dstone_relay type from javap's own getType literal while a plain stone neighbour on the left answered exactly nil, and the jar's four modem blocks placed beside the computer and reported the exact sixteen-column-wrapped computercraft:mo|dem type from ModemPeripheral.getType()'s own literal, with isWireless true for both wireless modems and false for the wired modem and a cable with a modem attached, an idle cable with modem=none answering nil, and a plain stone neighbour on the left answering exactly nil, and at 0.2.12 a receiver program suspended at os.pullEvent('modem_message') with an empty terminal resumed on the next tick after modemsend and printed exactly 65536<TAB>hello while the third computer kept exactly its boot lines, and at 0.2.13 a receiver program built local t = {3, 4} and printed exactly 3<TAB>2 from t[1] and #t, a nested indexed assignment read back 9, and a table echoed through peripheral.call indexed and lengthed to 3<TAB>2 while the third computer kept its boot lines, and at 0.2.14 three computers held persistent distinct ids (unchanged across a relaunch), the receiver hosted testsvc and suspended at rednet.receive() until the sender's rednet.send delivered, printing exactly <senderId><TAB>hello while a third receiving computer stayed silent, the sender's rednet.lookup('testsvc') table and hostname lookup both named the receiver, a broadcast reached the third, and rednet.close made isOpen read false, and at 0.2.15 os.startTimer delivered its timer event with the same id it returned (timer<TAB>true after its second, silent before), a cancelled timer never fired while its sentinel did, rednet.receive(nil, 1) answered nil at its timeout, a timed rednet.lookup with no host answered an empty table and nil at its timeout while one with a host answered at once, and os.setAlarm delivered its alarm event, and at 0.2.16 a local function twice(x) printed exactly 42 for twice(21) and a closure counter printed exactly 1<TAB>2 across two calls in one program run while the third computer stayed unchanged, and at 0.2.17 a for-break program printed exactly 1|2|3, a while-break printed exactly 1|2, a nested break exited only the inner loop, and a break inside a function called from a loop was refused with <break> outside loop while the third computer stayed unchanged, and at 0.2.18 a repeat-counter program printed exactly 1|2|3, a body-local-driven until printed exactly 1|2|3, and a break on the second pass printed exactly 1 without evaluating a condition that would have errored, while the third computer stayed unchanged, and at 0.2.19 a multiple-assignment swap printed exactly 2<TAB>1, fewer RHS values padded to 9<TAB>nil, extra RHS values were discarded to 7<TAB>8, and a table-index swap printed exactly 2<TAB>1, while the third computer stayed unchanged, and at 0.2.20 a multiple-returns program printed exactly 1<TAB>2 from pair(), a single target truncated it to 1, a non-last call bound 1<TAB>3, and a zero-return function padded to nil<TAB>nil, while the third computer stayed unchanged, and at 0.2.21 a vararg program printed exactly 1<TAB>2 from f(1, 2) through return ..., print(...) forwarded the pack, a single target truncated it to 1, a non-last ... bound 1<TAB>3, zero varargs padded to nil<TAB>nil, and g(a, ...) printed 9<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.22 a pcall program printed exactly false<TAB>boom for pcall(function() error("boom") end), true<TAB>2 for a successful pcall and true<TAB>1<TAB>2 through multiple returns, while an uncaught error("boom") still stopped its program with the usual error line, while the third computer stayed unchanged, and at 0.2.23 a literals program printed exactly hi<TAB>255<TAB>AB from print([[hi]], 0xff, "\065\066"), a levelled long string printed exactly a]]b, and a hex float with the uppercase-X spelling printed exactly 3<TAB>255, while the third computer stayed unchanged, and at 0.2.24 a generic-for program printed exactly a<TAB>1 from pairs({a = 1}), an ipairs program printed exactly 1<TAB>10|2<TAB>20, and a custom iterator function with explicit state and control printed exactly 1<TAB>v1|2<TAB>v2, while the third computer stayed unchanged, and at 0.2.25 a metamethods program printed exactly x from t.x through a function __index, an __add program printed exactly 7 from the left operand's metamethod, and a callable-table program printed exactly 42 through __call, while the third computer stayed unchanged, and at 0.2.26 a strings program printed exactly HI<TAB>el from print(string.upper("hi"), string.sub("hello", 2, 3)), a format/len/rep program printed exactly n=00042<TAB>5<TAB>abab, and string.find stopped with its blocked(pattern-engine) error (answered at 0.2.37, phase AU), while the third computer stayed unchanged, and at 0.2.27 a table-library program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} table.sort(t) print(t[1], t[2], t[3]), an insert/remove/concat sequence printed exactly 3<TAB>1-9-2, while the third computer stayed unchanged, and at 0.2.28 a math-library program printed exactly 3<TAB>9 from print(math.floor(3.7), math.max(1, 9, 4)), a ceil/abs/min sequence printed exactly 1<TAB>9<TAB>2, and a seeded random sequence printed exactly 55<TAB>78, while the third computer stayed unchanged, and at 0.2.29 an operators program printed exactly 1<TAB>-4 from print(-5 % 3, -7 // 2), a zero-divisor operators program printed exactly nan<TAB>inf from print(5 % 0, 1 // 0), while the third computer stayed unchanged, and at 0.2.30 an os clock program printed exactly true from print(b >= a) over two os.clock() reads, os.version printed CraftOS 1.9, a set computer label read back osprobe through getComputerLabel and its computerLabel alias after a reload, the ingame time/day/epoch comparisons printed true<TAB>true<TAB>true, os.queueEvent delivered osprobe<TAB>42 to a later os.pullEvent and os.pullEventRaw delivered rawprobe<TAB>7, os.sleep printed before|after, os.shutdown printed only shutting and powered the receiver off, os.reboot kept the sender at booting, while the third computer stayed unchanged, and at 0.2.31 a metamethods2 program printed exactly 42 from #t through __len, __unm printed 7, __concat answered L<TAB>R left then right, shared __lt and __eq metatables answered the comparisons with <= and >= through the __lt fallback, __tostring answered TS through tostring() and print, rawget/rawset/rawlen bypassed __index and __len printing 30<TAB>30 and 3<TAB>42, __newindex stored through a proxy table and through the canonical rawset idiom, table.sort ordered through a shared __lt printing 1<TAB>2<TAB>3, and at 0.2.32 a coroutines program printed exactly true<TAB>42 from the first resume of a yield(42) body, a generator resumed true<TAB>1 then true<TAB>2 with status suspended, resume arguments became yield results printing true<TAB>7, true<TAB>50 and true<TAB>101, coroutine.wrap yielded 1 and 2 and returned 3, a body error resumed false<TAB>boom with status dead and a dead resume answered false, segment prints A, B and C each appeared exactly once, while the third computer stayed unchanged, and at 0.2.34 a monitor-term program wrote hi through peripheral.call clear/setCursorPos/write on the right monitor and printed 3<TAB>1 from getCursorPos with the monitor screen reading exactly hi, an overwrite/size/isColor/setTextScale program printed 3<TAB>1|16<TAB>10|false|2 plus the blocked(term-colour-screen) refusal while the monitor held hahello, the advanced monitor at the back answered isColor true with cursor 1<TAB>1 and empty lines, and a timer-suspended monitor write replayed to exactly one landing (haxello, cursor 4<TAB>1) while the third computer stayed unchanged, and at 0.2.36 a peripheral-library program found two monitors with {peripheral.find} printing 2<TAB>back<TAB>right and t[1].write landing hi on the back advanced monitor while the right monitor kept haonce, a filtered find by name right wrote hi to the right monitor and answered computercraft:mo|nitor from the wrapped getType, isPresent and hasType answered true<TAB>false and true<TAB>true<TAB>nil over the six sides, getMethods answered 17<TAB>write, nil and write, a modem find answered 1<TAB>left with wrapped getType computercraft:modem, getName on a plain table answered the bad-peripheral wording, and the third computer stayed unchanged, and at 0.2.37 a patterns program printed exactly 42 from print(string.match("hello 42", "%d+")), match captures key<TAB>val, find positions 3<TAB>4, gmatch words a1|b22|c333, a gsub replacement hello [42] with count 1, and a back-reference plus balanced match abc<TAB>(a(b)c), while the third computer stayed unchanged, and at 0.2.38 a colon-call program printed exactly 42 from local s = "hello 42" print(s:match("%d+")), HELLO 42 with chained len 2 from s:upper() and s:match("%d+"):len(), gmatch words a1|b22 over a for loop, T! from a method definition called by colon, 42 through an index chain, 1<TAB>2 from a multi-return colon pair, and 1 from the colon statement form, while the third computer stayed unchanged, and at 0.2.39 a callsugar program printed exactly 42 from local s = "hello 42" print(s:match "%d+"), exactly 9 from t:m{x=9} with a table sugar argument, hi from print"hi", 9 from a plain table sugar call, 2 from a suffix chained after sugar, and 1 from the sugar statement form, while the third computer stayed unchanged, and at 0.2.40 a library-values program printed exactly HI from local s = string print(s.upper("hi")), exactly HI through the named door, table from print(string), 3<TAB>9 from a stored math library, 1<TAB>2<TAB>3 from a stored table library sort, CraftOS 1.9 from a stored os library, the wrapped monitor type from a stored peripheral library, 13 from enumerating the string library, and false<TAB>true from the colon self refusal, while the third computer stayed unchanged, and at 0.2.41 a libvalues2 program printed exactly 16<TAB>10 from local t = term print(t.getSize()), exactly 16<TAB>10 through the named door, hi from a stored term write, table|table|table from the three bare reads, true<TAB>42|true<TAB>7|suspended from a stored coroutine table resumed twice, 65535 from rednet.CHANNEL_BROADCAST, 29 from enumerating term, and <senderId><TAB>stored through a stored rednet receive answered by a stored rednet send, while the third computer stayed unchanged, and at 0.2.42 a goto program printed exactly ok from goto skip print(bad) ::skip:: print(ok), a backward goto loop counted to 3, an end-of-block label gave the continue idiom 1|3|done, a goto inside a function to its own label returned ok, and a goto out of a while loop printed ok, while the third computer stayed unchanged, and at 0.2.43 a pcall-writeback program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} pcall(function() table.sort(t) end) print(t[1], t[2], t[3]), the direct-builtin pcall(table.sort, t) and parameter-alias pcall(function(x) table.sort(x) end, t) sorts wrote back the same 1<TAB>2<TAB>3, a parameter partial mutation before an error persisted printing false<TAB>x<TAB>9<TAB>1<TAB>2, and a nested parameter chain sorted to 1<TAB>2<TAB>3, and at 0.2.44 a pcall-alias program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} pcall(function(x) local y = x table.sort(y) end, t) print(t[1], t[2], t[3]), a helper-parameter sort (local function g(y) table.sort(y) end with pcall(function(x) g(x) end, t)) wrote back the same 1<TAB>2<TAB>3, an intermediate-local partial mutation before an error persisted printing false<TAB>x<TAB>9<TAB>1<TAB>2, and a wholesale parameter rebind stayed unadopted printing true<TAB>3<TAB>1<TAB>2, and at 0.2.45 a pcall-callret program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} local function id(y) return y end pcall(function(x) local y = id(x) table.sort(y) end, t) print(t[1], t[2], t[3]), a multi-return pick and a call-return helper chain wrote back the same 1<TAB>2<TAB>3, a call-return partial mutation before an error persisted printing false<TAB>x<TAB>9<TAB>1<TAB>2, and the table-field cousin sorted writing back true<TAB>1<TAB>2<TAB>3, and at 0.2.46 a pcall-field program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} pcall(function(x) local box = {v = x} table.sort(box.v) end, t) print(t[1], t[2], t[3]), a nested-field sort (box.w.v) and a field-through-helper sort wrote back the same true<TAB>1<TAB>2<TAB>3, a direct field mutation printed true<TAB>9<TAB>1<TAB>2, a field partial mutation before an error persisted printing false<TAB>x<TAB>9<TAB>1<TAB>2, table.insert through the field printed true<TAB>3<TAB>1<TAB>2<TAB>4, and a call return into a constructor field stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and at 0.2.47 a pcall-nested program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} local function id(y) return y end pcall(function(x) local y = id(id(x)) table.sort(y) end, t) print(t[1], t[2], t[3]), a triple nest and a nested-through-helper sort wrote back the same true<TAB>1<TAB>2<TAB>3, a nested partial mutation before an error persisted printing false<TAB>x<TAB>9<TAB>1<TAB>2, an equal-content inner table and a fresh-copy inner return stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and a nested call as the protected argument stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and at 0.2.48 a pcall-direct program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} local function id(y) return y end pcall(function(x) table.sort(id(x)) end, t) print(t[1], t[2], t[3]), a double nest and a helper-return insert wrote back true<TAB>1<TAB>2<TAB>3 and true<TAB>3<TAB>1<TAB>2<TAB>4, a direct-insert partial mutation before an error persisted printing false<TAB>x<TAB>4<TAB>9, an equal-content table and a fresh-copy return stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and a direct call as the protected builtin argument stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and at 0.2.49 a pcall-return program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, x) table.sort(y) end, t) print(t[1], t[2], t[3]), a triple pcall chain and a pcall-return insert wrote back true<TAB>1<TAB>2<TAB>3 and true<TAB>3<TAB>1<TAB>2<TAB>4, a pcall-return partial mutation before the inner error persisted printing false<TAB>9<TAB>1<TAB>2, an equal-content return and a fresh-copy return stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and a field as the inner protected argument sorted writing back true<TAB>1<TAB>2<TAB>3, and at 0.2.50 a pcall-field-argument program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) end, t) print(t[1], t[2], t[3]), a nested field path, a field assignment and a direct sort inside the inner function wrote back true<TAB>1<TAB>2<TAB>3, a field-argument partial mutation before the inner error persisted printing true<TAB>9<TAB>1<TAB>2, a wrong-field argument, an equal-content field value and a tracked-root field argument stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.51 a pcall-nested-call-argument program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} local function id(y) return y end pcall(function(x) local ok2, y = pcall(function(z) return z end, id(x)) table.sort(y) end, t) print(t[1], t[2], t[3]), a double nest and a direct sort inside the inner function wrote back true<TAB>1<TAB>2<TAB>3, a nested-call-argument partial mutation before the inner error persisted printing true<TAB>9<TAB>1<TAB>2, an equal-content nested-call argument, a fresh-copy nested return and a truncation-first-fresh nested multi-return stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.52 a pcall-direct-argument program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} local function id(y) return y end pcall(function(x) pcall(table.sort, id(x)) end, t) print(t[1], t[2], t[3]), a double nest and a helper-return sort and insert wrote back true<TAB>1<TAB>2<TAB>3 and true<TAB>3<TAB>1<TAB>2<TAB>4, a direct-argument sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, an equal-content table, a fresh-copy return and a truncation-first-fresh pick stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.53 a pcall-nested-second program printed exactly true<TAB>1<TAB>2<TAB>3 from local function two(y) return {9}, y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2 = pcall(function(a, b) table.sort(b) end, two(x)) end, t) print(ok, t[1], t[2], t[3]), a receiver and helper-return sort wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through the second parameter printed true<TAB>4<TAB>3<TAB>1<TAB>2<TAB>9, a nested-second sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and sorting through the fresh first parameter, a fresh second value and an equal-content second value stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.54 a pcall-method-argument program printed exactly true<TAB>1<TAB>2<TAB>3 from local obj = {} function obj:two(y) return {9}, y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2 = pcall(function(a, b) table.sort(b) end, obj:two(x)) end, t) print(ok, t[1], t[2], t[3]), a receiver and helper-return sort wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through the second parameter printed true<TAB>4<TAB>3<TAB>1<TAB>2<TAB>9, a method-argument sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and sorting through the fresh first parameter, a fresh second value and an equal-content second value stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.55 a pcall-method-builtin program printed exactly true<TAB>1<TAB>2<TAB>3 from local obj = {} function obj:id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, obj:id(x)) end, t) print(ok, t[1], t[2], t[3]), a helper-return sort wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through a method target printed true<TAB>3<TAB>1<TAB>2<TAB>4, a method-builtin sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and a fresh method return and an equal-content method argument stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged"
+echo "PASS: (0.2.27) on three computers with wireless modems, the receiver opened channel 65536, read isOpen(left,65536) true, and after one /computercraft modemsend showed the artefact's modem_message line (channel, reply channel, message, distance) under its own READY line while a third computer a channel away kept exactly its boot lines; modemclose turned isOpen false, channel 0 was refused with the artefact's Invalid channel number, and the same send then reported no receivers; and all three computers (normal, advanced, command) exist and place with the jar's state property (blinking accepted, dancing refused), each boots its own terminal, a program loaded into the advanced one left the other two unchanged, the readout names the block and position it read, all sixteen carried recipes (three computers, two monitors, a disk drive, a floppy, a speaker, a printer, four modem blocks, the wired-modem item, both of its full conversions and the revisited redstone relay) crafted in a table with their ingredients consumed while the advanced pattern with a stone instead of gold made nothing, each block broke and dropped exactly one of itself, a stone block answered that there is no computer, an unregistered id was refused, a powered-off computer ran nothing through a load and ten ticks before power-on ran the loaded program, a computer facing north called peripheral.call('right','getType'), getNames('right'), echo and add on the harness block beside it through computercraft:peripheral and printed computercraft:harness, add echo, hi and 5 while the same calls on a plain stone neighbour and on the air above printed nil and a method the harness does not have raised an error, both of the jar's monitor blocks placed beside the computer, reported the exact sixteen-column-wrapped computercraft:mo|nitor type and left a plain stone neighbour answering exactly nil, both monitor recipes crafted (one normal and four advanced) with their ingredients consumed, each monitor dropped itself, a computer placed by hand from two different yaws faced the player both times, the jar's disk drive placed beside the computer and reported the exact sixteen-column-wrapped computercraft:dr|ive type while a stone neighbour answered exactly nil, and peripheral.call('right','isDiskPresent') read false empty and true at the jar's state=full (a floppy inserted), the jar's speaker placed beside the computer and reported the exact sixteen-column-wrapped computercraft:sp|eaker type while a stone neighbour answered exactly nil, and peripheral.call('right','getVolume') reported the artefact's real unknown-method error rather than a number, the jar's printer placed beside the computer and reported the exact sixteen-column-wrapped computercraft:pr|inter type while a stone neighbour answered exactly nil, and its top/bottom tray booleans were accepted and read back, and the jar's redstone relay placed beside the computer at facing=north and reported the exact sixteen-column-wrapped computercraft:re|dstone_relay type from javap's own getType literal while a plain stone neighbour on the left answered exactly nil, and the jar's four modem blocks placed beside the computer and reported the exact sixteen-column-wrapped computercraft:mo|dem type from ModemPeripheral.getType()'s own literal, with isWireless true for both wireless modems and false for the wired modem and a cable with a modem attached, an idle cable with modem=none answering nil, and a plain stone neighbour on the left answering exactly nil, and at 0.2.12 a receiver program suspended at os.pullEvent('modem_message') with an empty terminal resumed on the next tick after modemsend and printed exactly 65536<TAB>hello while the third computer kept exactly its boot lines, and at 0.2.13 a receiver program built local t = {3, 4} and printed exactly 3<TAB>2 from t[1] and #t, a nested indexed assignment read back 9, and a table echoed through peripheral.call indexed and lengthed to 3<TAB>2 while the third computer kept its boot lines, and at 0.2.14 three computers held persistent distinct ids (unchanged across a relaunch), the receiver hosted testsvc and suspended at rednet.receive() until the sender's rednet.send delivered, printing exactly <senderId><TAB>hello while a third receiving computer stayed silent, the sender's rednet.lookup('testsvc') table and hostname lookup both named the receiver, a broadcast reached the third, and rednet.close made isOpen read false, and at 0.2.15 os.startTimer delivered its timer event with the same id it returned (timer<TAB>true after its second, silent before), a cancelled timer never fired while its sentinel did, rednet.receive(nil, 1) answered nil at its timeout, a timed rednet.lookup with no host answered an empty table and nil at its timeout while one with a host answered at once, and os.setAlarm delivered its alarm event, and at 0.2.16 a local function twice(x) printed exactly 42 for twice(21) and a closure counter printed exactly 1<TAB>2 across two calls in one program run while the third computer stayed unchanged, and at 0.2.17 a for-break program printed exactly 1|2|3, a while-break printed exactly 1|2, a nested break exited only the inner loop, and a break inside a function called from a loop was refused with <break> outside loop while the third computer stayed unchanged, and at 0.2.18 a repeat-counter program printed exactly 1|2|3, a body-local-driven until printed exactly 1|2|3, and a break on the second pass printed exactly 1 without evaluating a condition that would have errored, while the third computer stayed unchanged, and at 0.2.19 a multiple-assignment swap printed exactly 2<TAB>1, fewer RHS values padded to 9<TAB>nil, extra RHS values were discarded to 7<TAB>8, and a table-index swap printed exactly 2<TAB>1, while the third computer stayed unchanged, and at 0.2.20 a multiple-returns program printed exactly 1<TAB>2 from pair(), a single target truncated it to 1, a non-last call bound 1<TAB>3, and a zero-return function padded to nil<TAB>nil, while the third computer stayed unchanged, and at 0.2.21 a vararg program printed exactly 1<TAB>2 from f(1, 2) through return ..., print(...) forwarded the pack, a single target truncated it to 1, a non-last ... bound 1<TAB>3, zero varargs padded to nil<TAB>nil, and g(a, ...) printed 9<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.22 a pcall program printed exactly false<TAB>boom for pcall(function() error("boom") end), true<TAB>2 for a successful pcall and true<TAB>1<TAB>2 through multiple returns, while an uncaught error("boom") still stopped its program with the usual error line, while the third computer stayed unchanged, and at 0.2.23 a literals program printed exactly hi<TAB>255<TAB>AB from print([[hi]], 0xff, "\065\066"), a levelled long string printed exactly a]]b, and a hex float with the uppercase-X spelling printed exactly 3<TAB>255, while the third computer stayed unchanged, and at 0.2.24 a generic-for program printed exactly a<TAB>1 from pairs({a = 1}), an ipairs program printed exactly 1<TAB>10|2<TAB>20, and a custom iterator function with explicit state and control printed exactly 1<TAB>v1|2<TAB>v2, while the third computer stayed unchanged, and at 0.2.25 a metamethods program printed exactly x from t.x through a function __index, an __add program printed exactly 7 from the left operand's metamethod, and a callable-table program printed exactly 42 through __call, while the third computer stayed unchanged, and at 0.2.26 a strings program printed exactly HI<TAB>el from print(string.upper("hi"), string.sub("hello", 2, 3)), a format/len/rep program printed exactly n=00042<TAB>5<TAB>abab, and string.find stopped with its blocked(pattern-engine) error (answered at 0.2.37, phase AU), while the third computer stayed unchanged, and at 0.2.27 a table-library program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} table.sort(t) print(t[1], t[2], t[3]), an insert/remove/concat sequence printed exactly 3<TAB>1-9-2, while the third computer stayed unchanged, and at 0.2.28 a math-library program printed exactly 3<TAB>9 from print(math.floor(3.7), math.max(1, 9, 4)), a ceil/abs/min sequence printed exactly 1<TAB>9<TAB>2, and a seeded random sequence printed exactly 55<TAB>78, while the third computer stayed unchanged, and at 0.2.29 an operators program printed exactly 1<TAB>-4 from print(-5 % 3, -7 // 2), a zero-divisor operators program printed exactly nan<TAB>inf from print(5 % 0, 1 // 0), while the third computer stayed unchanged, and at 0.2.30 an os clock program printed exactly true from print(b >= a) over two os.clock() reads, os.version printed CraftOS 1.9, a set computer label read back osprobe through getComputerLabel and its computerLabel alias after a reload, the ingame time/day/epoch comparisons printed true<TAB>true<TAB>true, os.queueEvent delivered osprobe<TAB>42 to a later os.pullEvent and os.pullEventRaw delivered rawprobe<TAB>7, os.sleep printed before|after, os.shutdown printed only shutting and powered the receiver off, os.reboot kept the sender at booting, while the third computer stayed unchanged, and at 0.2.31 a metamethods2 program printed exactly 42 from #t through __len, __unm printed 7, __concat answered L<TAB>R left then right, shared __lt and __eq metatables answered the comparisons with <= and >= through the __lt fallback, __tostring answered TS through tostring() and print, rawget/rawset/rawlen bypassed __index and __len printing 30<TAB>30 and 3<TAB>42, __newindex stored through a proxy table and through the canonical rawset idiom, table.sort ordered through a shared __lt printing 1<TAB>2<TAB>3, and at 0.2.32 a coroutines program printed exactly true<TAB>42 from the first resume of a yield(42) body, a generator resumed true<TAB>1 then true<TAB>2 with status suspended, resume arguments became yield results printing true<TAB>7, true<TAB>50 and true<TAB>101, coroutine.wrap yielded 1 and 2 and returned 3, a body error resumed false<TAB>boom with status dead and a dead resume answered false, segment prints A, B and C each appeared exactly once, while the third computer stayed unchanged, and at 0.2.34 a monitor-term program wrote hi through peripheral.call clear/setCursorPos/write on the right monitor and printed 3<TAB>1 from getCursorPos with the monitor screen reading exactly hi, an overwrite/size/isColor/setTextScale program printed 3<TAB>1|16<TAB>10|false|2 plus the blocked(term-colour-screen) refusal while the monitor held hahello, the advanced monitor at the back answered isColor true with cursor 1<TAB>1 and empty lines, and a timer-suspended monitor write replayed to exactly one landing (haxello, cursor 4<TAB>1) while the third computer stayed unchanged, and at 0.2.36 a peripheral-library program found two monitors with {peripheral.find} printing 2<TAB>back<TAB>right and t[1].write landing hi on the back advanced monitor while the right monitor kept haonce, a filtered find by name right wrote hi to the right monitor and answered computercraft:mo|nitor from the wrapped getType, isPresent and hasType answered true<TAB>false and true<TAB>true<TAB>nil over the six sides, getMethods answered 17<TAB>write, nil and write, a modem find answered 1<TAB>left with wrapped getType computercraft:modem, getName on a plain table answered the bad-peripheral wording, and the third computer stayed unchanged, and at 0.2.37 a patterns program printed exactly 42 from print(string.match("hello 42", "%d+")), match captures key<TAB>val, find positions 3<TAB>4, gmatch words a1|b22|c333, a gsub replacement hello [42] with count 1, and a back-reference plus balanced match abc<TAB>(a(b)c), while the third computer stayed unchanged, and at 0.2.38 a colon-call program printed exactly 42 from local s = "hello 42" print(s:match("%d+")), HELLO 42 with chained len 2 from s:upper() and s:match("%d+"):len(), gmatch words a1|b22 over a for loop, T! from a method definition called by colon, 42 through an index chain, 1<TAB>2 from a multi-return colon pair, and 1 from the colon statement form, while the third computer stayed unchanged, and at 0.2.39 a callsugar program printed exactly 42 from local s = "hello 42" print(s:match "%d+"), exactly 9 from t:m{x=9} with a table sugar argument, hi from print"hi", 9 from a plain table sugar call, 2 from a suffix chained after sugar, and 1 from the sugar statement form, while the third computer stayed unchanged, and at 0.2.40 a library-values program printed exactly HI from local s = string print(s.upper("hi")), exactly HI through the named door, table from print(string), 3<TAB>9 from a stored math library, 1<TAB>2<TAB>3 from a stored table library sort, CraftOS 1.9 from a stored os library, the wrapped monitor type from a stored peripheral library, 13 from enumerating the string library, and false<TAB>true from the colon self refusal, while the third computer stayed unchanged, and at 0.2.41 a libvalues2 program printed exactly 16<TAB>10 from local t = term print(t.getSize()), exactly 16<TAB>10 through the named door, hi from a stored term write, table|table|table from the three bare reads, true<TAB>42|true<TAB>7|suspended from a stored coroutine table resumed twice, 65535 from rednet.CHANNEL_BROADCAST, 29 from enumerating term, and <senderId><TAB>stored through a stored rednet receive answered by a stored rednet send, while the third computer stayed unchanged, and at 0.2.42 a goto program printed exactly ok from goto skip print(bad) ::skip:: print(ok), a backward goto loop counted to 3, an end-of-block label gave the continue idiom 1|3|done, a goto inside a function to its own label returned ok, and a goto out of a while loop printed ok, while the third computer stayed unchanged, and at 0.2.43 a pcall-writeback program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} pcall(function() table.sort(t) end) print(t[1], t[2], t[3]), the direct-builtin pcall(table.sort, t) and parameter-alias pcall(function(x) table.sort(x) end, t) sorts wrote back the same 1<TAB>2<TAB>3, a parameter partial mutation before an error persisted printing false<TAB>x<TAB>9<TAB>1<TAB>2, and a nested parameter chain sorted to 1<TAB>2<TAB>3, and at 0.2.44 a pcall-alias program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} pcall(function(x) local y = x table.sort(y) end, t) print(t[1], t[2], t[3]), a helper-parameter sort (local function g(y) table.sort(y) end with pcall(function(x) g(x) end, t)) wrote back the same 1<TAB>2<TAB>3, an intermediate-local partial mutation before an error persisted printing false<TAB>x<TAB>9<TAB>1<TAB>2, and a wholesale parameter rebind stayed unadopted printing true<TAB>3<TAB>1<TAB>2, and at 0.2.45 a pcall-callret program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} local function id(y) return y end pcall(function(x) local y = id(x) table.sort(y) end, t) print(t[1], t[2], t[3]), a multi-return pick and a call-return helper chain wrote back the same 1<TAB>2<TAB>3, a call-return partial mutation before an error persisted printing false<TAB>x<TAB>9<TAB>1<TAB>2, and the table-field cousin sorted writing back true<TAB>1<TAB>2<TAB>3, and at 0.2.46 a pcall-field program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} pcall(function(x) local box = {v = x} table.sort(box.v) end, t) print(t[1], t[2], t[3]), a nested-field sort (box.w.v) and a field-through-helper sort wrote back the same true<TAB>1<TAB>2<TAB>3, a direct field mutation printed true<TAB>9<TAB>1<TAB>2, a field partial mutation before an error persisted printing false<TAB>x<TAB>9<TAB>1<TAB>2, table.insert through the field printed true<TAB>3<TAB>1<TAB>2<TAB>4, and a call return into a constructor field stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and at 0.2.47 a pcall-nested program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} local function id(y) return y end pcall(function(x) local y = id(id(x)) table.sort(y) end, t) print(t[1], t[2], t[3]), a triple nest and a nested-through-helper sort wrote back the same true<TAB>1<TAB>2<TAB>3, a nested partial mutation before an error persisted printing false<TAB>x<TAB>9<TAB>1<TAB>2, an equal-content inner table and a fresh-copy inner return stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and a nested call as the protected argument stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and at 0.2.48 a pcall-direct program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} local function id(y) return y end pcall(function(x) table.sort(id(x)) end, t) print(t[1], t[2], t[3]), a double nest and a helper-return insert wrote back true<TAB>1<TAB>2<TAB>3 and true<TAB>3<TAB>1<TAB>2<TAB>4, a direct-insert partial mutation before an error persisted printing false<TAB>x<TAB>4<TAB>9, an equal-content table and a fresh-copy return stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and a direct call as the protected builtin argument stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and at 0.2.49 a pcall-return program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, x) table.sort(y) end, t) print(t[1], t[2], t[3]), a triple pcall chain and a pcall-return insert wrote back true<TAB>1<TAB>2<TAB>3 and true<TAB>3<TAB>1<TAB>2<TAB>4, a pcall-return partial mutation before the inner error persisted printing false<TAB>9<TAB>1<TAB>2, an equal-content return and a fresh-copy return stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and a field as the inner protected argument sorted writing back true<TAB>1<TAB>2<TAB>3, and at 0.2.50 a pcall-field-argument program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) end, t) print(t[1], t[2], t[3]), a nested field path, a field assignment and a direct sort inside the inner function wrote back true<TAB>1<TAB>2<TAB>3, a field-argument partial mutation before the inner error persisted printing true<TAB>9<TAB>1<TAB>2, a wrong-field argument, an equal-content field value and a tracked-root field argument stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.51 a pcall-nested-call-argument program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} local function id(y) return y end pcall(function(x) local ok2, y = pcall(function(z) return z end, id(x)) table.sort(y) end, t) print(t[1], t[2], t[3]), a double nest and a direct sort inside the inner function wrote back true<TAB>1<TAB>2<TAB>3, a nested-call-argument partial mutation before the inner error persisted printing true<TAB>9<TAB>1<TAB>2, an equal-content nested-call argument, a fresh-copy nested return and a truncation-first-fresh nested multi-return stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.52 a pcall-direct-argument program printed exactly 1<TAB>2<TAB>3 from local t = {3, 1, 2} local function id(y) return y end pcall(function(x) pcall(table.sort, id(x)) end, t) print(t[1], t[2], t[3]), a double nest and a helper-return sort and insert wrote back true<TAB>1<TAB>2<TAB>3 and true<TAB>3<TAB>1<TAB>2<TAB>4, a direct-argument sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, an equal-content table, a fresh-copy return and a truncation-first-fresh pick stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.53 a pcall-nested-second program printed exactly true<TAB>1<TAB>2<TAB>3 from local function two(y) return {9}, y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2 = pcall(function(a, b) table.sort(b) end, two(x)) end, t) print(ok, t[1], t[2], t[3]), a receiver and helper-return sort wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through the second parameter printed true<TAB>4<TAB>3<TAB>1<TAB>2<TAB>9, a nested-second sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and sorting through the fresh first parameter, a fresh second value and an equal-content second value stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.54 a pcall-method-argument program printed exactly true<TAB>1<TAB>2<TAB>3 from local obj = {} function obj:two(y) return {9}, y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2 = pcall(function(a, b) table.sort(b) end, obj:two(x)) end, t) print(ok, t[1], t[2], t[3]), a receiver and helper-return sort wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through the second parameter printed true<TAB>4<TAB>3<TAB>1<TAB>2<TAB>9, a method-argument sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and sorting through the fresh first parameter, a fresh second value and an equal-content second value stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.55 a pcall-method-builtin program printed exactly true<TAB>1<TAB>2<TAB>3 from local obj = {} function obj:id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, obj:id(x)) end, t) print(ok, t[1], t[2], t[3]), a helper-return sort wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through a method target printed true<TAB>3<TAB>1<TAB>2<TAB>4, a method-builtin sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and a fresh method return and an equal-content method argument stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.56 a pcall-vararg-method program printed exactly true<TAB>1<TAB>2<TAB>3 from local obj = {} function obj:id(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, obj:id(x)) end, t) print(ok, t[1], t[2], t[3]), a helper-receives sort wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through a vararg method target printed true<TAB>3<TAB>1<TAB>2<TAB>4, a vararg-method sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and a fresh vararg return and an equal-content vararg argument stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.57 a pcall-vararg-direct program printed exactly true<TAB>1<TAB>2<TAB>3 from local function idv(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, idv(x)) end, t) print(ok, t[1], t[2], t[3]), a helper-forward sort wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through a plain vararg identity printed true<TAB>3<TAB>1<TAB>2<TAB>4, a vararg-direct sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and a fresh vararg return and an equal-content vararg argument stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.58 a pcall-pick program printed exactly true<TAB>1<TAB>2<TAB>3 from local obj = {} function obj:pick(...) local a, b = ... return b end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, obj:pick(9, x)) end, t) print(ok, t[1], t[2], t[3]), a plain pick wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through a picked local printed true<TAB>3<TAB>1<TAB>2<TAB>4, a pick sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and a fresh second pack value and a rebound picked local stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.59 a pcall-call-index program printed exactly true<TAB>1<TAB>2<TAB>3 from local function wrap(y) return {y} end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, wrap(x)[1]) end, t) print(ok, t[1], t[2], t[3]), a helper-return sort wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through an indexed target printed true<TAB>3<TAB>1<TAB>2<TAB>4, a call-index sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and a fresh element and a computed key stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and at 0.2.60 a pcall-field-return program printed exactly true<TAB>1<TAB>2<TAB>3 from local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local function get() return box end pcall(table.sort, get().v) end, t) print(ok, t[1], t[2], t[3]), a helper-return sort wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through the field return printed true<TAB>3<TAB>1<TAB>2<TAB>4, a field-return sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and a fresh field and a computed key stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and at 0.2.61 a pcall-deep-field-return program printed exactly true<TAB>1<TAB>2<TAB>3 from local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local function get() return box end pcall(table.sort, get().w.v) end, t) print(ok, t[1], t[2], t[3]), a helper-return sort wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through the deep field return printed true<TAB>3<TAB>1<TAB>2<TAB>4, a deep-field-return sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and a fresh inner field and a computed inner key stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and at 0.2.63 a pcall-helper-field program printed exactly true<TAB>1<TAB>2<TAB>3 from local function get(b) return b.v end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = get(box) table.sort(y) end, t) print(ok, t[1], t[2], t[3]), a helper-return sort on the second parameter wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through the helper-returned field printed true<TAB>3<TAB>1<TAB>2<TAB>4, a helper-return-field sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and a fresh field, a rebound field, an equal-content unregistered twin and a computed argument stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and at 0.2.64 a pcall-whole-root program printed exactly true<TAB>1<TAB>2<TAB>3 from local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3]), an assignment receiver wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through the receiving local's field printed true<TAB>3<TAB>1<TAB>2<TAB>4, a whole-root sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and a fresh field and an equal-content twin stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and at 0.2.65 a pcall-chain-return program printed exactly true<TAB>1<TAB>2<TAB>3 from local function w(b) return b end local function o(b) return w(b) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = o(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3]), an assignment receiver wrote back the same true<TAB>1<TAB>2<TAB>3, an insert through the forwarded field printed true<TAB>3<TAB>1<TAB>2<TAB>4, a chain-return sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and an equal-content twin and a value before the forwarding call stayed copy-local printing true<TAB>3<TAB>1<TAB>2, and at 0.2.66 a pcall-computed-key program printed exactly true<TAB>1<TAB>2<TAB>3 from local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) local k = \"v\" table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3]), an insert through the computed key printed true<TAB>3<TAB>1<TAB>2<TAB>4, a computed-key sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, an assignment receiver wrote back the same true<TAB>1<TAB>2<TAB>3, a call-returned key adopted the same true<TAB>1<TAB>2<TAB>3, and a differing key stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged, and at 0.2.70 a pcall-method-second program printed exactly true<TAB>1<TAB>2<TAB>3 from local t={3,1,2} local ok=pcall(function(x) local o={v=x} o.pair=function(self) return {9}, self.v end pcall(function(a,b) table.sort(b) end, o:pair()) end,t) print(ok,t[1],t[2],t[3]), an insert through the second parameter printed true<TAB>3<TAB>1<TAB>2<TAB>4, a method-second sort before an error persisted printing false<TAB>1<TAB>2<TAB>3, and a rebound second parameter and an equal-content twin stayed copy-local printing true<TAB>3<TAB>1<TAB>2, while the third computer stayed unchanged"
