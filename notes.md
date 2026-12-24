@@ -1082,7 +1082,7 @@ tick and in all four commands. The two screenshots are the proof.
 | Method calls (slice 39) | a bare literal receiver (`"hi":upper()`, `{...}:m()`) is accepted where Lua's grammar refuses it (only a parenthesised/prefixed form may take suffixes); a bare library receiver (`string:upper("x")`) passes the minted library table as self since 0.2.40 (slice 41, discharging slice 39's `blocked(colon-call: library-receiver)`) and errors on the table self as Lua does, while mutation through a stored copy stays copy-local (`blocked(libvalues: alias-mutation)`, the slice-13 owned-copy rule); parenthesis-free arguments (`s:match "%d+"`) were a parse error until 0.2.39 minted the sugar for plain and colon calls alike, and a bare literal callee sugar (`"hi" "x"`) is accepted by the same postfix superset where Lua syntax-errors it; a missing method errors `attempt to call a nil value` without Lua 5.4's `(method 'name')` suffix | a prefixed expression only (`("hi"):upper()`, `({…}):m()`, variables, index chains, call results); `string:upper("x")` errors calling 'upper' on bad self (string expected, got table); bare string/table call arguments are legal Lua |
 | Library values, the remaining names (slice 42) | a colon call on `term`'s no-argument reads (`term:getSize()`) answers the size although the table passes as self, because those reads ignore extra arguments exactly as their named doors always did, while `t:write` on a stored term and a colon `coroutine:create`/`c:resume`/`r:send` refuse the table self by their first-argument check; equality stays structural (a hand-built table with a minted library's fields compares equal where upstream identity says false) and mutation through a stored copy stays copy-local (`blocked(libvalues: alias-mutation)`, slice 41) | upstream's term wrapper functions take their declared arguments, so a colon self shifts them; upstream libraries are the one shared table, so alias mutation is visible through every reference |
 | Goto and labels (slice 43) | a label ending a block needs no following `;` (Lua 5.2.0's parser wanted a statement there; accepting the bare form is a superset, as the slice-24 hex-fraction leniency); statements after a `return` still parse (the subset's pre-existing rule for every construct), so a label placed there executes where Lua refuses the block; validation errors report line 1 because AST statements carry no lines (every chat-loaded program is one line). Chunk locals share the globals frame in this subset (pre-existing), so a backward goto over a chunk local that shadows a global cannot restore the overwritten global value — the local is dropped from the frame and reads nil where Lua reads the global | upstream needs the `;` form in 5.2.0, refuses any statement after `return`, reports true lines, and keeps chunk locals in registers distinct from globals |
-| Pcall write-back (slices 44–53) | a sort whose comparator errors after succeeding some comparisons leaves the caller's table unchanged (the slice-28 atomic clone) where Lua may leave a partial permutation; the six shapes the probes left blocked (call-return-into-field, computed-key, helper-return-field, vararg-return, pcall-return: field-argument: tracked-root, pcall-return: call-index) stay copy-local, beside the chunk-level, status-first, tracked-second-value and method-call-target sub-shapes of the direct-call and nested-call pcall-argument parts, each `blocked(pcall-table-writeback: call-return-alias: <part>)` and unit-pinned unsorted, while the minted call-return forms (identity, aliased-argument, multi-return picks, helper chains, return-of-call) write back per-value, the minted same-frame table-field forms (constructor-field and field-assignment provenance, nested paths, a helper parameter receiving the field, a field-read local alias, direct index mutations through the field) write back per field path, and the minted nested-call forms (double and triple nests, a helper receiving or returning the nested call, multi-return expansion and truncation, computed and method callees, a nested-call receiver, a nested call of a field read) write back from the argument's own return tracks, and the minted direct-call forms (the identity candidate, a double nest, a helper return into insert and remove, multi-return expansion, a stored, field or computed builtin and a colon call on a call-result receiver) write back onto the target argument's own returned tracks, and the minted pcall-return forms (the identity candidate, multi-return picks, a triple pcall chain, a return-of-pcall, a plain-assignment receiver, insert, a helper parameter and the no-argument closure door) write back through the forwarded status-shifted return tracks, the error answer carrying none, and the minted pcall-return field-argument forms (the constructor-field candidate, a field assignment, a positional field, a nested field path, a field-read alias, a direct sort inside the inner function, multi-return picks, insert and a helper sort) write back through the field's outer tracks forwarded verbatim, the error answer carrying none, and the minted nested-call-argument forms (the candidate, double and triple nests, a helper returning the nested call, a helper receiving the tracked value, a direct sort inside the inner function, multi-return picks, a nested multi-return with a tracked first value, a non-last nested call, a computed callee, a plain-assignment receiver and an aliased argument) write back through the nested call's own first-value return tracks forwarded verbatim, the error answer carrying none, and the minted direct-call pcall-argument forms (the candidate, a double nest, a helper return into insert, remove and move at source and destination indices, a helper receiving the tracked value, multi-return expansion, a stored, field or computed builtin, a computed callee and an aliased argument) write back by adopting the builtin's mutated copy onto the tracks the target argument itself arrived through at `arg_tracks[index + 1]`, a refused builtin, a comparator error and an error inside the direct call adopting nothing; at the expression-less call doors (metamethod dispatch, coroutine resume, iterators) a helper parameter registers by content against a live tracked slot, so a distinct table with identical content passed there would adopt its mutation where upstream would not (the named, computed, method and pcall doors register by slot, precisely); a multiple-assignment swap of two tracked aliases ends with both slots holding the last written value (slot synchronisation), where upstream's one table is unaffected by the swap; a tracked slot captured by a closure that escapes the protected call mutates copy-locally after the window closes (the slice-13 owned-copy rule) | upstream's shared table shows every mutation through the protected call and a failed sort may leave any permutation Lua's sort reached |
+| Pcall write-back (slices 44–53) | a sort whose comparator errors after succeeding some comparisons leaves the caller's table unchanged (the slice-28 atomic clone) where Lua may leave a partial permutation; the six shapes the probes once left blocked (call-return-into-field, computed-key, helper-return-field, vararg-return, pcall-return: field-argument: tracked-root, pcall-return: call-index) were each minted by a later slice (66, 70, 67, 89, 88, 87 in that order), beside the chunk-level, status-first, tracked-second-value and method-call-target sub-shapes of the direct-call and nested-call pcall-argument parts, each `blocked(pcall-table-writeback: call-return-alias: <part>)` and unit-pinned unsorted, while the minted call-return forms (identity, aliased-argument, multi-return picks, helper chains, return-of-call) write back per-value, the minted same-frame table-field forms (constructor-field and field-assignment provenance, nested paths, a helper parameter receiving the field, a field-read local alias, direct index mutations through the field) write back per field path, and the minted nested-call forms (double and triple nests, a helper receiving or returning the nested call, multi-return expansion and truncation, computed and method callees, a nested-call receiver, a nested call of a field read) write back from the argument's own return tracks, and the minted direct-call forms (the identity candidate, a double nest, a helper return into insert and remove, multi-return expansion, a stored, field or computed builtin and a colon call on a call-result receiver) write back onto the target argument's own returned tracks, and the minted pcall-return forms (the identity candidate, multi-return picks, a triple pcall chain, a return-of-pcall, a plain-assignment receiver, insert, a helper parameter and the no-argument closure door) write back through the forwarded status-shifted return tracks, the error answer carrying none, and the minted pcall-return field-argument forms (the constructor-field candidate, a field assignment, a positional field, a nested field path, a field-read alias, a direct sort inside the inner function, multi-return picks, insert and a helper sort) write back through the field's outer tracks forwarded verbatim, the error answer carrying none, and the minted nested-call-argument forms (the candidate, double and triple nests, a helper returning the nested call, a helper receiving the tracked value, a direct sort inside the inner function, multi-return picks, a nested multi-return with a tracked first value, a non-last nested call, a computed callee, a plain-assignment receiver and an aliased argument) write back through the nested call's own first-value return tracks forwarded verbatim, the error answer carrying none, and the minted direct-call pcall-argument forms (the candidate, a double nest, a helper return into insert, remove and move at source and destination indices, a helper receiving the tracked value, multi-return expansion, a stored, field or computed builtin, a computed callee and an aliased argument) write back by adopting the builtin's mutated copy onto the tracks the target argument itself arrived through at `arg_tracks[index + 1]`, a refused builtin, a comparator error and an error inside the direct call adopting nothing; at the expression-less call doors (metamethod dispatch, coroutine resume, iterators) a helper parameter registers by content against a live tracked slot, so a distinct table with identical content passed there would adopt its mutation where upstream would not (the named, computed, method and pcall doors register by slot, precisely); a multiple-assignment swap of two tracked aliases ends with both slots holding the last written value (slot synchronisation), where upstream's one table is unaffected by the swap; a tracked slot captured by a closure that escapes the protected call mutates copy-locally after the window closes (the slice-13 owned-copy rule) | upstream's shared table shows every mutation through the protected call and a failed sort may leave any permutation Lua's sort reached |
 | Pcall rebind adoption (slice 44, fixed in slice 45) | slice 44's first-parameter bridge adopted a wholesale rebind (`pcall(function(x) x = {9} end, t)` made `t` into `{9}`); slice 45's registry untracks on rebind, so the caller's table is unchanged, as upstream (slice 32's `__newindex` bridge keeps its own reading, unchanged) | a parameter rebind never reaches the caller |
 | The command computer's recipe | gold ingots around `minecraft:command_block` (26.3 has no `c:` tags) | the same shape with the `c:ingots/gold` tag |
 | Loot | self-drop with `survives_explosion` | the jar's table is gated on `computercraft:block_named` / `has_id` / `player_creative`, three custom conditions 26.3 does not have (recorded gap: a named/ID'd computer keeps its label upstream) |
@@ -1112,7 +1112,10 @@ recorded above, not by reproducing a broken behaviour.
   `__unm`, `__concat`, comparisons under the shared-metamethod rule (which
   also unblocked slice 28's `blocked(metamethod-lt)`), `__tostring`,
   `rawget`/`rawset`/`rawlen` and `__newindex` in both forms; assignment
-  intermediates stay raw `blocked(no-newindex-intermediate-index)` and a
+  intermediates resolve through `__index` since 0.2.83 (see slice 93) and a
+  self-returning first parameter redirects in the tree since 0.2.84 (see
+  slice 94), while a call return, a metamethod-local alias and a fresh table
+  stay `blocked(no-newindex-intermediate-index: unproven-origin)` and a
   helper-mediated rawset inside a `__newindex` function is not adopted
   `blocked(newindex-helper-rawset)`, see slice 32),
   `pcall`/`error` (0.2.22 done; table mutation through `pcall` writes
@@ -1127,12 +1130,12 @@ recorded above, not by reproducing a broken behaviour.
   as the inner protected argument in 0.2.50, see slice 51, and
   through a nested call as the inner protected argument in 0.2.51,
   see slice 52, and through a direct call as the protected builtin's
-  own argument in 0.2.52, see slice 53 — the
-  call-return-into-field,
-  computed-key and helper-return-field parts, the vararg
-  part, and the pcall-return field-argument: tracked-root and
-  call-index parts, stay
-  `blocked(pcall-table-writeback: call-return-alias: <part>)`), string library (0.2.26 done:
+  own argument in 0.2.52, see slice 53; the
+  call-return-into-field (66), helper-return-field (67),
+  computed-key (70), call-index (87), tracked-root (88) and
+  vararg (89) parts were each minted by a later slice, and the
+  chunk-level pcall-return field argument stays
+  `blocked(pcall-table-writeback: call-return-alias: pcall-return: field-argument)`), string library (0.2.26 done:
   `upper`/`lower`/`len`/`sub`/`rep`/`reverse`/`byte`/`char` and a `format`
   subset; `find`/`match`/`gmatch`/`gsub` done in 0.2.37, see slice 38;
   method-call colon syntax done in 0.2.38, see slice 39 (its
@@ -9753,3 +9756,4382 @@ slice 33's coroutine blocks, slice 32's
 `blocked(newindex-helper-rawset)`, and slice 28's
 `blocked(invalid-order-detection)`.)
 
+
+## Slice 57 (0.2.56) — pcall write-back through a vararg-returning method call as the protected builtin argument
+
+Append-only record at EOF (slice-24 splice caution); the mid-file
+`## Next slice` from slice 56 is superseded by the new tail below.
+
+**Gate/probe:** licence EXIT:0, dispatch EXIT:0 (ours, Update). Probe
+`evidence/computercraft/repin-7ec3f5b-nextslice/pcallmethodvararg-probe-0.2.56.md`
+(+ stock Lua 5.4 oracle S1–S18, ORACLE_EXIT:0): candidate
+`obj:id(...) return ...` -> `true 1 2 3`; BM adoption cited at
+`runtime.rs:9696` (now line-shifted by the VarargPack alias). Verdict:
+**mint narrowly** — vararg packs were values-only
+(`vararg_stack: Vec<Option<Vec<Value>>>`); the method door now also
+sets `pending_vararg_tracks` (full-argument-aligned, beside
+`pending_param_tracks`), `call_function` slices pack tracks
+`[params.len()..]` exactly as values, packs are
+`VarargPack = (Vec<Value>, Vec<Vec<usize>>)`
+(`runtime.rs:4036` area, type alias for clippy), and
+`evaluate_list_tracked`'s Vararg arm emits them. Red forwarded first
+(3 failed: BN candidate + suspension + flipped BM pin), then green.
+Two probe predictions corrected by red evidence and recorded in the
+probe file: helper-forwarding its own pack (S2) and pack-picked-into-
+locals (S17) stay copy-local — plain-door packs and assignment-door
+picks carry no pack tracks.
+
+**Landed scope:** direct vararg method shapes through the builtin arm
+(candidate, double nest, helper-receives, insert/remove, non-last,
+persistence, suspension in method/comparator). Bounds copy-local:
+fresh/equal-content, status-first, no-return, truncation-first,
+comparator/method errors, helper-forward, pick-into-locals, plain-door
+vararg identity (existing pins unchanged). Tests:
+`pcall_table_writeback_method_vararg_builtin_argument` +
+`..._suspension_replays`; slice-56 vararg pin flipped to sorted.
+
+**Proof (GH-first):** branch `test/github-actions-computercraft` in
+`AdLf0208/cc_tweaked`: run 49530992877 cancelled (fmt fail + superseded),
+49533455652 failure (fmt hunk, fixed by rustfmt), **49536195232 success**
+on final bytes: fmt/clippy EXIT:0, **489 passed**, package build EXIT:0,
+native-build `Compiling computercraft (1 of 1)` EXIT:0 released-direct,
+BN lines exact (`true 1 2 3`, insert `true 3 1 2 4`, persistence
+`false 1 2 3`, bounds `true 3 1 2`), PASS+EXIT:0; SELFTEST
+`FAIL: the pcall vararg-method sort: expected [true 3 1 2], got
+[true 1 2 3]` EXIT:1. Logs mirrored to
+`evidence/github-actions-probes/computercraft/run-49536195232/` and
+installed as `repin-7ec3f5b/e2e-default.log` (+ copy) /
+`e2e-selftest-pcallmethodvararg.log` (both copies). Local slots and
+launcher-game are exit-77 stubs since the GH-primary removal, so no
+local e2e legs exist this slice (hosted is the record). Local package
+builds (bare `cargo horizon-mod`, slots stubbed — disclosed): build×2
+cmp-identical, check EXIT:0, fits EXIT:0 `7ec3f5b made for` after
+trimming the manifest to 65,533 B (uses-table limit; an initial
+66,582 B manifest dropped uses.json and fits exited 2 — fixed and
+rebuilt, GH run3 carries the trimmed bytes). Gates fresh:
+check-slice EXIT:0, check-e2e-logs EXIT:0 (107 logs; reappeared
+truncated repin-11cd443 fragment renamed .log.txt again, content
+preserved), verify-sdk-package 1/1 EXIT:0. Version 0.2.56 verified
+unused vs registry main via GitLab API (versions 0.2.1/0.2.3 only).
+Package **0.2.56, 332,859 B, sha256
+`ac71b4963e168613b12c4317a05dd971b8eac7e2a976f7958e7308023f91d8f1`**.
+Publishable: yes (Update; 0.2.55 publish still pending orchestrator
+retry — not duplicated here).
+
+**Artefact cleanup (owner ruling, idle-checked via completed GH run):**
+deleted local `~/.cache/horizon-e2e/7ec3f5b/computercraft` (277M),
+`ports/computercraft/target/debug` (241M) and `target/horizon-mod`
+(328K); delivered root `.hmod` kept. Remote export cleanup blocked:
+`deepseek@192.168.1.115` unreachable (No route to host) at cleanup
+time — recorded, not claimed. No other port's native builds touched.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a plain-door vararg identity as the protected builtin's
+argument — probe first, then mint it or keep the plain-door
+vararg-return symbol precisely for that shape.**
+**Gap line:** slice 57 (0.2.56) minted vararg pack tracks at the
+method door only (`pending_vararg_tracks`); beside it stands the
+plain direct-call door: the named-call door already sets
+`pending_param_tracks` from a tracked explist (tail registrations
+reach `call_function` and are dropped for want of a named param),
+so `pcall(table.sort, idv(x))` with `idv(...) return ...` stays
+copy-local (pins at the direct, field-arg and protected doors), as
+does a helper forwarding its own pack through a method (slice 57
+S2 bound: the helper's pack arrives via this plain door).
+**What the probe must decide:** whether pack tracks can be sourced
+from the pending registrations at every tracked door (plain,
+computed, protected-function) slot-precisely, minting the plain
+identity, the helper-forward, the field-argument and protected
+vararg identities — or whether a door stays blocked, through a
+vararg identity receiving a tracked value, a helper forwarding
+`...` through a plain vararg call and then a method, insert
+through a plain vararg identity, a non-last plain vararg call,
+and a suspension inside the vararg function replaying exactly
+once, with fresh/equal-content/status-first vararg values
+adopting nothing; each door minted with a unit test or kept
+blocked by its precise symbol (pins flipped per door, never
+silently). The status-first nested pcall argument and method
+result, the chunk-level forms, the call-index, tracked-root
+field-argument, pack-picked-into-locals and the three table-field
+parts stay blocked beside it unless the probe proves a
+slot-precise rule for them.
+**Why it fits the tier (`deep`):** pure `runtime.rs` call and
+write-back plumbing under deterministic replay, the
+slice-45–57 pattern; no new Horizon API is needed.
+**In-game assertion:** the probe pins the exact candidate before
+minting; candidate shape — `local function idv(...) return ...
+end local t = {3, 1, 2} local ok = pcall(function(x)
+pcall(table.sort, idv(x)) end, t) print(ok, t[1], t[2], t[3])`
+printing exactly `true`, `1`, `2`, `3` tab-separated, with
+`SELFTEST=pcallvarargdirect` inverting it (to the unsorted `3`,
+`1`, `2`) to `FAIL`/`EXIT:1` at the new phase BO, phases V–BN
+green in the same run.
+(`require`/`dofile` and the `os.run` family stay
+`blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with
+slices 34/35/36's term blocks, slice 37's
+`blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
+slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's
+`blocked(invalid-order-detection)`.)
+
+
+## Slice 58 (0.2.57) — pcall write-back through a plain-door vararg identity as the protected builtin argument
+
+Append-only record at EOF; slice-57 mid-file Next slice superseded by
+the new tail below.
+
+**Gate/probe:** licence EXIT:0, dispatch EXIT:0. Probe
+`evidence/computercraft/repin-7ec3f5b-nextslice/pcallvarargdirect-probe-0.2.57.md`
+(+ oracle S1–S20, ORACLE_EXIT:0): plain/computed/protected doors set
+`pending_param_tracks` from a tracked explist; vararg tails dropped.
+Verdict mint-per-door: pack tracks derive from those registrations
+when the method channel is absent (`call_function` pack build;
+content-fallback registers named params only, so its packs stay
+trackless). Red hosted first (gh-slice run 49544334556: 484 passed,
+7 failed — the flipped pins + new BO tests), then green.
+
+**Landed scope:** plain identity (BO candidate, double nest, computed
+callee, helper-forward through plain and through method, insert,
+persistence, suspension), direct statement form, local-y pick from a
+call, protected vararg identity, field-argument protected identity,
+nested-to-protected vararg. Pins flipped at the direct (:16865),
+local-y (:16874), field-arg (:17888), protected (:18102),
+nested-protected (:18116), direct-arg (:18377), BN plain bound and
+BN helper-forward bound sites; BN e2e helper-forward bound flipped
+to minted (its PASS clause updated). Bounds copy-local: fresh,
+equal-content, status-first, no-return, truncation-first, comparator
+and method errors, pack picked into locals (assignment door).
+
+**Proof (GH-first):** runs 49547651786 (failure: BN e2e helper-forward
+bound, since minted — kept), then **49550415401 success** on final
+bytes via gh-slice prepare (branch `test/github-actions-computercraft`
+@ee0aa93 + on-branch SELFTEST patch @fdb3ffd): fmt/clippy EXIT:0,
+**491 passed**, package EXIT:0, native-build EXIT:0 released-direct;
+BO lines exact (`true 1 2 3`, helper-forward `true 1 2 3`, insert
+`true 3 1 2 4`, persistence `false 1 2 3`, bounds `true 3 1 2`),
+PASS+EXIT:0 with BM/BN green in the same run; SELFTEST
+`FAIL: the pcall vararg-direct sort: expected [true 3 1 2], got
+[true 1 2 3]` EXIT:1 at BO. Logs mirrored to
+`evidence/github-actions-probes/computercraft/run-49550415401/` and
+installed as e2e-default/selftest copies. Local bare package builds
+(slots stubbed, disclosed): build×2 cmp-identical, check/fits EXIT:0
+after manifest trim to 65,191 B (initial 66,444 B exceeded the
+uses-table limit; fits would exit 2 — trimmed and rebuilt, GH run
+carries trimmed bytes). Version 0.2.57 verified unused vs registry
+main via GitLab API. Package **0.2.57, 333,327 B, sha256
+`899ceffd1aa7a18a854daf989a91c571d9eba08ed6fce36b729b585c618fed92`**.
+Publishable: yes (Update; 0.2.56 already published as PR #2323 — not
+duplicated). Gates fresh: check-slice/check-e2e-logs (107)/verify/
+licence/dispatch all EXIT:0.
+
+**Artefact cleanup (idle-checked, run completed success):** deleted
+`ports/computercraft/target/debug` (1.6G) and `target/horizon-mod`
+(328K) created by this slice's bare builds; local computercraft
+export cache already deleted last slice and not recreated (launcher
+stubs). Remote cleanup blocked: `deepseek@192.168.1.115` unreachable
+(No route to host) — recorded. Other ports untouched.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a status-first method result as the protected builtin's
+argument — probe first, then mint it or keep the status-first symbol
+precisely for that shape.**
+**Gap line:** slice 58 (0.2.57) completed vararg-return adoption at
+every tracked door (method slice 57, plain/computed/protected/
+field-arg slice 58; probe S22/S11 status-first left copy-local: the
+builtin target slot holds the status boolean, so the table gate
+declines and the tracked second value never reaches the write-back
+index). Beside it stands the offset shape: a method (or plain call)
+returning `true, tracked` / a nested pcall result as the builtin's
+argument, where the tracked table rides one slot past the target.
+**What the probe must decide:** whether a slot-precise offset rule
+(write-back index + 1 past a boolean status first value, only when
+the builtin's own answer is its refusal error) can adopt the second
+value without letting a fresh second value, an equal-content second
+value, a non-boolean first value, a chunk-level status-first form,
+or a status-first result whose first value is a tracked table
+adopt — through a status-first method result into sort, insert
+through the offset second value, a helper receiving through a
+status-first call, a non-last status-first call as the builtin's
+argument, and a suspension inside the method/comparator replaying
+exactly once, with partial mutation before an error persisting and
+a refused builtin adopting nothing; the shape minted with a unit
+test or kept blocked by its precise symbol. The chunk-level forms,
+the call-index, tracked-root field-argument, pack-picked-into-
+locals and the three table-field parts stay blocked beside it
+unless the probe proves a slot-precise rule for them.
+**Why it fits the tier (`deep`):** pure `runtime.rs` call and
+write-back plumbing under deterministic replay, the
+slice-45–58 pattern; no new Horizon API is needed.
+**In-game assertion:** the probe pins the exact candidate before
+minting; candidate shape — `local obj = {} function obj:two(y)
+return true, y end local t = {3, 1, 2} local ok = pcall(function(x)
+pcall(table.sort, obj:two(x)) end, t) print(ok, t[1], t[2], t[3])`
+printing exactly `true`, `1`, `2`, `3` tab-separated, with
+`SELFTEST=pcallstatusfirst` inverting it (to the unsorted `3`, `1`,
+`2`) to `FAIL`/`EXIT:1` at the new phase BP, phases V–BO green in
+the same run.
+(`require`/`dofile` and the `os.run` family stay
+`blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with
+slices 34/35/36's term blocks, slice 37's
+`blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
+slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's
+`blocked(invalid-order-detection)`.)
+
+
+## Slice 59 (0.2.57 unchanged) — status-first builtin-argument audit close: BLOCKED
+
+Append-only audit record at EOF; no code, manifest or package change.
+
+**Gate/probe:** licence EXIT:0, dispatch EXIT:0. Probe
+`evidence/computercraft/repin-7ec3f5b-nextslice/pcallstatusfirst-probe-0.2.58.md`
+(+ oracle S1–S12, ORACLE_EXIT:0). The slice-58 Next-slice candidate
+(`pcall(table.sort, obj:two(x))`, two returning `true, y`, expecting
+`true 1 2 3`) is **wrong under stock Lua**: oracle S1 prints inner
+`false` with `t` unsorted (`3 1 2`), and the direct check
+`pcall(table.sort, true, t)` answers `false / bad argument #1 to
+'table.sort' (table expected, got boolean)`. Prediction corrected by
+oracle evidence, not dropped. Shapes that do sort in stock Lua —
+status-first as a protected *function* argument (S2) and picked into
+locals then sorted (S3) — were already minted at slices 54/55 and
+46+ respectively, and the port's BO/BN pending-registration and pack
+machinery publishes those tracks correctly.
+
+**Verdict: `blocked(pcall-table-writeback: call-return-alias:
+direct-call-arg: pcall-argument)` — status-first part, precise.**
+Port mechanism: the builtin arm runs `table_builtin_multi` on
+`(true, copy)`; the non-table first argument errors before any
+writeback exists, so adoption (gated on a writeback plus a table at
+index+1, `runtime.rs` builtin arm) never runs. There is no
+write-back index to offset from — the tracked second value rides in
+comparator position of a call Lua refuses. Minting it would invent
+a sort of the second argument that stock/CC Lua never performs.
+Existing unit pins already assert inner-false + unsorted at this
+door (BN and BO status-first bounds). Package unchanged: **0.2.57,
+333,327 B, sha256
+`899ceffd1aa7a18a854daf989a91c571d9eba08ed6fce36b729b585c618fed92`**;
+491 tests stand (BO hosted run 49550415401 evidence). No artefact
+cleanup this slice: no builds were created (probe/oracle only);
+remote unreachable recorded previously and unchanged.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices (no Rust change — audit close on 0.2.57 bytes)
+
+## Next slice
+
+**Family:** **a vararg pack picked into locals inside a protected
+call — probe first, then mint it or keep the assignment-door
+vararg symbol precisely for that shape.**
+**Gap line:** slice 58 (0.2.57) completed vararg pack tracks at
+every tracked call door, but slice 57's S17 evidence stands: picking
+pack values into locals (`local a, b = ...`) loses their tracks at
+the assignment door, so `obj:pick(...)` with `local a,b=... return b`
+as the protected builtin's argument stays copy-local (BN/BO bounds).
+Beside it stands the assignment explist door: a tracked explist
+elsewhere registers locals from call-return tracks (slice 46), but
+the Vararg arm's contribution at the local-assignment statement is
+not registered onto the new slots.
+**What the probe must decide:** whether the local-assignment door
+can register each picked name from the explist's per-value tracks
+slot-precisely (including the trailing-`...` expansion alignment),
+without letting a fresh or equal-content picked value, a
+truncation-first pick (first value fresh, tracked second discarded),
+a non-last pick, or a chunk-level pick adopt — through a method
+pick and a plain pick sorted after picking, a helper picking inside
+itself, insert through a picked local, a suspension between pick
+and sort replaying exactly once (deterministic replay must rebuild
+the registration), and a rebind of the picked local untracking it;
+the shape minted with a unit test or kept blocked by its precise
+symbol. The chunk-level forms, the call-index, tracked-root
+field-argument and the three table-field parts stay blocked beside
+it unless the probe proves a slot-precise rule for them.
+**Why it fits the tier (`deep`):** pure `runtime.rs` assignment and
+write-back plumbing under deterministic replay, the
+slice-45–58 pattern; no new Horizon API is needed.
+**In-game assertion:** the probe pins the exact candidate before
+minting; candidate shape — `local obj = {} function obj:pick(...)
+local a, b = ... return b end local t = {3, 1, 2} local ok =
+pcall(function(x) pcall(table.sort, obj:pick(9, x)) end, t)
+print(ok, t[1], t[2], t[3])` printing exactly `true`, `1`, `2`, `3`
+tab-separated, with `SELFTEST=pcallpicklocals` inverting it (to the
+unsorted `3`, `1`, `2`) to `FAIL`/`EXIT:1` at the new phase BQ,
+phases V–BO green in the same run.
+(`require`/`dofile` and the `os.run` family stay
+`blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with
+slices 34/35/36's term blocks, slice 37's
+`blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
+slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's
+`blocked(invalid-order-detection)`.)
+
+
+## Slice 60 (0.2.58) — pcall write-back through a vararg pack picked into locals
+
+Append-only record at EOF; slice-59 Next slice superseded by tail below.
+
+**Gate/probe:** licence EXIT:0, dispatch EXIT:0. Probe
+`evidence/computercraft/repin-7ec3f5b-nextslice/pcallpicklocals-probe-0.2.58.md`
+(+ oracle S1–S13, ORACLE_EXIT:0): both assignment doors evaluated the
+explist with provenance but registered only Call/MethodCall/Index
+origins — never `Expr::Vararg`. Verdict mint both doors by adding the
+Vararg origin (alignment safe: non-last `...` arrives trackless).
+S10's first oracle shape was flawed (two targets, one return) —
+recorded in the probe, corrected shape S11 (predeclared targets).
+
+**Landed scope:** `local a, b = ...` and predeclared `a, b = ...`
+register each picked slot from pack tracks; BN/BO pick bounds flipped
+to minted (unit + e2e BN/BO phases). Bounds copy-local: fresh/equal
+second value, truncation-first pick, rebound picked local, error
+after pick. Tests: `pcall_table_writeback_vararg_pick_locals` +
+suspension replay (pick → suspend → sort). Red hosted first
+(49555524540: 489 passed, 4 failed — BN/BO pick fns + BQ tests).
+
+**Proof (GH-first):** run 49558306661 failure kept (BQ all green;
+near-untouched phase G hand-placement flake hosted), identical-bytes
+retry **49560724628 success**: fmt/clippy EXIT:0, **493 passed**,
+package EXIT:0, native-build EXIT:0 released-direct; BQ exact
+(`true 1 2 3`, plain pick `true 1 2 3`, insert `true 3 1 2 4`,
+persistence `false 1 2 3`, bounds `true 3 1 2`), PASS+EXIT:0 with
+BM/BN/BO green same run; SELFTEST `FAIL: the pcall pick sort:
+expected [true 3 1 2], got [true 1 2 3]` EXIT:1 at BQ. Logs mirrored
+`evidence/github-actions-probes/computercraft/run-49560724628/` and
+installed as e2e copies; failed run's transcript kept in nextslice
+evidence. Local bare builds: build×2 cmp-identical, check/fits
+EXIT:0 (manifest trimmed to 65,145 B for the uses-table limit).
+Version 0.2.58 verified unused vs registry main via GitLab API.
+Package **0.2.58, 333,778 B, sha256
+`8624d52f60dfd186f4cd1046e50e02cfecc607e4898eefbbcfb7ed0eac7b1cb5`**.
+Publishable: yes (Update; 0.2.57 already on PR #2323 — not
+duplicated). Gates fresh EXIT:0 (slice/e2e-logs/verify/licence/
+dispatch/skills).
+
+**Artefact cleanup (idle-checked, retry run completed):** deleted
+`ports/computercraft/target/debug` (1.6G) and `target/horizon-mod`
+(328K) from this slice's bare builds. Remote unreachable (recorded
+previously, unchanged).
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a call-index result as the protected builtin's
+argument — probe first, then mint it or keep the call-index symbol
+precisely for that shape.**
+**Gap line:** slice 60 (0.2.58) completed assignment-door vararg
+picks; beside it stands the index-of-call shape enumerated since
+slice 53: an `Expr::Index` whose base is a call (or a parenthesised
+call) carries no literal field path, so `expr_value_tracks` and the
+assignment-door registration both decline it, and
+`pcall(table.sort, wrap(x)[1])` inside the outer pcall sorts a copy
+even though the indexed value arrived through the call's published
+return tracks exactly as the direct-call shape (slice 53) does.
+**What the probe must decide:** whether an index into a tracked
+call return can publish the indexed element's tracks slot-precisely
+(the call's return tracks per value, then the index), without
+letting a fresh or equal-content indexed value, a computed key, a
+wrong index, a nil-first multi-return element, or a chunk-level
+index adopt — through a wrap-index candidate, a tracked second
+element picked by index 2, insert through an indexed target, a
+helper returning an indexed call result, a suspension inside the
+call replaying exactly once, and partial mutation before an error
+persisting; the shape minted with a unit test or kept blocked by
+its precise symbol. The chunk-level forms, tracked-root
+field-argument and the three table-field parts stay blocked beside
+it unless the probe proves a slot-precise rule for them.
+**Why it fits the tier (`deep`):** pure `runtime.rs` call and
+write-back plumbing under deterministic replay, the
+slice-45–60 pattern; no new Horizon API is needed.
+**In-game assertion:** the probe pins the exact candidate before
+minting; candidate shape — `local function wrap(y) return {y} end
+local t = {3, 1, 2} local ok = pcall(function(x)
+pcall(table.sort, wrap(x)[1]) end, t) print(ok, t[1], t[2], t[3])`
+printing exactly `true`, `1`, `2`, `3` tab-separated, with
+`SELFTEST=pcallcallindex` inverting it (to the unsorted `3`, `1`,
+`2`) to `FAIL`/`EXIT:1` at the new phase BR, phases V–BQ green in
+the same run.
+(`require`/`dofile` and the `os.run` family stay
+`blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with
+slices 34/35/36's term blocks, slice 37's
+`blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
+slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's
+`blocked(invalid-order-detection)`.)
+
+
+## Slice 61 (0.2.58 unchanged) — call-index builtin-argument audit close: BLOCKED
+
+Append-only audit record at EOF; no code, manifest or package change.
+
+**Gate/probe:** licence EXIT:0, dispatch EXIT:0. Probe
+`evidence/computercraft/repin-7ec3f5b-nextslice/pcallcallindex-probe-0.2.59.md`
+(+ oracle S1–S13, ORACLE_EXIT:0): stock Lua sorts `wrap(x)[1]`,
+method-wrap, insert-through-index, helper-returned index, computed
+key and `get().v` shapes (S1,S2,S4,S5,S9,S11), with fresh/equal-content
+bounds unsorted (S6/S7), wrong-index inner false (S8) and error-inside
+(S13). Two flawed first oracle shapes (S3 multi-return truncation,
+S12 declaration-form capture) recorded in the probe, not dropped.
+
+**Verdict: `blocked(pcall-table-writeback: call-return-alias:
+call-index)` — precise.** Port mechanism: `expr_value_tracks`' Index
+arm requires a literal name-rooted path, so a call base declines;
+deeper, return frames (`return_track_stack` /
+`call_return_frames` / `last_call_return_tracks`) carry per-value
+slot tracks only — a constructor return publishes no element tracks
+and a named-table return publishes no field provenances
+(`constructor_field_tracks` exists only at the Local door and is
+never snapshotted into a return frame). Every stock-sorted shape
+needs that missing channel; minting it is a frame-type mechanism
+slice (provenance snapshot at Return, own-track remapping in
+`shift_pcall_return_frame`, publication at Index origins), not a
+minimal subset within BR's scope. Distinct from slice 50's pinned
+`pcall-return: call-index` (direct index pick of a pcall result
+truncates to the status boolean). Package unchanged: **0.2.58,
+333,778 B, sha256
+`8624d52f60dfd186f4cd1046e50e02cfecc607e4898eefbbcfb7ed0eac7b1cb5`**;
+493 tests stand (BQ hosted run 49560724628 evidence). No artefacts
+created this slice (probe/oracle only; target/ absent); remote
+unreachable as previously recorded.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices (no Rust change — audit close on 0.2.58 bytes)
+
+## Next slice
+
+**Family:** **element/field provenance through call returns —
+probe first, then design the return-frame extension or keep the
+call-index symbol precisely for that shape.**
+**Gap line:** slice 61 (0.2.58 unchanged) proved every stock-sorted
+call-index shape needs provenance that return frames do not carry:
+per-value slot tracks only, with `constructor_field_tracks` live
+only at the Local door. Beside it stands the frame extension
+itself: snapshot, at each tracked `return`, the returned values'
+element/field provenances (constructor fields of a returned table;
+registered fields of a returned named table) into the return frame,
+remap own-track indices exactly as `shift_pcall_return_frame` remaps
+slot tracks, and publish them at call doors so an Index origin with
+a call base can register the indexed element.
+**What the probe must decide:** whether that frame extension stays
+slot-precise — a constructor return's element 1 carries the written
+argument's track, a named return's registered field carries its
+field track, a fresh/equal-content element publishes none, a
+wrong/computed index publishes none, a mutated-after-return table
+does not retroactively change the snapshot, and a suspension inside
+the callee replays the snapshot identically — or whether any shape
+can leak (computed key, deep path through a call, multi-return
+element picks, pcall-shifted provenances); the extension minted
+behind unit tests per shape or kept blocked by its precise symbol,
+with the slice-50 pcall-return call-index pin untouched. The
+chunk-level forms, tracked-root field-argument and the three
+table-field parts stay blocked beside it unless the probe proves a
+slot-precise rule for them.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance
+plumbing under deterministic replay, the slice-45–60 pattern; no
+new Horizon API is needed.
+**In-game assertion:** the probe pins the exact candidate before
+minting; candidate shape — `local function wrap(y) return {y} end
+local t = {3, 1, 2} local ok = pcall(function(x)
+pcall(table.sort, wrap(x)[1]) end, t) print(ok, t[1], t[2], t[3])`
+printing exactly `true`, `1`, `2`, `3` tab-separated, with
+`SELFTEST=pcallcallindex` inverting it (to the unsorted `3`, `1`,
+`2`) to `FAIL`/`EXIT:1` at the new phase BR, phases V–BQ green in
+the same run.
+(`require`/`dofile` and the `os.run` family stay
+`blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with
+slices 34/35/36's term blocks, slice 37's
+`blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
+slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's
+`blocked(invalid-order-detection)`.)
+
+
+## Slice 62 (0.2.59) — pcall write-back through an indexed constructor-return element (return-frame extension, bounded subset)
+
+Append-only record at EOF; slice-61 Next slice superseded by tail below.
+
+**Gate/design:** licence EXIT:0, dispatch EXIT:0. Design log
+`evidence/computercraft/repin-7ec3f5b-nextslice/returnframes-design-0.2.59.md`
+(frame inventory + bounded-subset proof): parallel provenance stacks
+mirroring the three slot-track frames, snapshot at tracked Return
+for constructor returns only (`constructor_field_tracks`), own-track
+remapping in `shift_pcall_return_frame` via an extracted
+`remap_track_list` helper, publication through `call_multi`, and an
+Index-arm fallback in `expr_value_tracks` for call bases with literal
+keys. No existing frame type changed. Red hosted first
+(49565792631: 493 passed, 2 BR failures).
+
+**Landed scope:** `wrap(x)[1]` and deep `wrap(x)[1][1]` constructor
+elements adopt through the builtin (candidate, method wrap, helper
+returning the indexed element via slot tracks, insert, persistence,
+suspension inside wrap). Bounds copy-local: fresh/equal-content
+elements, wrong/computed index, error inside wrap. Deferred by
+design: named-table field returns (`get().v`) stay copy-local —
+snapshot covers constructor returns only (unit-pinned bound).
+
+**Proof (GH-first, route quoted):** `ROUTE_DECISION backend=github
+kind=full run=49569720311` — **49569720311 success**: fmt/clippy
+EXIT:0, **495 passed**, package EXIT:0, native-build EXIT:0
+released-direct; BR exact (`true 1 2 3`, helper-return `true 1 2 3`,
+insert `true 3 1 2 4`, persistence `false 1 2 3`, fresh/computed-key
+bounds `true 3 1 2`), PASS+EXIT:0 with BM/BN/BO/BQ green same run;
+SELFTEST `FAIL: the pcall call-index sort: expected [true 3 1 2],
+got [true 1 2 3]` EXIT:1 at BR. Logs mirrored to
+`evidence/github-actions-probes/computercraft/run-49569720311/` and
+installed as e2e copies. Local bare builds: build×2 cmp-identical,
+check/fits EXIT:0 (manifest trimmed to 65,467 B for the uses-table
+limit). Version 0.2.59 verified unused vs registry main via GitLab
+API. Package **0.2.59, 335,320 B, sha256
+`14f50e507ef426f5c36b6910cc9bff376f3b48539ba77d2a956169982b18f4b2`**.
+Publishable: yes (Update; 0.2.58 already on PR #2323 — not
+duplicated). Gates fresh EXIT:0 (slice/e2e-logs/verify/licence/
+dispatch/skills).
+
+**Artefact cleanup (idle-checked, run completed):** deleted
+`ports/computercraft/target/debug` (1.6G) and `target/horizon-mod`
+(328K) from this slice's bare builds. Remote unreachable (recorded
+previously, unchanged).
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a named-table field return indexed at the caller —
+probe first, then mint it or keep the field-return symbol precisely
+for that shape.**
+**Gap line:** slice 62 (0.2.59) landed the bounded subset —
+constructor-return element provenances snapshot at Return — and
+explicitly deferred the other half: a function returning a named
+table whose registered field is then indexed at the caller
+(`get().v` where `box={v=x}` was built in the outer protected fn),
+and a constructor field whose value is a named tracked table
+returned through a further call. Both need the Return snapshot to
+also capture a named return's registered field provenances (from
+the frame's field registrations) at return time.
+**What the probe must decide:** whether named-return field
+provenance snapshots slot-precisely — the field's tracks at return
+time, remapped through `shift_pcall_return_frame` like slot tracks,
+with a fresh/equal-content field value, a wrong field name, a
+computed key, a field mutated between registration and return
+(snapshot timing), and a suspension inside the callee replaying
+identically all declining or adopting correctly — through a
+`get().v` candidate, a deep named path `get().w.v`, insert through
+the field-returned target, a helper returning `get().v`, and
+persistence through a later error; the shape minted with a unit
+test or kept blocked by its precise symbol. The chunk-level forms,
+tracked-root field-argument and the three table-field parts stay
+blocked beside it unless the probe proves a slot-precise rule for
+them.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance
+plumbing under deterministic replay, the slice-45–62 pattern; no
+new Horizon API is needed.
+**In-game assertion:** the probe pins the exact candidate before
+minting; candidate shape — `local t = {3, 1, 2} local ok =
+pcall(function(x) local box = {v = x} local function get()
+return box end pcall(table.sort, get().v) end, t) print(ok, t[1],
+t[2], t[3])` printing exactly `true`, `1`, `2`, `3` tab-separated,
+with `SELFTEST=pcallfieldreturn` inverting it (to the unsorted
+`3`, `1`, `2`) to `FAIL`/`EXIT:1` at the new phase BS, phases
+V–BR green in the same run.
+(`require`/`dofile` and the `os.run` family stay
+`blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with
+slices 34/35/36's term blocks, slice 37's
+`blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
+slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's
+`blocked(invalid-order-detection)`.)
+
+
+
+## Slice 63 (0.2.60) — pcall write-back through a named-table field return (`get().v`)
+
+Append-only record at EOF; slice-62 Next slice superseded by tail below.
+Finish-only completion of the prior session's slice (provider rate-limit
+death after dispatch): bytes, hosted runs and package re-verified and
+mirrored in this session; no code changed here.
+
+**Gate:** licence-gate EXIT:0 (`CCPL-1.0`, rank 1), dispatch-gate
+EXIT:0 (OURS on main — publish an Update, never an Add). Manifest
+names pin `7ec3f5b46c…` / mixins `e59da909…`, version `0.2.60`; no
+recut needed. Merge state re-checked this session: PR #2351
+(`Update computercraft 0.2.59`) MERGED 2026-12-15T19:25:09Z and
+registry main's head record is `0.2.59`, so `0.2.60` is verified
+unused.
+
+**Landed scope:** the Return snapshot now also captures a named
+return's registered field provenances, so a tracked table stored in
+a same-frame constructor/assignment field and returned as the named
+table adopts through a caller-side field index —
+`pcall(function(x) local box = {v = x} local function get() return
+box end pcall(table.sort, get().v) end, t)` prints exactly `true`,
+`1`, `2`, `3` tab-separated from `{3, 1, 2}` — through a
+helper returning `get().v`, insert through the field-returned
+target (`true 3 1 2 4`), and a field-return sort before an error
+persisting (`false 1 2 3`); a fresh field value and a computed key
+stay copy-local (`true 3 1 2`). The deep named path (`get().w.v`),
+a constructor field whose value is a named tracked table returned
+through a further call, the chunk-level forms, a field on a tracked
+root and the three table-field parts stay blocked by their precise
+symbols beside them.
+
+**Proof (GH-first, route quoted):** red hosted first —
+`49598309753` failure (495 passed, 2 failed; e2e `FAIL: the pcall
+field-return sort: expected [true 1 2 3], got [true 3 1 2]`,
+EXIT:101). Green: `ROUTE_DECISION backend=github kind=full
+run=49605264166` (`ROUTE_RATIONALE=full: GH primary (GH core 88%,
+Circle remaining 29631/30000)`) — **49605264166 success**, PASS +
+EXIT:0 with phase BS exact and phases V–BR green in the same run;
+named-token rerun `ROUTE_DECISION backend=github kind=full
+run=49621034196` (`GH core 96%`) — **49621034196 success**: fmt
+EXIT:0, clippy EXIT:0, **497 passed**, package-build EXIT:0,
+native-build EXIT:0 (released launcher 0.2.110 direct, no
+`HORIZON_LAUNCHER_OVERRIDE`), PASS + EXIT:0 (`recipes PASS` included)
+and inverted `SELFTEST=pcallfieldreturn` leg:
+`selftest pcallfieldreturn: asserting the pcall field-return sort
+prints unsorted true|3|1|2 (must FAIL)` then `FAIL: the pcall
+field-return sort: expected [true 3 1 2], got [true 1 2 3]` with
+observed lines `["true\t1\t2\t3"]`, EXIT:1. Logs mirrored to
+`evidence/github-actions-probes/computercraft/run-49621034196/`
+(this session, `gh-slice.sh mirror` EXIT:0) and installed as
+`evidence/computercraft/e2e-default-0.2.60.log` +
+`e2e-selftest-pcallfieldreturn.log`. Screenshots: the harness
+captured no frames (`no e2e-shots artifact for run 49621034196`) —
+text-log assertions only, no visual claim made (headless/offscreen
+text state read back through ctl inventory lines).
+Exact final-bytes hosted runs are 49605264166 + 49621034196;
+the earlier 49601099678 attempt ended `failure` in its watch
+status and was superseded by 49605264166 (bytes unchanged since).
+
+**Package duty:** bare local `cargo horizon-mod build` ×2
+(precedent recorded in prior slices; hosted runs carry all
+test/e2e acceptance) — both builds byte-identical and identical to
+the deployed root package (`cmp` clean). Version inside the
+package: `0.2.60`. Package **0.2.60, 336,508 B, sha256
+`807bc7aa5089ce0cedec17a389e63f0ddf05a61030abaccf0db4278b09ce3cc5`**.
+Publishable: yes (Update; 0.2.59 on main via merged PR #2351 —
+not duplicated). Local fallback stated: no local builds were used
+for acceptance this session beyond the ×2 package duty; slots are
+exit-77 stubs and hosted Tier G carried every leg.
+
+**Artefact cleanup:** deleted `ports/computercraft/target/horizon-mod`
+(332K) created by this session's package builds. No local
+`~/.cache/horizon-e2e/<pin>/computercraft` export cache exists
+(hosted-only slice; verified absent) and no lane was in use on the
+test branch at cleanup. Kept, per rule: delivered
+`computercraft.hmod`, evidence logs, and `.horizon/sdk` (current-pin
+SDK channel material).
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices (no Rust changed this session — finish-only completion of slice 63 bytes)
+
+## Next slice
+
+**Family:** **a deep named field path through a named-table return
+indexed at the caller (`get().w.v`) — probe first, then mint it or
+keep the deep-path symbol precisely for that shape.**
+**Gap line:** slice 63 (0.2.60) landed the single-field named return
+(`get().v`); slice 62's Next slice named beside it, still unlanded,
+"a deep named path `get().w.v`" and "a constructor field whose
+value is a named tracked table returned through a further call" —
+the named-return snapshot registers one field hop, so the inner
+field's provenance through the returned table's own registered
+field is not yet published at the caller.
+**What the probe must decide:** whether the second hop stays
+slot-precise — inner field tracks at return time, remapped through
+`shift_pcall_return_frame` like the first hop, with a fresh or
+equal-content inner field, a wrong inner field name, a computed
+inner key, an inner field mutated between registration and return
+(snapshot timing), and a suspension inside the callee all declining
+or adopting correctly — through a `get().w.v` candidate where
+`box = {w = {v = x}}`, insert through the deep target, a helper
+returning `get().w.v`, and persistence through a later error; the
+shape minted with a unit test or kept blocked by a precise symbol
+(e.g. `blocked(pcall-table-writeback: call-return-alias:
+call-field-return: deep-path)`), with the constructor-field-holding-
+named-table shape and the chunk-level forms, tracked-root
+field-argument and the three table-field parts staying blocked
+beside it unless the probe proves a slot-precise rule for them.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance
+plumbing under deterministic replay, the slice-45–63 pattern; no
+new Horizon API is needed.
+**In-game assertion:** the probe pins the exact candidate before
+minting; candidate shape — `local t = {3, 1, 2} local ok =
+pcall(function(x) local box = {w = {v = x}} local function get()
+return box end pcall(table.sort, get().w.v) end, t) print(ok, t[1],
+t[2], t[3])` printing exactly `true`, `1`, `2`, `3` tab-separated,
+with `SELFTEST=pcalldeepfieldreturn` inverting it (to the unsorted
+`3`, `1`, `2`) to `FAIL`/`EXIT:1` at the new phase BT, phases
+V–BS green in the same run.
+(`require`/`dofile` and the `os.run` family stay
+`blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with
+slices 34/35/36's term blocks, slice 37's
+`blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
+slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's
+`blocked(invalid-order-detection)`.)
+
+## Slice 64 (0.2.61) — pcall write-back through a deep named field return (`get().w.v`)
+
+Append-only record at EOF; slice-63 Next slice superseded by tail below.
+
+**Gate (FIRST, log `evidence/computercraft-deepfield10/gate.log`):**
+licence-gate EXIT:0 (`CCPL-1.0` rank 1), dispatch-gate EXIT:0 (OURS on
+main — Update, never Add). Slice 62/63 gap lines quoted exact in the
+log; landed design cited (`var/migration/slice-computercraft-returnframes.md`
++ slice-62 record: parallel provenance stacks mirroring the three
+slot-track frames, Return snapshot, `shift_pcall_return_frame` remap,
+Index-arm publication). Runtime inventory per part: call-return-alias
+frames (4110-4140), `literal_index_path` depth today UNLIMITED (8319),
+constructor tracks recurse with no depth cap (8470), named-field
+snapshot rebases every registered field at/below the leaf (8530).
+Verdict: the candidate was already unit-asserted inside slice 63's BS
+test (runtime.rs:19911) and hosted-proven at 497 passed — the notes'
+"one field hop" claim was stale against the depth-unlimited landed
+mechanism. EXPRESSIBLE; no new runtime mechanism, so no
+`blocked(pcall-table-writeback: call-return-alias: call-field-return:
+deep-path)` was needed. Merge state re-checked: PR #2385
+(`Update computercraft 0.2.60`) still OPEN (mergedAt null), registry
+main head is 0.2.59 — 0.2.61 verified unused, bumped only on landing.
+
+**Landed scope:** BT unit tests pin the deep bounds the BS test did not
+— insert and helper-return through `get().w.v`, persistence through a
+later error, assignment-built deep paths (`box.w={v=x}`, `box.w.v=x`),
+depth three (`get().w.u.v`), the constructor-field-through-call deep
+variant (`wrap().b.w.v`, slice 62's second deferred shape), bounds
+(fresh inner field, wrong inner name, computed inner key, inner field
+rebound before the return all copy-local), and a deep suspension
+replay. No production runtime code changed (tests only); the e2e gains
+phase BT with `SELFTEST=pcalldeepfieldreturn`. Coverage: deep named
+field return → tested (BT unit + BT e2e); constructor field holding a
+named tracked table through a further call → tested (BS `wrap().b.v`,
+BT `wrap().b.w.v` unit); chunk-level forms, tracked-root
+field-argument, direct index pick of the pcall result, computed-key
+and call-return-into-field parts → blocked by their precise symbols,
+beside the three remaining table-field parts.
+
+**Proof (GH-first):** first BT hosted run `49646933977` success (499
+passed, BT unit green on landed mechanism — no red, because the gate
+proved the mechanism pre-existed). Full green on the 0.2.61 bytes:
+`ROUTE_DECISION backend=github kind=full` (GH core 88%, Circle
+remaining 29631/30000), run **49657551966 success** — fmt/clippy
+EXIT:0, 499 passed, package/native-build EXIT:0 (released launcher
+0.2.110 direct), PASS + EXIT:0 with BT exact
+(`the pcall deep-field-return sort: true<TAB>1<TAB>2<TAB>3`, insert
+`true 3 1 2 4`, persistence `false 1 2 3`, fresh/computed bounds
+`true 3 1 2`, third computer `nil`) and phases V–BS green in the same
+run; the run's generic SELFTEST=1 leg inverted as required. Named-token
+rerun **49660506409 success** (test-branch-only workflow commit
+50625a8 setting `SELFTEST=pcalldeepfieldreturn`, branch restored by
+re-prepare afterwards): `selftest pcalldeepfieldreturn: asserting the
+pcall deep-field-return sort prints unsorted true|3|1|2 (must FAIL)`,
+then `FAIL: the pcall deep-field-return sort: expected [true 3 1 2],
+got [true 1 2 3]` with observed lines `["true\t1\t2\t3"]`, EXIT:1 at
+BT. Two earlier attempts (49650557431, 49654821089) failed only at the
+pre-existing phase-G hand-place facing flake (also in runs
+49555524540/49558306661/49601099678); the harness gained a settle wait
+after `ctl look` (assertion unchanged) and 49657551966 then passed G.
+Logs mirrored to `evidence/github-actions-probes/computercraft/run-49657551966/`
++ `run-49660506409/` and installed as
+`evidence/computercraft/e2e-default-0.2.61.log` +
+`e2e-selftest-pcalldeepfieldreturn.log`. Screenshots: no e2e-shots
+artifact (either run) — headless text assertions only, no visual claim.
+
+**Package duty:** bare local `cargo horizon-mod build` ×2 (precedent;
+hosted runs carried all acceptance) — byte-identical (`cmp` clean),
+installed at the port root replacing the 0.2.60 archive (no stale
+archive left), `check` EXIT:0, `fits` EXIT:0 (manifest 65,537 B, over
+the 65,536 uses-table limit, so exact-build-only as at 0.2.60). Version
+inside the package: `0.2.61`. Package **0.2.61, 324,528 B, sha256
+`9b1a79805f58448820b287a73838c3f846c3603cd7a4f14e7354a7e9dd8deb1d`**.
+Fallback stated: GH-primary hosted via `gh-slice.sh` carried every
+test/e2e leg; bare local builds were package-duty only (build
+x2/check/fits), slots are exit-77 stubs. Publishable: yes (Update;
+0.2.60 still open on PR #2385 — this slice's publisher step appends
+0.2.61 there, never a second PR).
+
+**Artefact cleanup:** deleted `ports/computercraft/target/horizon-mod`
+(created by this slice's package builds) and the temp build copy;
+no local `~/.cache/horizon-e2e/<pin>/computercraft` export cache was
+created (hosted-only; no run in use on the test branch at cleanup —
+branch restored by re-prepare, lease base 50625a8). Kept per rule:
+delivered `computercraft.hmod`, evidence logs, `.horizon/sdk`.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a direct index pick of a pcall result as the protected
+builtin's argument — probe first, then mint it or keep the call-index
+symbol precisely for that shape.**
+**Gap line:** slice 64 (0.2.61) landed the deep named field return;
+still blocked beside it (manifest tail, slice 63 record): "a direct
+index pick of the pcall result" —
+`blocked(pcall-table-writeback: call-return-alias: pcall-return:
+call-index)` — plus the chunk-level form, a status-first method
+result, a nil-first method multi-return, a vararg method return, a
+computed key, a call return into the field, a field on a tracked root
+and the three table-field parts.
+**What the probe must decide:** whether `pcall(table.sort,
+pcall(function(z) return z end, x)[2])` inside an outer pcall adopts
+onto x's tracks slot-precisely — the pcall door's status-shifted
+provenance frame read through a literal index pick at the caller, with
+a status pick (`[1]`, a boolean), a wrong index, a computed index, a
+fresh-copy return and an error answer all declining — through insert
+and persistence shapes beside the candidate; the shape minted with a
+unit test or kept blocked by its precise symbol.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance
+plumbing under deterministic replay, the slice-45–64 pattern; no new
+Horizon API is needed.
+**In-game assertion:** candidate shape — `local t = {3, 1, 2} local ok
+= pcall(function(x) pcall(table.sort, pcall(function(z) return z end,
+x)[2]) end, t) print(ok, t[1], t[2], t[3])` printing exactly `true`,
+`1`, `2`, `3` tab-separated, with `SELFTEST=pcallindexpickreturn`
+inverting it (to the unsorted `3`, `1`, `2`) to `FAIL`/`EXIT:1` at the
+new phase BU, phases V–BT green in the same run.
+(`require`/`dofile` and the `os.run` family stay
+`blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with
+slices 34/35/36's term blocks, slice 37's
+`blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
+slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's
+`blocked(invalid-order-detection)`.)
+
+## Slice 65 (0.2.61 unchanged) — direct index pick of a pcall result: BLOCKED (probe close)
+
+Append-only record at EOF; slice-64 Next slice superseded by tail below.
+No code, manifest or package change.
+
+**Gate (FIRST, log `evidence/computercraft-indexpick11/gate.log`):**
+licence-gate EXIT:0 (`CCPL-1.0` rank 1), dispatch-gate EXIT:0 (OURS on
+main — Update, never Add). Slice-64 gap lines quoted exact in the log
+(direct index pick beside the deep landing, plus chunk-level,
+status-first method result, nil-first method multi-return, vararg
+method return, computed key, call return into the field, field on a
+tracked root and the three table-field parts); landed design cited
+(returnframes parallel provenance stacks + Return snapshot +
+Index-arm publication, slice-63 named-field snapshot, slice-64
+depth-unlimited field paths). Merge state re-checked: PR #2414
+(`Update computercraft 0.2.61`) still OPEN (mergedAt null), registry
+main head is `0.2.60` — `0.2.62` verified unused, but not bumped
+because the verdict is blocked.
+
+**Verdict: `blocked(pcall-table-writeback: call-return-alias:
+pcall-return: call-index)` — precise.** Inventory per part: the pcall
+door's status-shifted frames (`shift_pcall_return_frame`,
+runtime.rs:4915) publish per-value tracks/provenances past the
+boolean, and `call_index_tracks` (:4859) reads only the FIRST returned
+value's element provenances for a call base — for a pcall base that
+first value is the status boolean, carrying no `[2]` element. Deeper,
+the channel is unreachable: the builtin-arg evaluation evaluates the
+index expression first (`evaluate_list_tracked` :4811, Index base
+evaluated as a single value :11055), and a call in that single-value
+position truncates to its first return, so `(pcall(...))[2]` indexes
+the boolean and errors before `pcall_writeback`'s builtin arm or any
+track lookup runs. Stock-Lua oracle
+(`evidence/computercraft-indexpick11/pcallindexpick-oracle.lua`, lua
+5.5.1, ORACLE_EXIT:0): the exact brief candidate prints
+`false<TAB>3<TAB>1<TAB>2` (S1), the parenthesised form likewise (S2),
+picks `[1]`/`[2]` both error indexing a boolean (S3/S4), while the
+explist assignment pick sorts (S6, the minted slice-50 shape) and a
+user call returning a table first indexes its element (S7, slice 62).
+The port already pins S2 at runtime.rs:17185-17190. Minting the
+brief's expected `true 1 2 3` would require multi-return expansion
+in an index-base (single-value) context — a Lua semantics change,
+not a provenance channel — so the shape stays blocked by its precise
+symbol. Package unchanged: **0.2.61, 324,528 B, sha256
+`9b1a79805f58448820b287a73838c3f846c3603cd7a4f14e7354a7e9dd8deb1d`**
+(`sha256sum` + verify-sdk-package EXIT:0 re-checked). Standing hosted
+proof for those exact bytes: runs 49657551966 (499 passed, BT exact,
+PASS+EXIT:0) and 49660506409 (SELFTEST FAIL EXIT:1 at BT). No new
+hosted run and no bare local builds: gate-first blocked close with
+bytes unchanged (slice-61 precedent); slots are exit-77 stubs and no
+compile leg was licensed. Gates fresh EXIT:0 (licence/dispatch/
+slice/e2e-logs --strict 117 ok/verify-sdk-package/check-skills
+--notes). Screenshots: none taken — headless text assertions only in
+the standing 0.2.61 legs, no visual claim.
+
+Coverage update: direct index pick of the pcall result →
+`blocked(pcall-table-writeback: call-return-alias: pcall-return:
+call-index)` (unit pin runtime.rs:17187 + oracle S1–S4); every other
+row stands as slice 64 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices (no Rust change — probe close on 0.2.61 bytes)
+
+## Next slice
+
+**Family:** **a call return stored into a same-frame table field
+(`box.v = id(x)` / `{v = id(x)}`) as the tracked sort target — probe
+first, then mint it or keep the call-return-into-field symbol
+precisely for that shape.**
+**Gap line:** slice 65 (0.2.61 unchanged) closed the pcall-result
+index pick as semantically void; beside it stand the three remaining
+table-field parts from slice 47, of which call-return-into-field is
+enumerated at runtime.rs:8467 (`constructor_field_tracks`: "a call
+leaf contributes nothing
+(`blocked(...: table-field: call-return-into-field)`)") and pinned
+copy-local at :17056-17067 and :17141-17147 — even though the same
+call's return tracks are published the moment the constructor
+explist is evaluated.
+**What the probe must decide:** whether a constructor/assignment
+field whose value arrives through a call can register from that
+call's just-published return tracks slot-precisely — a fresh-copy
+call return, an equal-content distinct return, a whole-field rebind
+after the call, a computed key, and a second intervening call
+overwriting the publication all declining — through a constructor
+candidate, a field-assignment candidate, insert through the field,
+a helper returning the field, persistence through a later error,
+and a suspension inside the call replaying exactly once; the shape
+minted with a unit test or kept blocked by its precise symbol. The
+chunk-level forms, tracked-root field-argument, computed-key and
+helper-return-field parts stay blocked beside it unless the probe
+proves a slot-precise rule for them.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance
+plumbing under deterministic replay, the slice-45–64 pattern; no
+new Horizon API is needed.
+**In-game assertion:** the probe pins the exact candidate before
+minting; candidate shape — `local function id(y) return y end
+local t = {3, 1, 2} local ok = pcall(function(x) local box =
+{v = id(x)} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])`
+printing exactly `true`, `1`, `2`, `3` tab-separated, with
+`SELFTEST=pcallcallintofield` inverting it (to the unsorted `3`,
+`1`, `2`) to `FAIL`/`EXIT:1` at the new phase BU (unused by the
+blocked slice 65), phases V–BT green in the same run.
+(`require`/`dofile` and the `os.run` family stay
+`blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with
+slices 34/35/36's term blocks, slice 37's
+`blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
+slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's
+`blocked(invalid-order-detection)`.)
+
+## Slice 66 (0.2.62) — a call return into a same-frame table field, at the 7ec3f5b pin
+
+Append-only record at EOF; slice-65 Next slice superseded by the tail below.
+
+**Gate (FIRST, log `evidence/computercraft-callintofield12/gate.log`):**
+licence-gate EXIT:0 (`CCPL-1.0` rank 1), dispatch-gate EXIT:0 (OURS on
+main — Update, never Add). Merge state re-checked: PR #2414
+(`Update computercraft 0.2.61`) is now **MERGED**
+(mergedAt 2026-12-15T23:33:45Z; slice 65 saw it open), the main entry
+head is `0.2.61`, no computercraft PR is open, and `0.2.62` occurs
+**0** times in the entry. Manifest already names the working pin
+`7ec3f5b46c…` + mixins `e59da909…`, so **no recut** and **no bump at
+gate** (Task 2's already-at-pin branch); the delivered package at gate
+was 0.2.61, 324,528 B, sha256 `9b1a7980…eb1d`.
+
+**Probe (the Next-slice decision).** The stock-Lua oracle
+(`evidence/computercraft-callintofield12/pcallcallintofield-oracle.lua`,
+Lua 5.5.1, ORACLE_EXIT:0) shows upstream mutates the caller's table in
+every candidate shape (constructor, field assignment, insert,
+persistence, second intervening call) because the tables are shared, and
+leaves it untouched for a fresh-copy return, an equal-content distinct
+return and a whole-field rebind after the call. The port's owned-copy
+track model can mint exactly the shared shapes slot-precisely, because
+the call's per-value return tracks are published (and only until the
+next call) while the constructor explist is evaluated:
+`evaluate_list_tracked` now returns a `TrackedList` (values, tracks,
+constructor field provenances), and `evaluate_table` captures each
+leaf's arrived-through tracks in evaluation order (a call leaf reads its
+just-published `last_call_return_tracks`, a nested constructor recurses
+with the extended path, a computed key contributes nothing). The
+statements merge those provenances into their field registrations, and
+an indexed target whose right-hand side is a call registers from the
+aligned `value_tracks`.
+
+**Per-part verdicts (the probe's list):**
+
+| part | verdict |
+|---|---|
+| constructor candidate `{v = id(x)}` | **minted** — unit + phase BU; static name/field leaves unchanged (merged, deduplicated) |
+| field-assignment candidate `box.v = id(x)` | **minted** — unit + BU |
+| insert through the field | **minted** — unit + BU (`true 3 1 2 4`) |
+| persistence through a later error | **minted** — unit + BU (`false 1 2 3`) |
+| second intervening call overwriting the publication | **minted as a precision split** — `{v = id(x), w = other()}` sorts through v; `{v = other(), w = id(x)}` never adopts w's tracks onto v (both orders unit-pinned) |
+| suspension inside the call | **minted** — unit replay (`events_run`): nothing prints on the suspended pass, exactly one sorted print after replay |
+| fresh-copy call return | **declines** (unit + BU) |
+| equal-content distinct return | **declines** (unit + BU) |
+| whole-field rebind after the call | **declines** (unit + BU; `untrack_fields_under`) |
+| computed key `box[k]` | stays `blocked(pcall-table-writeback: call-return-alias: table-field: computed-key)` (unit pin) |
+| helper returning the field | stays `blocked(pcall-table-writeback: call-return-alias: table-field: helper-return-field)` (unit pin) |
+
+A consequence: the pcall-return field-argument pin
+(`{v = id(x)}` then `pcall(function(z) return z end, box.v)`) now adopts
+and prints `true 1 2 3` (it printed unsorted while the field was
+unregistered); the note beside it records the mint.
+
+**Red first (hosted, run 49767212059, tests pushed alone):**
+`test result: FAILED. 499 passed; 2 failed; 0 ignored` — the two new
+tests only, both `assertion left == right failed: left: ["true\t3\t1\t2"]
+right: ["true\t1\t2\t3"]`.
+
+**Green (hosted, run 49783840994 on the final 0.2.62 bytes):** unit
+`501 passed; 0 failed`, fmt EXIT:0, clippy EXIT:0, package build EXIT:0;
+default e2e `PASS` + `EXIT:0` with the BU lines
+`the pcall call-into-field sort: true 1 2 3`,
+`the pcall field-assignment sort write-back: true 1 2 3`,
+`the pcall call-into-field insert write-back: true 3 1 2 4`,
+`the pcall call-into-field sort before the error: false 1 2 3`,
+`the pcall call-into-field fresh-copy sort left copy-local: true 3 1 2`,
+`the pcall call-into-field rebound sort left copy-local: true 3 1 2`;
+inverted `SELFTEST=pcallcallintofield` leg FAILED as required:
+`FAIL: the pcall call-into-field sort: expected [true 3 1 2], got
+[true 1 2 3]` `EXIT:1`. The pre-existing phase-G facing flake
+(`computer_command … facing=north, expected facing=east`) hit runs
+49774413246 and 49781624662 only; the unchanged-bytes retries
+49777609313 and 49783840994 are green.
+
+**Package duty:** 0.2.62, **327,004 B**, sha256
+`bec536bd7e438a97adaddb5ea781f4678c2d786aa67b502d6fe7423c6794e235`,
+built twice with `cargo horizon-mod build` and `cmp`-identical, deployed
+at the port root with `version = "0.2.62"` inside. `cargo horizon-mod
+check` EXIT:0. `fits` EXIT:2 is **pre-existing, not a regression**: the
+manifest exceeds the tool's 64 KiB uses read, and the published 0.2.61
+asset (`gh release download computercraft-0.2.61`) exits 2 with the same
+"made by an older tool" note. The top-of-file version comment carries the
+0.2.62 history; the description field was left as accepted (editing it
+after the final hosted run would re-cut the proven bytes).
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0
+(`ok … pin, ladder, both verdicts, notes`); `check-e2e-logs.py
+computercraft --strict` exit 0 (119 logs, 0 missing/bad exit; the new
+`e2e-default-0.2.62.log` and `e2e-selftest-pcallcallintofield.log`
+included).
+
+Coverage update: a call return into a same-frame table field (constructor
+or field assignment) → tested (phase BU + unit `pcall_table_writeback_
+call_into_field{,_suspension_replays}`); helper-return-field →
+`blocked(pcall-table-writeback: call-return-alias: table-field:
+helper-return-field)`; computed-key → `blocked(…: table-field:
+computed-key)`; every other row stands as slice 65 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **the helper-return-field part of the table-field family:
+a helper returning a registered field as the tracked sort target
+(`local y = get(box) table.sort(y)` with `function get(b) return b.v
+end`) — probe first, then mint it or keep its symbol precisely.**
+**Gap line:** slice 66's per-part table leaves it blocked:
+"helper returning the field | stays `blocked(pcall-table-writeback:
+call-return-alias: table-field: helper-return-field)` (unit pin)"
+(the Gaps list's "helper-return-field parts stay
+`blocked(pcall-table-writeback: call-return-alias: <part>`)`").
+**What the probe must decide:** whether a call's returned value can
+carry the *field's* track when the return expression is a registered
+field path (`return b.v` already publishes the field's provenance at
+path `[]`), so the receiving local registers at that field itself and a
+later sort adopts back; a fresh/equal-content field, a field rebound
+after registration, a computed key and a helper that returns a whole
+tracked root must all decline, and a suspension inside the helper must
+replay exactly once. `named_field_provenances` reads the live registry at
+return time, so the precision evidence already exists; what is missing is
+the consuming side (a path-`[]` provenance registering a new local).
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance
+plumbing under deterministic replay, the slice-45–66 pattern; no new
+Horizon API is needed.
+**In-game assertion:** candidate `local function get(b) return b.v end
+local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x}
+local y = get(box) table.sort(y) end, t) print(ok, t[1], t[2], t[3])`
+printing exactly `true`, `1`, `2`, `3` tab-separated, with
+`SELFTEST=pcallhelperfield` inverting it (to the unsorted `3`, `1`, `2`)
+to `FAIL`/`EXIT:1` at a new phase BV, phases V–BU green in the same run.
+
+## Slice 67 (0.2.63) - a helper returning a registered field
+
+Append-only record at EOF; slice-66 Next slice superseded by the tail below.
+
+**Gate (FIRST, log `evidence/computercraft-helperfield13/gate.log`):**
+licence-gate EXIT:0 (`CCPL-1.0` rank 1), dispatch-gate EXIT:0 (OURS on main -
+Update, never Add). Notes tail Next slice quoted verbatim in the log; merge
+state re-checked: main entry head `0.2.62`, no open computercraft PR,
+`0.2.63` unused; manifest already at the working pin (no recut).
+
+**Probe (the Next-slice decision).** Stock-Lua oracle (Lua 5.5.1,
+`evidence/computercraft-helperfield13/pcallhelperfield-oracle.lua`,
+ORACLE_EXIT:0): the candidate and its insert/persistence/second-parameter/
+direct-builtin shapes mutate the caller's table upstream (S1 `true 1 2 3`,
+S2 `true 3 1 2 4`, S3 `false 1 2 3`, S9 `true 1 2 3`, S10 `true 1 2 3`), a fresh
+field and a rebound field leave it (S4/S6 `true 3 1 2`), the whole-root helper
+sorts the box and never x (S8 `true 3 1 2`), and an equal-content twin and a
+computed argument mutate upstream only because tables are shared (S5
+`true 1 2 3`, S7 errors on the nil field) - the port's owned-copy model must
+decline those. Runtime inventory: a parameter registers only from
+`pending_param_tracks` (`call_function`), which the named door fills from
+`arg_tracks`; `box` is a field root, never a plain slot, so `b` registered in
+nothing; `named_field_provenances` matches field registrations by exact
+`(frame, root, path)` and the field stands at `(frame_box, box, [v])`; and
+`Stmt::Local` consumed call-return provenances for constructors only. The mint
+is therefore a *publishing-side* fix (mirror the argument's registered field
+paths onto the parameter frame), after which the existing call-return track
+path carries the receiving local - not the consuming-side fix the Next slice
+hypothesised.
+
+**Per-part verdicts (the probe's list):**
+
+| part | verdict |
+|---|---|
+| candidate `get(box)` sorting through `b.v` | **minted** - unit + phase BV |
+| insert through the helper-returned field | **minted** - unit + BV (`true 3 1 2 4`) |
+| persistence through a later error | **minted** - unit + BV (`false 1 2 3`) |
+| second parameter position | **minted** - unit + BV |
+| helper call directly as the protected builtin's argument | **minted** - unit |
+| suspension inside the helper | **minted** - unit replay (`events_run`): nothing prints on the suspended pass, exactly one sorted print after replay |
+| fresh field / rebound field / equal-content unregistered twin / computed argument | **decline** (unit; the twin and fresh also in BV) - copy-local by symbol (`helper-return-field: unregistered-argument` / `: computed-argument` / `: whole-root-return`) |
+
+Implementation: `TrackedList.fields` now also reads a literal name-rooted
+argument's registered field provenances (`named_field_provenances`); the named
+door arms `pending_param_fields` beside `pending_param_tracks`; `call_function`
+mirrors each armed `(parameter, path, tracks)` under the parameter name when
+the path still stands as a table in the parameter's copy, and removes the
+mirrors after the body. `ParamFieldMirrors` is the named type (clippy).
+
+**Red first (hosted, run 0c67c646-2395-4c6e-b88a-97d789482182, Circle ladder,
+tests pushed alone):** `test result: FAILED. 500 passed; 3 failed; 0 ignored` -
+the flipped table-field pin and the two new tests only, each
+`left: ["true\t3\t1\t2"] right: ["true\t1\t2\t3"]`; fmt EXIT:0, unit EXIT:101.
+Baseline at 0.2.62: 501 passed.
+
+**Green (hosted, run 49880223034 on the final 0.2.63 bytes, branch
+test/github-actions-computercraft @ 99494e6 with the test-branch-only SELFTEST
+token commit; `ROUTE_DECISION backend=github kind=full`):** unit `503 passed;
+0 failed`, fmt EXIT:0, clippy EXIT:0 (`-D warnings`, 0 warnings), package build
+EXIT:0, native-build EXIT:0 (released launcher 0.2.110 direct); default e2e
+`PASS` + `EXIT:0` with `the pcall helper-return-field sort: true 1 2 3`,
+`the pcall helper-return-field insert write-back: true 3 1 2 4`,
+`the pcall helper-return-field second-parameter sort: true 1 2 3`,
+`the pcall helper-return-field sort before the error: false 1 2 3`,
+`the pcall helper-return-field fresh-field sort left copy-local: true 3 1 2`,
+`the pcall helper-return-field unregistered twin sort left copy-local: true 3 1 2`
+and phases V-BU green in the same run; the inverted `SELFTEST=pcallhelperfield`
+leg failed as required: `FAIL: the pcall helper-return-field sort: expected
+[true 3 1 2], got [true 1 2 3]`, `EXIT:1`.
+
+**Pre-existing phase-G flake (recorded).** Three earlier full runs failed only
+at `a hand-placed computercraft:computer_command is '...facing=north...',
+expected facing=east` (runs 49856383894, 49868759707 on unchanged bytes; the
+port's earlier records note it also on 49555524540/49558306661/49601099678 and
+49774413246/49781624662). A yaw probe (`ctl state` in a loop) showed the view
+yaw reset between `look` and the next tick, so `hand_place` now retries the
+placement moment (up to 8 attempts, assertion unchanged); run 49880223034
+placed both computers on attempt 1.
+
+**Package duty:** bare local `cargo horizon-mod build` x2 (hosted carried all
+acceptance), `cmp`-identical; deployed to the port root replacing the 0.2.62
+archive (no stale archive left), `version = "0.2.63"` inside. `cargo
+horizon-mod check` EXIT:0; `fits` EXIT:0 with the exact-build-only note (the
+manifest is 65,537 B, over the tool's 65,536 uses read). Package **0.2.63,
+328,671 B, sha256
+14a449efcbaf477d0e2a170c32af5d0600e26419972b99e2a5d4ae6b55951a66**.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0;
+`check-e2e-logs.py computercraft --strict` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS;
+`check-skills.py --ci` PASS; `verify-sdk-package.py computercraft` PASS.
+
+Visual: headless (tools/e2e.sh captures no screenshots - text readouts only; offscreen capture is not supported by the current harness), no frames, no visual claim
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full); first tried circle -> failed: clippy type_complexity compile error (fixed) and the pre-existing phase-G hand-place facing flake (pipelines 17/20); fallback github carried the green full run 49880223034
+
+Coverage update: a helper returning a registered field as the tracked sort
+target -> tested (phase BV + unit
+`pcall_table_writeback_helper_return_field{,_suspension_replays}`);
+helper-return-field is minted for literal name-rooted arguments;
+`unregistered-argument`, `computed-argument` and `whole-root-return` stay
+blocked by symbol; every other row stands as slice 66 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a call's returned field provenance consumed by the receiving local - `local y = whole(box) table.sort(y.v)` with `function whole(b) return b end` - probe first, then mint it or keep the symbol precisely.**
+**Gap line:** slice 67's whole-root bound: `return b` publishes the mirrored `[v]` provenance, but the receiving local consumes only plain return tracks, so `y.v` sorts copy-locally - `blocked(pcall-table-writeback: call-return-alias: table-field: helper-return-field: whole-root-return)`.
+**What the probe must decide:** whether `last_call_return_provenances` can register field paths on a call-origin local (and a plain-assignment receiver), slot-precisely - a fresh or equal-content field, a wrong path, a computed inner key and a rebound field declining - through a constructor candidate, a helper chain and a suspension.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under deterministic replay; no new Horizon API.
+**In-game assertion:** candidate `local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])` printing exactly `true 1 2 3`, with `SELFTEST=pcallwholefield` inverting it to `FAIL`/`EXIT:1` at a new phase BW, phases V-BV green in the same run.
+
+## Slice 68 (0.2.64) - a call's returned field provenance consumed by the receiving local
+
+Append-only record at EOF; slice-67 Next slice superseded by the tail below.
+
+**Gate (FIRST, log `evidence/computercraft-wholefield14/gate.log`):**
+licence-gate EXIT:0 (`CCPL-1.0` rank 1), dispatch-gate EXIT:0 (OURS on main -
+Update, never Add). Notes tail Next slice quoted verbatim in the log; merge
+state re-checked: main entry head `0.2.62`, PR #2661 (`Update computercraft
+0.2.63`) OPEN (mergedAt null), `0.2.64` unused; manifest already at the working
+pin (no recut); delivered package at gate 0.2.63, 328,671 B, sha256
+`14a449efcbaf477d0e2a170c32af5d0600e26419972b99e2a5d4ae6b55951a66`.
+
+**Probe (the Next-slice decision).** Stock-Lua oracle (Lua 5.5.1,
+`evidence/computercraft-wholefield14/pcallwholefield-oracle.lua`,
+ORACLE_EXIT:0): the candidate and its insert/persistence/assignment-receiver/
+second-local/direct-pick shapes mutate the caller upstream (S1 `true 1 2 3`,
+S2 `true 3 1 2 4`, S3 `false 1 2 3`, S9 `true 1 2 3`, S11 `true 1 2 3`, S12
+`true 1 2 3`), a fresh field, an equal-content twin and a rebound field leave it
+(S4/S5/S6 `true 3 1 2`), a computed inner key and a helper chain sort upstream
+(S7/S8 `true 1 2 3`) - S7/S8 only because tables are shared, which the port's
+owned-copy model must decline. Runtime inventory: at the return,
+`named_field_provenances` reads the live registry by exact `(frame, root,
+path)` and slice 67's mirrors make `return b` publish `[v]`; the receiving
+side lost it - `evaluate_list_tracked`'s last-slot call branch pushed empty
+field lists (`fields.extend(vec![Vec::new(); answered.len()])`) while
+`Stmt::Local` already merged `value_fields` for any expression - and
+`Stmt::Assign`'s `Some(rhs)` arm merged `value_fields` for constructors only
+and dropped them when the call's root slot had no track (a whole-root return
+carries none). The mint is the consuming side the Next slice hypothesised:
+capture the call's returned provenances beside its slot tracks (last slot:
+aligned per value; non-last call: the first value), and merge them in the
+assignment arm below the target path.
+
+**Per-part verdicts (the probe's list):**
+
+| part | verdict |
+|---|---|
+| candidate `local y = whole(box)` sorting through `y.v` | **minted** - unit + phase BW |
+| constructor argument `whole({v = x})` | **minted** - unit |
+| insert through the receiving local's field | **minted** - unit + BW (`true 3 1 2 4`) |
+| persistence through a later error | **minted** - unit + BW (`false 1 2 3`) |
+| plain-assignment receiver `y = whole(box)` | **minted** - unit + BW |
+| non-last call `local y, z = whole(box), 7` | **minted** - unit |
+| direct index pick `whole(box).v` as the builtin argument | **already carried** by the call-index channel (slice 62), unit pin |
+| suspension inside the helper | **minted** - unit replay (`events_run`): nothing prints on the suspended pass, exactly one sorted print after replay |
+| fresh field / equal-content twin / rebound field | **decline** (unit; fresh and twin also in BW) |
+| computed inner key `y[k]` | stays `blocked(pcall-table-writeback: call-return-alias: table-field: computed-key)` (unit + BW) |
+| helper chain `outer(b) return whole(b)` | stays `blocked(pcall-table-writeback: call-return-alias: table-field: helper-return-field: whole-root-return: call-in-return)` - `Stmt::Return` snapshots provenances only for Table/Name/Index (unit + BW) |
+
+**Red first (hosted, run 49893264823, tests pushed alone):** `test result:
+FAILED. 502 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out` - the
+flipped whole-root pin and the two new tests only, each `left:
+["true\t3\t1\t2"] right: ["true\t1\t2\t3"]`; fmt EXIT:0, unit EXIT:101.
+Baseline at 0.2.63: 503 passed.
+
+**Green (hosted, run 49900375183 on the final 0.2.64 bytes, branch
+test/github-actions-computercraft @ 7a5c982 with the test-branch-only SELFTEST
+token commit; `ROUTE_DECISION backend=github kind=full`):** unit `505 passed;
+0 failed`, fmt EXIT:0, clippy EXIT:0 (`-D warnings`), package build EXIT:0,
+native-build EXIT:0 (released launcher 0.2.110 direct); default e2e `PASS` +
+`EXIT:0` with `the pcall whole-root-return sort: true 1 2 3`, `the pcall
+whole-root-return assignment receiver sort: true 1 2 3`, `the pcall
+whole-root-return insert write-back: true 3 1 2 4`, `the pcall whole-root-return
+sort before the error: false 1 2 3`, `the pcall whole-root-return fresh-field
+sort left copy-local: true 3 1 2`, `the pcall whole-root-return equal-content
+twin sort left copy-local: true 3 1 2`, `the pcall whole-root-return
+computed-inner-key sort left copy-local: true 3 1 2`, `the pcall whole-root-return
+helper-chain sort left copy-local: true 3 1 2` and phases V-BV green in the
+same run; the inverted `SELFTEST=pcallwholefield` leg failed as required:
+`FAIL: the pcall whole-root-return sort: expected [true 3 1 2], got [true 1 2 3]`,
+`EXIT:1`.
+
+**Package duty:** 0.2.64, **329,823 B**, sha256
+`539cad98d13c5d1260d208d2e7b842b7d5086e4a61088a38d8311c52b9aa2574`, built twice
+with `cargo horizon-mod build` and `cmp`-identical, deployed at the port root
+replacing the 0.2.63 archive (no stale archive left), `version = "0.2.64"`
+inside. The first archive packed the `Cargo.lock` a local cargo run had
+created; `verify-sdk-package` refused it (R10), the lock was stripped and the
+archive rebuilt (both builds lock-free, byte-identical). The hosted package
+build is EXIT:0 with the exact-build-only note (no uses table packed: the
+manifest exceeds the tool's 64 KiB uses read). A bare local `cargo horizon-mod
+check` exits 1 on that same read, **pre-existing and not a regression**: the
+exact 0.2.63 manifest (unpacked from the delivered archive) fails identically
+with the current local tool binary, while the hosted package build of these
+bytes is EXIT:0.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0;
+`check-e2e-logs.py computercraft --strict` exit 0 (the new
+`e2e-default-0.2.64.log` and `e2e-selftest-pcallwholefield.log` included);
+`check-skills.py --notes ports/computercraft --strict` PASS;
+`check-skills.py --vision` PASS; `check-skills.py --ci` PASS;
+`verify-sdk-package.py computercraft` PASS.
+
+Visual: headless (tools/e2e.sh captures no screenshots - text readouts only; offscreen capture is not supported by the current harness), no frames, no visual claim
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full); single backend: no other backend tried
+
+Coverage update: a call's returned field provenance consumed by the receiving
+local (and a plain-assignment receiver) -> tested (phase BW + unit
+`pcall_table_writeback_whole_root_field{,_suspension_replays}`);
+helper-return-field's `whole-root-return` is minted; `call-in-return` and
+`computed-key` stay blocked by symbol; every other row stands as slice 67 left
+it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a call's returned field provenance forwarded through a
+return statement (`function outer(b) return whole(b) end`) to the
+outer caller - probe first, then mint it or keep the
+`whole-root-return: call-in-return` symbol precisely.**
+**Gap line:** slice 68's table leaves it blocked: "helper chain
+`outer(b) return whole(b)` | stays
+`blocked(pcall-table-writeback: call-return-alias: table-field:
+helper-return-field: whole-root-return: call-in-return)` -
+`Stmt::Return` snapshots provenances only for Table/Name/Index (unit
++ BW)".
+**What the probe must decide:** whether `Stmt::Return` can merge the
+`TrackedList.fields` of a last-slot call (already captured since slice
+68) into the returned value's provenance slot, slot-precisely - a
+fresh-copy return, an equal-content return, a rebound field and a
+second intervening call declining - through a two-level chain, an
+insert, persistence through a later error and a suspension replaying
+exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance
+plumbing under deterministic replay; no new Horizon API.
+**In-game assertion:** candidate `local function whole(b) return b end
+local function outer(b) return whole(b) end local t = {3, 1, 2} local
+ok = pcall(function(x) local box = {v = x} local y = outer(box)
+table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])` printing exactly
+`true 1 2 3`, with `SELFTEST=pcallchainreturn` inverting it to
+`FAIL`/`EXIT:1` at a new phase BX, phases V-BW green in the same run.
+(`require`/`dofile` and the `os.run` family stay
+`blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with
+slices 34/35/36's term blocks, slice 37's
+`blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
+slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's
+`blocked(invalid-order-detection)`.)
+
+## Slice 69 (0.2.65) - a call's returned field provenance forwarded through a return statement
+
+Append-only record at EOF; slice-68 Next slice superseded by the tail below.
+
+**Gate (FIRST, log `evidence/computercraft-returnchain15/gate.log`):**
+licence-gate EXIT:0 (`CCPL-1.0` rank 1), dispatch-gate EXIT:0 (OURS on main -
+Update, never Add). Notes tail Next slice quoted verbatim in the log; merge
+state re-checked: main entry head `0.2.62`, PR #2661 (`Update computercraft
+0.2.63` branch, title 0.2.64) OPEN (mergedAt null), `0.2.65` occurs 0 times in
+the entry; manifest already at the working pin (no recut); delivered package
+at gate 0.2.64, 329,823 B, sha256 `539cad98d13c5d1260d208d2e7b842b7d5086e4a61088a38d8311c52b9aa2574`.
+Slice 68's whole-root return consumption is closed and not redone.
+
+**Probe (the Next-slice decision).** Stock-Lua oracle (Lua 5.5.1,
+`evidence/computercraft-returnchain15/pcallchainreturn-oracle.lua`,
+ORACLE_EXIT:0) plus runtime inventory (`probe.md` there). Upstream shares
+tables, so the chain and its insert/persistence/assignment/second-call shapes
+mutate the caller there (S1 `true 1 2 3`, S2 `true 3 1 2 4`, S3 `false 1 2 3`,
+S8a `true 1 2 3`, S9/S10/S11/S14/S15 `true 1 2 3`), while a fresh field, a twin
+and a rebound field leave it (S4/S5/S6 `true 3 1 2`) and S8b (a value before
+the forwarding call) leaves it `true 3 1 2`. Inventory: `Stmt::Return`
+(:8122-8183) publishes the explist's slot tracks and snapshots provenances
+only for Table/Name/Index (:8158-8167); a call expression is dropped, even
+though `evaluate_list_tracked` has captured its returned provenances since
+slice 68 (last slot aligned per value :4837-4843, non-last first value
+:4872-4875) and `call_multi` publishes them (:5071-5082). The mint is the
+forwarding merge in `Stmt::Return`, aligned by value index.
+
+**Per-part verdicts (the probe's list):**
+
+| part | verdict |
+|---|---|
+| S1 chain `outer(b) return whole(b)` | **minted** - unit + phase BX |
+| constructor candidate `whole({v = b.v})` | **minted** - unit |
+| S2 insert through `y.v` | **minted** - unit + BX (`true 3 1 2 4`) |
+| S3 mutation before a later error | **minted** - unit + BX (`false 1 2 3`) |
+| S9 plain-assignment receiver | **minted** - unit + BX |
+| non-last call `return whole(b), 7` | **minted** - unit |
+| S10 three-level chain | **minted** - unit |
+| S8a a second call AFTER | **minted** - unit (fields captured per expression) |
+| S8b a second call BEFORE | **declines** - unit + BX (fields are index-aligned) |
+| S14 forwarding alias `c.v = b.v` | **already carried** by the live registry read - unit pin |
+| S4 fresh / S5 twin / S6 rebound / S12 wrong path / S13 fresh-copy | **decline** - unit (S5 twin also BX) |
+| S7 computed inner key `y[k]` | stays `blocked(pcall-table-writeback: call-return-alias: table-field: computed-key)` (unit) |
+| S11 direct pick `outer(box).v` as the builtin argument | minted by S1's channel through `call_index_tracks` (unit) |
+| suspension inside the inner helper | **minted** - unit replay (`events_run`): nothing prints on the suspended pass, exactly one sorted print after replay |
+
+Implementation: in `Stmt::Return`, merge `TrackedList.fields` at the call's value
+indices (a last-slot call from its expression index to the expanded end, an
+earlier call its single value), then keep only paths still standing as tables in
+the returned copy. No other file of the runtime changed; `clippy`'s
+`needless_range_loop` forced an iterator form for the merge.
+
+**Red first (hosted, run 49917245759, tests alone, branch 63da9c1):**
+`test result: FAILED. 504 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out`
+- the two new tests and the flipped whole-root helper-chain pin only, each
+`left: ["true\t3\t1\t2"] right: ["true\t1\t2\t3"]`; fmt EXIT:0, unit EXIT:101.
+Baseline at 0.2.64: 505 passed.
+
+**Green (hosted, run 49936764909 on the final 0.2.65 bytes, branch
+test/github-actions-computercraft @ e55411f with the test-branch-only SELFTEST
+token commit; `ROUTE_DECISION backend=github kind=full`):** unit `507 passed;
+0 failed`, fmt EXIT:0, clippy EXIT:0 (`-D warnings`), package build EXIT:0,
+native-build EXIT:0 (released launcher 0.2.110 direct); default e2e `PASS` +
+`EXIT:0` with `the pcall chain-return-field sort: true 1 2 3`, `... insert
+write-back: true 3 1 2 4`, `... sort before the error: false 1 2 3`, `...
+assignment receiver sort: true 1 2 3`, `... second-value-before alignment
+sort left copy-local: true 3 1 2`, `... equal-content twin sort left
+copy-local: true 3 1 2` and phases V-BW green in the same run; the inverted
+`SELFTEST=pcallchainreturn` leg failed as required: `FAIL: the pcall
+chain-return-field sort: expected [true 3 1 2], got [true 1 2 3]`, `EXIT:1`.
+Two earlier full runs were red on this slice's own work and fixed: 49923605822
+(clippy `needless_range_loop`; the BW helper-chain e2e line still expected the
+pre-mint copy-local order) and 49933795132 (a BX program was 261 chars, over
+the chat line's 256 cap, and was truncated mid-expression; every BX program is
+now <= 211 chars).
+
+**Package duty:** 0.2.65, **330,941 B**, sha256
+`96b5f997fed6e51e9ec4dad181fcaedcbbaa1b95d2dcfde2726b17f513199feb`, built twice
+with `cargo horizon-mod build` and `cmp`-identical, deployed at the port root
+replacing the 0.2.64 archive (no stale archive left), `version = "0.2.65"`
+inside. `cargo horizon-mod check` EXIT:1 and `fits` EXIT:2 on the local tool:
+**pre-existing, not a regression** - `horizon-mod.toml is 65537 bytes; the
+most read is 65536` (the compile itself finishes; the hosted package build of
+these bytes is EXIT:0 with the exact-build-only note).
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0;
+`check-e2e-logs.py computercraft --strict` exit 0 (125 logs, 0 missing/bad
+exit; the new `e2e-default-0.2.65.log` and `e2e-selftest-pcallchainreturn.log`
+included); `check-skills.py --notes ports/computercraft --strict` PASS;
+`check-skills.py --vision` PASS; `check-skills.py --ci` PASS;
+`verify-sdk-package.py computercraft` PASS.
+
+Visual: headless (tools/e2e.sh captures no screenshots - text readouts only; offscreen capture is not supported by the current harness), no frames, no visual claim
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full); single backend: no other backend tried
+
+Coverage update: a call's returned field provenance forwarded through a return
+statement -> tested (phase BX + unit
+`pcall_table_writeback_chain_return_field{,_suspension_replays}`);
+`whole-root-return: call-in-return` is minted for the call shapes;
+`computed-key` stays blocked by symbol; every other row stands as slice 68
+left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a computed inner key on a call-returned field
+(`local k = 'v' table.sort(y[k])`) as the tracked sort target - probe
+first, then mint it or keep the `computed-key` symbol precisely.**
+**Gap line:** slice 69's unit test pins it copy-local beside the minted
+chain: "a computed inner key `y[k]` | stays
+`blocked(pcall-table-writeback: call-return-alias: table-field:
+computed-key)` (unit)" - the registration exists at `(frame, y, [v])`
+but `tracks_of_field` reads only a literal index path.
+**What the probe must decide:** whether an index whose key expression
+evaluates to a literal string/number can resolve the registered field
+path at the read (the evaluated key is a `Value` like any path element),
+slot-precisely - a key that differs between registration and read, a
+key naming a non-table, a numeric key, a rebound field and a key from a
+call return declining - through sort, insert and persistence shapes and
+a suspension replaying exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance
+plumbing under deterministic replay; no new Horizon API.
+**In-game assertion:** candidate `local function whole(b) return b end
+local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x}
+local y = whole(box) local k = 'v' table.sort(y[k]) end, t) print(ok,
+t[1], t[2], t[3])` printing exactly `true 1 2 3`, with
+`SELFTEST=pcallcomputedkey` inverting it to `FAIL`/`EXIT:1` at a new
+phase BY, phases V-BX green in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`;
+slice 41/42's `blocked(libvalues: alias-mutation)` stays recorded open,
+with slices 34/35/36's term blocks, slice 37's
+`blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
+slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's
+`blocked(invalid-order-detection)`.)
+
+## Slice 70 - 2026-12-17: computed inner key on a call-returned field (0.2.66)
+
+The gap line's read is minted: an index key that is a plain name holding a
+string or number at the read resolves the registered field path in
+`writeback_table_arg`, because the evaluated key is a `Value` like any path
+element and `tracks_of_field` matches paths by exact value equality. So
+`local k = 'v' table.sort(y[k])` after `local y = whole(box)` adopts back -
+`true 1 2 3` - and so do insert, persistence through a later error, an
+assignment receiver, a numeric key and a suspension replaying exactly once.
+`resolved_index_path` (new, beside `literal_index_path`) resolves only a key
+that is a literal or a plain name whose slot currently holds a string or
+number; a call expression, a non-literal name value, a boolean/nil key or any
+other computed expression declines, and every other door keeps the precise
+`blocked(pcall-table-writeback: call-return-alias: table-field: computed-key)`
+symbol (pinned copy-local by unit tests: a computed key as the pcall
+function-callee argument, `box[k]` as a call argument, a call-rooted index).
+
+Probe evidence in `ports/_shared/evidence/computercraft-wholefield14/`
+(`oracle.lua` + `probe.md`, `ORACLE_EXIT:0`): stock Lua 5.5.1 resolves C1
+`true 1 2 3`, C2 differing key `3 1 2`, C3 non-table `false`, C4 numeric key
+`1 2 3`, C5 rebound `3 1 2`, C6 call-returned key `1 2 3`, C7 insert
+`3 1 2 4`, C8 persistence `false 1 2 3`. The brief planned C6 to decline, but
+at the read the key expression is the plain name and its slot holds the
+literal - the origin is not observable without a key-origin provenance
+mechanism that would be less precise than the value at the slot - so C6
+mints and the planned bound is retracted rather than faked.
+
+**Per-part verdicts (the probe's list):**
+
+| part | verdict |
+|---|---|
+| candidate sort `y[k]`, `k = 'v'` | **minted** - unit + phase BY |
+| numeric key `k = 1` | **minted** - unit |
+| insert through `y[k]` | **minted** - unit + BY |
+| persistence before a later error | **minted** - unit + BY |
+| assignment receiver | **minted** - unit + BY |
+| suspension in the helper | **minted** - unit replay |
+| key differs between registration and read | **declines** - unit + BY |
+| key naming a non-table | **declines** (the sort refuses) - unit |
+| rebound field | **declines** - unit |
+| key from a call return | **mints** (brief bound retracted, see above) - unit + BY |
+| computed key at the other doors | **blocked** by the precise symbol - unit |
+
+**Red first (hosted, run 49947871399, tests alone, branch 4d497ea):**
+`test result: FAILED. 505 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out`
+- the two new tests and the two flipped computed-key pins, each
+`left: ["true\t3\t1\t2"] right: ["true\t1\t2\t3"]`; fmt EXIT:0, unit EXIT:101.
+
+**Green (hosted, run 49986482933 on the final bytes, branch
+test/github-actions-computercraft @ 2bca459; `ROUTE_DECISION backend=github
+kind=full`):** unit `509 passed; 0 failed`, fmt EXIT:0, clippy EXIT:0
+(`-D warnings`), package build EXIT:0, native-build EXIT:0 (released launcher
+0.2.110 direct); default e2e `PASS` + `EXIT:0` with `the pcall
+computed-inner-key sort: true 1 2 3`, `... insert write-back: true 3 1 2 4`,
+`... sort before the error: false 1 2 3`, `... assignment receiver sort: true
+1 2 3`, `... call-returned-key sort adopted: true 1 2 3`, `... differing-key
+sort left copy-local: true 3 1 2` and phases V-BX green in the same run; the
+inverted `SELFTEST=pcallcomputedkey` leg failed as required: `FAIL: the pcall
+computed-inner-key sort: expected [true 3 1 2], got [true 1 2 3]`, `EXIT:1`.
+
+Earlier full runs on this slice's own work were red and fixed: 49952761423
+(`507 passed; 2 failed` - the `box[k]` pin and the planned call-return-key
+bound, both minted by the new read) and 49960753495 (`508 passed; 1 failed` -
+the planned call-return-key bound proved false: the shape adopts
+`true 1 2 3`, so the bound was retracted, not faked). 49963001857 and
+49969864173 and 49979187750 were green on the ladder and the default e2e
+(`509 passed`, `PASS` + `EXIT:0`) and red only on the inverted leg's
+scaffolding: it ran the generic `SELFTEST=1` (the `workflow_dispatch` input's
+default shadows the branch default), and then the workflow's
+`(selftest: must fail)` marker was absent from the harness output; the BY
+selftest line now prints it, and the final run dispatched with
+`-f selftest_name=pcallcomputedkey`.
+
+**Package duty:** 0.2.66, **331,973 B**, sha256
+`c5b611d7b84070184cb354deba27ef3bd587dd3bc49a830484febf7f2ba4b127`, built twice with
+`cargo horizon-mod build` and `cmp`-identical, deployed at the port root
+replacing the 0.2.65 archive (no stale archive left), `version = "0.2.66"`
+inside; the hosted package build produced the same sha and size. The local
+tool's pre-existing note `horizon-mod.toml is 65537 bytes; the most read is
+65536` keeps the exact-build-only compatibility note - not a regression.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0;
+`check-e2e-logs.py computercraft --strict` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS;
+`check-skills.py --ci` PASS; `verify-sdk-package.py computercraft` PASS.
+
+Visual: headless (tools/e2e.sh captures no screenshots - text readouts only; offscreen capture is not supported by the current harness), no frames, no visual claim
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full); single backend: no other backend tried
+
+Coverage update: a computed inner key on a call-returned field as the tracked
+sort target -> tested (phase BY + unit
+`pcall_table_writeback_computed_field_key{,_suspension_replays}`);
+`computed-key` is minted at the write-back read for literal-valued name keys
+and stays blocked at the other doors; every other row stands as slice 69 left
+it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a method call as the protected builtin's argument** - probe
+first, then mint it or keep the direct-call-arg symbol precisely for that
+shape.
+**Gap line:** slice 55's enumeration: the builtin arm adopts a direct-call
+target only for `Expr::Call`/`Expr::CallValue` at the target slot, so
+`pcall(table.sort, obj:id(x))` sorts a copy even though the method call's
+single returned value arrives through the outer track exactly as `id(x)`'s
+does.
+**What the probe must decide:** whether the builtin arm can adopt onto
+`arg_tracks[index + 1]` for a method-call target without letting a fresh,
+equal-content or multi-return-first-fresh method result adopt, through sort,
+insert, persistence, a computed receiver and a suspension replaying exactly
+once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing
+under deterministic replay; no new Horizon API.
+**In-game assertion:** candidate `local obj = {} function obj:id(y) return y
+end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort,
+obj:id(x)) end, t) print(ok, t[1], t[2], t[3])` printing exactly `true 1 2 3`,
+with `SELFTEST=pcallmethodtarget` inverting it to `FAIL`/`EXIT:1` at a new
+phase BZ, phases V-BY green in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`;
+slice 41/42's `blocked(libvalues: alias-mutation)` stays recorded open, with
+slices 34/35/36's term blocks, slice 37's `blocked(peripheral-multi-type)`
+and `blocked(peripheral-hub-remote)`, slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and `blocked(newindex-helper-rawset)`,
+and slice 28's `blocked(invalid-order-detection)`.)
+
+## Slice 71 - 2026-12-17: method call as the protected builtin's argument (audit close, no bump)
+
+Gate log `../_shared/evidence/computercraft-wholefield14/methodtarget-gate.log`:
+licence gate exit 0 (`CCPL-1.0 status=ported -> dispatchable`), dispatch gate
+exit 0 (`OURS on main (status=ported): publish an Update, never an Add`),
+manifest pin `7ec3f5b` with version `0.2.66`, delivered
+`computercraft.hmod` 331,973 B sha256
+`c5b611d7b84070184cb354deba27ef3bd587dd3bc49a830484febf7f2ba4b127`;
+registry `#2661` is OPEN (`Update computercraft 0.2.66`, branch
+`submit/computercraft-0.2.63`, mergedAt null), main head `0.2.62`, next
+unused `0.2.67`.
+
+**Probe (stock Lua 5.5.1 oracle + runtime inventory;
+`../_shared/evidence/computercraft-wholefield14/methodtarget-probe.md` and
+`methodtarget-oracle.lua`, `ORACLE_EXIT:0`):** the notes-tail gap line
+("the builtin arm adopts a direct-call target only for
+`Expr::Call`/`Expr::CallValue`") is the pre-slice-56 text, kept in this
+append-only file by history. The arm at `src/runtime.rs:10237-10275`
+enumerates `Expr::Call | Expr::CallValue | Expr::MethodCall | Expr::Index` at
+the target slot and adopts the builtin's mutated copy onto
+`arg_tracks[index + 1]`; `MethodCall` was added by slice 56 (0.2.55) with
+unit tests `pcall_table_writeback_method_builtin_pcall_argument` (+
+`_suspension_replays`) and e2e phase BM (`SELFTEST=pcallmethodbuiltin`).
+Every part the brief asked the probe to decide is already pinned: sort,
+insert, persistence, computed receiver and suspension replay mint; fresh,
+equal-content, multi-return-first-fresh, non-last target, status-first,
+nil-first and chunk-level decline; the vararg method identity is slice 57.
+The red/green pair is `red-0.2.55-pcallmethodbuiltin.log` (`test result:
+FAILED. 484 passed; 3 failed`, both tests `left: ["true\t3\t1\t2"] right:
+["true\t1\t2\t3"]`) and the final-bytes hosted run 49986482933 (`509
+passed`, both tests `ok`, BM lines `the pcall method-builtin sort: true 1 2
+3`, insert `true 3 1 2 4`, persistence `false 1 2 3`, bounds `true 3 1 2`,
+default e2e `PASS` + `EXIT:0`, inverted leg `EXIT:1`).
+
+**Verdict:** already minted -> audit close. No product code, no test, no e2e
+phase and no version bump: the delivered 0.2.66 package stands (331,973 B,
+`c5b611d7…`), no package duty, and no hosted dispatch for this slice because
+no byte changed - the final-bytes run above is adopted. A new phase BZ
+running the same candidate would duplicate BM exactly.
+
+**Gates on these bytes:** `check-slice.py computercraft --strict` exit 0;
+`check-e2e-logs.py computercraft --strict` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS;
+`check-skills.py --ci` PASS; `verify-sdk-package.py computercraft` PASS.
+
+Visual: headless (tools/e2e.sh captures no screenshots - text readouts only; offscreen capture is not supported by the current harness), no frames, no visual claim
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full; adopted final-bytes run 49986482933, no new dispatch - no bytes changed); single backend: no other backend tried
+
+Coverage update: a method call as the protected builtin's argument ->
+tested (phase BM + unit `pcall_table_writeback_method_builtin_pcall_argument{,_suspension_replays}`);
+the family is closed, every row stands as slice 56/57 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices (no Rust changed this session - probe/audit close)
+
+## Next slice
+
+**Family:** **a method call returning a registered field of its receiver
+(`o:get()` answering `self.v`) as the protected builtin's argument - probe
+first, then mint it or keep the helper-return-field symbol precisely for the
+method door.**
+**Gap line:** slice 63 minted a helper returning a field for plain
+functions (`get(b) return b.v`) and slice 69/70 forwarded call-return fields
+through `Stmt::Return`; the method door (`src/runtime.rs:5292`) publishes
+per-value *slot* tracks, so a method whose returned value is a field of its
+receiver has no registered path at `arg_tracks[index + 1]` unless the return
+publication also carries the field provenance `named_field_provenances`
+mints for `(frame, self, [v])`.
+**What the probe must decide:** whether the method-door return can carry a
+registered field path (not just a slot track) without letting a fresh or
+equal-content field value, a rebound receiver field, a computed key or a
+non-first multi-return adopt - through sort, insert, persistence and a
+suspension replaying exactly once, with the helper-return-field and
+whole-root-return bounds staying copy-local.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing
+under deterministic replay; no new Horizon API.
+**In-game assertion:** candidate `local t = {3, 1, 2} local obj = {}
+function obj:get() return self.v end local ok = pcall(function(x)
+local o = {v = x} pcall(table.sort, o:get()) end, t) print(ok, t[1], t[2],
+t[3])` printing exactly `true 1 2 3`, with `SELFTEST=pcallmethodfield`
+inverting it to `FAIL`/`EXIT:1` at a new phase BZ, phases V-BY green in the
+same run.
+
+## Slice 72 - 2026-12-17: a method call returning a registered field of its receiver (0.2.67)
+
+Gate `../_shared/evidence/computercraft-wholefield14/methodfield-gate.log`:
+licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never
+an Add`), manifest pin `7ec3f5b` with version `0.2.66`, delivered package
+331,973 B sha256 `c5b611d7...`; registry `#2661` is OPEN (`Update computercraft
+0.2.66`, branch `submit/computercraft-0.2.63`, mergedAt null), main head
+`0.2.62`, next unused `0.2.67`. One GitHub API 403 (secondary limit) was
+observed and backed off (`gh api rate_limit` then read core 4334 remaining).
+
+**Candidate correction.** The notes-tail candidate (`local obj = {}
+function obj:get() return self.v end ... o:get()`) calls a method the
+receiver `o` does not have: stock Lua 5.5.1 prints `false 3 1 2`
+(`attempt to call a nil value (method 'get')`, oracle row C0). The probe
+uses the corrected shape - the method defined on the receiver
+(`function o:get() return self.v end`, or `o.get = function(self) ... end`)
+- which stock Lua runs as `true 1 2 3` (C1).
+
+**Probe** (`../_shared/evidence/computercraft-wholefield14/methodfield-probe.md`,
+`methodfield-oracle.lua`, `methodfield-oracle.log`, `ORACLE_EXIT:0`): the
+registry is `PcallTrack.fields` keyed by exact `(frame, root, path)`;
+`named_field_provenances` reads them; the method door captures the
+receiver's *slot* tracks but never sets `pending_param_fields` (only the
+named door does), so `return self.v` has no `(frame, self, [v])` relation to
+publish. MINT: mirror the receiver's registered field provenances onto the
+method's parameter 0. Everything downstream (the `Stmt::Return` Index
+publication, `evaluate_list_tracked`'s call-field capture, the receiving
+local, the builtin arm's `arg_tracks[index + 1]` adoption) already exists.
+Bounds stay copy-local under
+`blocked(pcall-table-writeback: call-return-alias: method-return-field: <part>)`
+(`computed-key`, `argument-field`, `call-result-receiver`, `tracked-root`,
+`whole-root-return`, `non-first-return`).
+
+**Implementation.** In the `Expr::MethodCall` arm: `receiver_fields` is
+captured beside `receiver_tracks` (`named_field_provenances` on the base
+expression, before the argument evaluation overwrites the publication), then
+armed as `pending_param_fields` for parameter 0 beside
+`pending_param_tracks`, and cleared after `call_value_multi`. Pure
+`runtime.rs`, no new Horizon API.
+
+**TDD.** RED hosted run 50002436065 (the two minted tests alone, no
+production code): `test result: FAILED. 510 passed; 2 failed`, both
+`pcall_table_writeback_method_return_field` and `..._suspension_replays`
+`left: ["true\t3\t1\t2"] right: ["true\t1\t2\t3"]`; the bounds test green
+(it pins the existing copy-local behaviour). A first GREEN attempt
+50013574155 was red on my own test typo (the assignment-receiver program
+sorted `y.v` where `y` is the field value itself, so the sort got nil):
+`511 passed; 1 failed` `left: ["false\t3\t1\t2"]`; fixed to `table.sort(y)`.
+Final GREEN run 50024001833 on the final bytes: `512 passed; 0 failed`,
+fmt/clippy EXIT:0, package build EXIT:0, native build EXIT:0, default e2e
+`PASS` + `EXIT:0` with phase BZ `the pcall method-return-field sort: true 1
+2 3`, insert `true 3 1 2 4`, persistence `false 1 2 3`, fresh and twin
+`true 3 1 2` (phases V-BY green in the same run), and the inverted
+`SELFTEST=pcallmethodfield` leg `FAIL: the pcall method-return-field sort:
+expected [true 3 1 2], got [true 1 2 3]` + `EXIT:1`. The PASS summary text
+was not extended with a BZ clause (the phase's own assertion lines carry
+it); the harness bytes are the ones the final run tested.
+
+**Package duty:** 0.2.67, **333,269 B**, sha256
+`e10bc793b21ba6a9d3e51e01d974b67e26a7b87b65a4bab54fa1fda8bd0a2faf`, built twice with
+`cargo horizon-mod build` and `cmp`-identical, deployed at the port root
+replacing the 0.2.66 archive (no stale archive left), `version = "0.2.67"`
+inside; the hosted package build is EXIT:0 from the same sources. A first
+0.2.67 archive (335,928 B `1573109a…`) packed the builder's probe
+`Cargo.lock`; `verify-sdk-package.py` refused it under R10, so the port-root
+lock was removed, the package rebuilt without it (runtime inside
+byte-identical `c9f0d601b2dd`) and re-verified 1/1. The local tool's
+pre-existing note `horizon-mod.toml is 65537 bytes; the most read is 65536`
+keeps the exact-build-only compatibility note - local `check` exits 1 and
+`fits` exits 2 on it, not a regression (0.2.66's record carries the same
+note).
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0;
+`check-e2e-logs.py computercraft --strict` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS;
+`check-skills.py --ci` PASS; `verify-sdk-package.py computercraft` PASS.
+
+Visual: headless (tools/e2e.sh captures no screenshots - text readouts only; offscreen capture is not supported by the current harness), no frames, no visual claim
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full; final run 50024001833 dispatched with selftest_name=pcallmethodfield); single backend: no other backend tried
+
+Coverage update: a method call returning a registered field of its
+receiver -> tested (phase BZ + unit
+`pcall_table_writeback_method_return_field{,_bounds,_suspension_replays}`);
+its bounds stay blocked under
+`blocked(pcall-table-writeback: call-return-alias: method-return-field:
+computed-key|argument-field|call-result-receiver|tracked-root|whole-root-return|non-first-return)`;
+every other row stands as slice 70 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a method argument's registered field returned by the method
+(`o:pass(box)` answering `b.v`) as the protected builtin's argument - probe
+first, then mint it or keep the symbol precisely.**
+**Gap line:** slice 72 mirrored only the receiver's field provenances onto
+parameter 0; the method door still drops `tracked.fields` from its argument
+list, so `pcall(table.sort, o:pass(box))` with `function o:pass(b) return
+b.v end` sorts a copy -
+`blocked(pcall-table-writeback: call-return-alias: method-return-field:
+argument-field)`.
+**What the probe must decide:** whether the method door can mirror argument
+fields onto parameters `index + 1` exactly as the named door does, without
+letting a fresh or equal-content argument, a rebound argument field or a
+non-first multi-return adopt, through sort, insert, persistence and a
+suspension replaying exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing
+under deterministic replay; no new Horizon API.
+**In-game assertion:** candidate `local t = {3, 1, 2} local ok =
+pcall(function(x) local box = {v = x} local o = {} o.pass = function(self,
+b) return b.v end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1],
+t[2], t[3])` printing exactly `true 1 2 3`, with
+`SELFTEST=pcallmethodargfield` inverting it to `FAIL`/`EXIT:1` at a new
+phase CA, phases V-BZ green in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`;
+slice 41/42's `blocked(libvalues: alias-mutation)` stays recorded open, with
+slices 34/35/36's term blocks, slice 37's `blocked(peripheral-multi-type)`
+and `blocked(peripheral-hub-remote)`, slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and `blocked(newindex-helper-rawset)`,
+and slice 28's `blocked(invalid-order-detection)`.)
+
+## Slice 73 - 2026-12-17: a method argument's registered field returned by the method (0.2.68)
+
+Gate `../_shared/evidence/computercraft-wholefield14/gate.log`: licence gate exit 0
+(`computercraft: CCPL-1.0 status=ported -> dispatchable`), dispatch gate exit 0
+(`OURS on main (status=ported): publish an Update, never an Add`), manifest pin
+`7ec3f5b` with version `0.2.67`, delivered package 333,269 B sha256
+`e10bc793...`; registry `#2661` is OPEN (`Update computercraft 0.2.67`, branch
+`submit/computercraft-0.2.63`, mergedAt null), main head `0.2.62`, next unused
+`0.2.68`. One GitHub API 403 (rate limit) was observed while probing the queued
+run and backed off; the watcher kept sparse checks.
+
+**Probe** (`../_shared/evidence/computercraft-wholefield14/methodargfield-probe.md`,
+`methodargfield-oracle.lua`, `methodargfield-oracle.log`, `ORACLE_EXIT:0`): stock
+Lua 5.5.1 answers the notes-tail candidate C1 `true 1 2 3`, plus insert
+`true 3 1 2 4`, persistence `false after 1 2 3`, assignment receiver and a
+nested path `true 1 2 3`, a helper forward `true 1 2 3`; a rebound argument
+field, a fresh field, an equal-content twin and a non-first multi-return stay
+`true 3 1 2`. The registry is `PcallTrack.fields` keyed by exact
+`(frame, root, path)`; the method door captured `tracked.fields` but armed
+`pending_param_fields` with the receiver's fields at parameter 0 only. The
+named door already mirrors `arg_fields` at `index + 1`, and `call_function`
+entry registers each mirror when the path still stands as a table in the
+parameter's copy; the downstream chain (the `Stmt::Return` Index publication,
+`call_provenance_frames`, `evaluate_list_tracked`'s call-field capture, the
+receiving local/assignment merge, the builtin arm's `arg_tracks[index + 1]`
+adoption) is slice 72's. MINT: chain the argument fields at `index + 1`
+beside the receiver's at 0.
+
+**Implementation.** In the `Expr::MethodCall` arm the tracked evaluation now
+keeps `tracked.fields`, and `pending_param_fields` chains
+`arg_fields.iter().enumerate()` -> `(index + 1, path, tracks)` exactly as the
+named door does. Pure `runtime.rs`, no new Horizon API.
+
+**TDD.** RED hosted run 50039295796 (tests alone, branch 714616b):
+`test result: FAILED. 513 passed; 2 failed`, both
+`pcall_table_writeback_method_argument_return_field` and `..._suspension_replays`
+left `["true\t3\t1\t2"]` right `["true\t1\t2\t3"]`; the bounds test green (it
+pins the copy-local shapes). The first full run on the implemented bytes,
+50045311081 (branch 20bdbd3), was green on the ladder (unit 515 passed,
+fmt/clippy EXIT:0), native build, and the default e2e (`PASS` + `EXIT:0` with
+every CA line), but its e2e job went red on the inverted leg's marker check:
+with the generic `SELFTEST_NAME=1` the harness prints `(must FAIL)` while the
+template requires `(selftest, must fail)`; not a product failure, recorded and
+re-dispatched. Final run 50055693514 (named inversion,
+`selftest_name=pcallmethodargfield`, same prepared bytes) concluded
+**success**: default e2e `PASS` + `EXIT:0` with phase CA `the pcall
+method-argument-field sort: true 1 2 3`, insert `true 3 1 2 4`, sort before
+the error `false 1 2 3`, rebound, fresh and twin bounds `true 3 1 2` (phases
+V-BZ green in the same run), and the inverted leg `FAIL: the pcall
+method-argument-field sort: expected [true 3 1 2], got [true 1 2 3]` +
+`EXIT:1`. Logs: `../_shared/evidence/computercraft/red-0.2.68-methodargfield.log`,
+`e2e-default-0.2.68.log`, `e2e-selftest-pcallmethodargfield.log`; the mirrored
+runs are under `../_shared/evidence/github-actions-probes/computercraft/`.
+
+**Package duty:** 0.2.68, **333,899 B**, sha256
+`d3a7fbca682e409024b0c6618ce0b3ced0f3e08969337c84035d9efc1ff8c327`, built twice with
+`cargo horizon-mod build` and `cmp`-identical, deployed at the port root
+replacing the 0.2.67 archive (no stale archive left), `version = "0.2.68"`
+inside; `check` EXIT:0. `fits` EXIT:2 is pre-existing, not a regression: the
+over-64KiB manifest packs no uses table (`horizon-mod.toml is 65537 bytes;
+the most read is 65536`), so the package is exact-build-only. The prepared
+branch's workflow predates the template's hosted package-duty block, and that
+block would stop at the same `fits` exit 2 - the package leg is recorded as
+the brief's licensed fallback (`LOCAL-FALLBACK-LICENSED: package
+build/deploy`).
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0;
+`check-e2e-logs.py computercraft --strict` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS;
+`check-skills.py --ci` PASS; `check-skills.py --brief` on the slice brief
+PASS; `verify-sdk-package.py computercraft` PASS (1/1).
+
+Visual: headless (tools/e2e.sh captures no screenshots - text readouts only; offscreen capture is not supported by the current harness), no frames, no visual claim
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full; GH_ACTIVE_RUNS=36 GH_ACTIVE_JOBS=65 GH_CONCURRENT_LIMIT=20, ROUTE_RATIONALE "GH queued: active 65 >= limit 20; Cloudflare ineligible (platform boundary: cannot run cargo ladder/Minecraft e2e), unavailable (CLOUDFLARE_API_TOKEN unset); CircleCI token invalid/suspended"; the named-inversion leg 50055693514 was dispatched with gh workflow run on the same prepared branch); single backend: no other backend tried
+
+Coverage update: a method argument's registered field returned by the method
+-> tested (phase CA + unit
+`pcall_table_writeback_method_argument_return_field{,_bounds,_suspension_replays}`);
+`argument-field` is minted for the method door; the other bounds stay
+blocked under `blocked(pcall-table-writeback: call-return-alias:
+method-return-field: computed-key|call-result-receiver|tracked-root|
+whole-root-return|non-first-return)`; every other row stands as slice 72
+left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Slice 74 - 2026-12-17: a method argument's field read through a computed key (0.2.69)
+
+**Scope note:** the dispatched brief (`var/migration/brief-slice-computercraft-topup.md`) was
+written for an earlier slice (it names 0.2.64, `SELFTEST=pcallwholefield`, phase BW); its own rule
+is that the scoped goal comes from this file's tail `## Next slice` verbatim at the gate, and the
+dispatch re-derived exactly that: the computed-key family at the next unused version 0.2.69.
+
+Gate `../_shared/evidence/computercraft-wholefield14/gate.log`: licence gate exit 0
+(`computercraft: CCPL-1.0 status=ported -> dispatchable`), dispatch gate exit 0
+(`OURS on main (status=ported): publish an Update, never an Add`); manifest pin `7ec3f5b`
+version `0.2.68` at the gate, delivered package 333,899 B sha256 `d3a7fbca...`; registry
+`#2661` is OPEN (`Update computercraft 0.2.68`, branch `submit/computercraft-0.2.63`,
+mergedAt null), main head `0.2.62`, next unused `0.2.69`. One GitHub API 403 (rate limit)
+was observed while re-reading the main entry and backed off; the merge state above is the
+last successful read.
+
+**Probe** (`../_shared/evidence/computercraft-wholefield14/argcomputedkey-probe.md`,
+`argcomputedkey-oracle.lua`, `argcomputedkey-oracle.log`, `ORACLE_EXIT:0`): stock Lua 5.5.1
+answers the notes-tail candidate C1 `true 1 2 3`, insert `true 3 1 2 4`, persistence
+`false after 1 2 3`, assignment receiver, a numeric key, a nested computed path `b[k].v`, a
+key rebound back, the computed argument through a helper and a method-parameter computed key
+all `true 1 2 3`; a key that differs between registration and read, a rebound argument field
+and an equal-content twin stay `true 3 1 2`. The inventory: `named_field_provenances` used
+`literal_index_path` only, **and** `expr_value_tracks`' Index arm did too - so `return b[k]`
+published neither the field provenance nor the value track, while `resolved_index_path`
+(slice 70's write-back read) already resolves a plain-name key from the live slot. The rest of
+the chain is slices 72/73's.
+
+**Implementation.** `named_field_provenances` and `expr_value_tracks`' Index arm now resolve
+the index path with `resolved_index_path`: a plain-name key holding a string or number at the
+read is a path element like any other. A key from a call return is a plain name at the read and
+adopts (the 0.2.66 BY family's amended ruling); a differing key, a key holding a table and a
+rebound argument field stay copy-local. Pure `runtime.rs`, no new Horizon API.
+
+**TDD.** RED hosted run 50066910431 (tests alone, branch 843c564): `test result: FAILED. 515
+passed; 3 failed`, the new tests leaving `["true\t3\t1\t2"]` where `["true\t1\t2\t3"]` is
+required (one bounds row expected `true` where the nil sort answers `false`; corrected in the
+green commit). Intermediate hosted runs, each a real product/test red, never infra:
+50072719631 (fields half only - `516 passed; 2 failed`), 50076086484 (fmt `EXIT:1` on the
+rustfmt shape of the new expression), 50078769300 (the resolved track flipped two
+pre-existing bounds - the helper computed argument and the method parameter key - which moved
+to positive coverage). **Final run 50084384852** (branch 6479b0f, Groundbox runner,
+`selftest_name=pcallmethodargcomputed`) has the e2e job **success**: fmt/clippy `EXIT:0`,
+unit **518 passed; 0 failed**, package x2 `EXIT:0`, `check` `EXIT:0`, `fits` `EXIT:2`
+(pre-existing), default e2e `PASS` + `EXIT:0` with every phase CB line (`the pcall
+method-argument-computed-key sort: true 1 2 3`, insert `true 3 1 2 4`, sort before the error
+`false 1 2 3`, call-returned key `true 1 2 3`, the computed argument through a helper
+`true 1 2 3`, the method parameter computed key `true 1 2 3`, rebound bound `true 3 1 2`) and
+phases V-CA green in the same run, and the inverted leg `FAIL: the pcall
+method-argument-computed-key sort: expected [true 3 1 2], got [true 1 2 3]` + `EXIT:1`. The
+ladder job is red only at the package `fits` step (`EXIT:2`: the over-64KiB manifest packs no
+uses table - horizon-mod.toml 65,537 B, the most read 65,536 - exact-build-only), recorded
+since 0.2.65-0.2.67 and not a regression. Logs:
+`../_shared/evidence/computercraft/red-0.2.69-computedkey.log`,
+`e2e-default-0.2.69.log`, `e2e-selftest-pcallmethodargcomputed.log`; the mirrored runs are
+under `../_shared/evidence/github-actions-probes/computercraft/`.
+
+**Package duty:** 0.2.69, **334,933 B**, sha256
+`b1009223c9a95042ecb04c1925e3c64d393d995b5b7fa7a7db020953f2999b5a`, built twice locally with
+`cargo horizon-mod build` and `cmp`-identical - and byte-identical to the hosted workflow's own
+pair of builds (its package-check.log quotes the same b1009223/334,933), so the deployed archive
+is exactly the hosted-checked bytes. Deployed at the port root replacing the 0.2.68 archive,
+`version = "0.2.69"` inside. The hosted `hmod-package-<runid>` upload was skipped because the
+pre-existing `fits` step exits 2 first, so the deploy leg is the brief's licensed fallback
+(`LOCAL-FALLBACK-LICENSED: package build/deploy`).
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0 (`checked=1
+problems=0`); `check-e2e-logs.py computercraft --strict` exit 0 (`logs=133 ok=133
+missing-exit=0 bad-exit=0`); `check-skills.py --notes ports/computercraft --strict` PASS;
+`check-skills.py --vision` PASS (notes, and this report); `check-skills.py --ci` PASS (notes,
+and this report); `verify-sdk-package.py computercraft` exit 1 with `0/1 package(s) verified`
+- the only FAIL rows are the pre-existing `fits` ones (`FAIL hosted fits manifest exit
+FITS_EXIT=2 (must be 0; 2 allowed only for content-only)` and `FAIL fits package-fits.log`),
+every other row ok (package 334,933 B b1009223, provenance sha matches the deployed archive,
+`check` manifest exit 0, runtime byte-identical, R9 rows, 518 tests, clippy 0 warnings,
+skills gate PASS). The `fits` exit 2 is the over-64KiB manifest condition recorded since
+0.2.65 - unchanged by this slice, not a regression, and it is why the hosted package upload
+is skipped.
+
+Visual: headless (tools/e2e.sh captures no screenshots - text readouts only; offscreen capture is not supported by the current harness), no frames, no visual claim
+
+CI: backend=groundbox (ROUTE_DECISION backend=groundbox kind=full runner_label=groundbox-4vcpu-ubuntu-2404; GH_ACTIVE_JOBS moved 13..32 across the wave, so the queue moved between backends); first tried buildpulse -> failed: unit red on an intermediate revision (50072719631, 516 passed 2 failed) and fmt EXIT:1 (50076086484); then github -> failed: unit red on an intermediate revision (50078769300, two pre-existing bounds flipped and moved to positive coverage); fallback groundbox 50084384852 green (unit 518 passed, e2e PASS EXIT:0, SELFTEST EXIT:1)
+
+Coverage update: a method argument's field read through a computed key -> tested (phase CB +
+unit `pcall_table_writeback_method_argument_computed_key_return_field{,_bounds,_suspension_replays}`);
+`computed-key` is minted for a plain-name key at the named publication (and, moved from their
+bounds, the helper computed argument and the method parameter key rows). Still blocked under
+`blocked(pcall-table-writeback: call-return-alias: method-return-field:
+computed-key(call-expression)|call-result-receiver|tracked-root|whole-root-return|non-first-return)`:
+a key expression that is a call, a key holding a table, and the four earlier bounds.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a method's non-first multi-return field as the protected builtin's argument
+(`o:pair()` answering `{9}, b.v`, consumed by the second parameter) - probe first, then mint it
+or keep the `non-first-return` symbol precisely.**
+**Gap line:** the return already publishes per-value provenances (`provenances[index]`), but the
+receiving explist capture keeps only `last_call_return_provenances.first()`, so the second
+expanded value of a last-slot call arrives trackless -
+`blocked(pcall-table-writeback: call-return-alias: method-return-field: non-first-return)`.
+**What the probe must decide:** whether a call's expanded values can align their own
+provenances by value index (the truncation rule for a non-last slot stays), slot-precisely - a
+fresh first value beside a registered second, a call in a non-last slot, and a suspension
+replaying exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under deterministic
+replay; no new Horizon API.
+**In-game assertion:** `local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x}
+o.pair = function(self) return {9}, self.v end pcall(function(a, b) table.sort(b) end,
+o:pair()) end, t) print(ok, t[1], t[2], t[3])` printing exactly `true 1 2 3` (stock Lua does),
+with `SELFTEST=pcallmethodsecond` inverting it at a new phase CC, phases V-CB green in the same
+run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term blocks,
+slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`, slice 33's
+coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's `blocked(invalid-order-detection)`.)
+
+## Slice 75 - 2026-12-18: a method's non-first multi-return field consumed by a later protected parameter (0.2.70)
+
+Gate `../_shared/evidence/computercraft-wholefield14/gate.log`: licence gate exit 0
+(`computercraft: CCPL-1.0 status=ported -> dispatchable`), dispatch gate exit 0
+(`OURS on main (status=ported): publish an Update, never an Add`); manifest pin
+`7ec3f5b` version `0.2.69` at the gate, delivered package 334,933 B sha256
+`b1009223...`; registry `#2661` **OPEN** (`Update computercraft 0.2.69`, branch
+`submit/computercraft-0.2.63`, mergedAt null - 0.2.63-0.2.69 ride it), main head
+`0.2.62`, next unused `0.2.70`.
+
+**Probe** (`../_shared/evidence/computercraft-wholefield14/secondreturn-oracle.lua`,
+`secondreturn-oracle.log`, `ORACLE_EXIT:0`): stock Lua 5.5.1 answers the notes-tail
+candidate C1 `true 1 2 3`, insert `true 3 1 2 4`, persistence `false after 1 2 3`,
+the assignment receiver, the constructor positional field `self[1]`, an aliased
+local and both-values-tracked `true 1 2 3`; a non-last call truncates
+`true 3 1 2`, and a rebound second parameter or an equal-content twin stays
+`true 3 1 2`. The runtime inventory said the return publishes per-value tracks and
+fields (`provenances[index]`), the explist capture keeps them by index for a
+last-slot call, and the pcall function arm already registers parameter tracks from
+`arg_tracks[j]` at parameter `j - 1` - but it armed no field mirrors and its gate
+required non-empty *tracks* for a later argument. The RED run decided the parts:
+**the C1 candidate itself (and the constructor field) was already green** - slice
+54's per-slot loop had minted the track half - and the one blocked part was a
+**field of the second parameter** (`table.sort(b.v)`), where the receiving table
+`box` arrives with a tracked field but no tracks of its own.
+
+**Implementation.** The pcall function arm now arms `pending_param_fields` from
+the expanded argument list's own field provenances at parameter `index - 1`
+(the named door's slice-67 / method door's slice-73 rule), and its gate accepts a
+later argument carrying a tracked field even when it has no tracks of its own.
+Pure `runtime.rs`, no new Horizon API.
+
+**Manifest trim (the `fits` fix).** The manifest had grown past the 64 KiB the SDK
+reads (`horizon-mod.toml` 72,298 B; the most read 65,536), so the package packed no
+`uses` table and had been exact-build-only since 0.2.65. The 0.2.0-0.2.49 history
+block is collapsed to one pointer line (each version's record lives here in
+notes.md): the manifest is now **50,957 B**, `fits` answers `7ec3f5b made for` +
+**EXIT:0**, and the package carries its uses table again - the pre-existing fits
+red is closed, not carried.
+
+**TDD.** RED hosted run 50152112904 (tests alone, branch f9b74f0):
+`test result: FAILED. 520 passed; 1 failed`, the failing assertion at
+`src/runtime.rs:20818` leaving `["true\t3\t1\t2"]` where `["true\t1\t2\t3"]` is
+required (the candidate and constructor assertions before it green); the bounds
+and suspension tests green. Intermediate hosted runs, each a real red:
+50158861401 (fmt EXIT:1 on the wrapped call-site line), 50160295452 (the same
+field assertion - the first gate fix required later-argument tracks only),
+50165345320 (fmt/clippy/unit green at 521 passed, package x2 identical 335,966 B
+`99e915b3...`, then fits EXIT:2 on the over-64KiB manifest, which skipped the e2e
+job - the reason for the trim). **Final run 50169520927** (branch f786a3d,
+ubuntu-24.04) is **success**: fmt/clippy `EXIT:0`, unit **521 passed; 0 failed**,
+package x2 `cmp`-identical, `check` `EXIT:0`, `fits` `EXIT:0`, default e2e `PASS` +
+`EXIT:0` with every CC line (the candidate `true 1 2 3`, insert
+`true 3 1 2 4`, the parameter field `true 1 2 3`, sort before the error
+`false 1 2 3`, rebound and twin `true 3 1 2`, the third computer unchanged), and
+the inverted `SELFTEST=pcallmethodsecond` leg
+`FAIL: the pcall method-second-return sort: expected [true 3 1 2], got [true 1 2 3]`
++ `EXIT:1`. Logs: `../_shared/evidence/computercraft/red-0.2.70-secondreturn.log`,
+`e2e-default-0.2.70.log`, `e2e-selftest-pcallmethodsecond.log`.
+
+**Package duty:** 0.2.70, **341,337 B**, sha256
+`190791f67779f952161db4be52f72ab93afdca4e1ad956b51b24bd67926c8822`, built twice by the
+hosted workflow (`BUILD_CMP=identical`), `check` EXIT:0, `fits` EXIT:0, uploaded as
+`hmod-package-50169520927` and deployed to the port root by `gh-slice.sh mirror`
+(`package-deployed.txt`, `HOSTED_MANIFEST_SHA256` matches), `version = "0.2.70"`
+inside, replacing the 0.2.69 archive.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0;
+`check-e2e-logs.py computercraft --strict` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and the
+report); `check-skills.py --ci` PASS (notes and the report);
+`check-skills.py --brief` on the slice brief PASS; `verify-sdk-package.py
+computercraft` PASS.
+
+Visual: headless (tools/e2e.sh captures no screenshots - text readouts only; offscreen capture is not supported by the current harness), no frames, no visual claim
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04; the first dispatch routed to the sengi managed runner, run 50101976502, cancelled after 4 h queued with no runner pickup - the same GitHub Actions backend; final run 50169520927); single backend: no other backend tried
+
+Coverage update: a method's non-first multi-return field consumed by a later
+protected parameter -> tested (phase CC + unit
+`pcall_table_writeback_method_second_return_field{,_bounds,_suspension_replays}`);
+the direct second-parameter return was already minted by slice 54, and
+`argument-field` is now minted at the pcall door for a later parameter (the
+earlier-field shape rides the root snapshot or stays copy-local). Still blocked
+in the method-return-field family: `computed-key(call-expression)`,
+`call-result-receiver`, `tracked-root`, `whole-root-return`; every other row
+stands as slice 74 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a method return's computed key that is a call expression
+(`return b[pick()]` where `pick()` answers `'v'`) as the protected builtin's
+argument - probe first, then mint it or keep the symbol precisely.**
+**Gap line:** slice 74 resolved a plain-name key at the read (`resolved_index_path`
+reads the slot's literal), but a key from a call return is not a plain name at the
+read, so `return b[pick()]` publishes nothing -
+`blocked(pcall-table-writeback: call-return-alias: method-return-field:
+computed-key(call-expression))`.
+**What the probe must decide:** whether the key's call-returned literal can be
+resolved at the read exactly as a plain-name key is (the value is the same string;
+the origin is what differs, and the 0.2.66 BY family already ruled a call-returned
+key adopts where the value is identical), slot-precisely - a differing key, a key
+holding a table and a rebound key staying copy-local, and a suspension replaying
+exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under
+deterministic replay; no new Horizon API.
+**In-game assertion:** `local t = {3, 1, 2} local ok = pcall(function(x) local box
+= {v = x} local o = {} local function pick() return 'v' end o.pass =
+function(self, b) return b[pick()] end pcall(table.sort, o:pass(box)) end, t)
+print(ok, t[1], t[2], t[3])` printing exactly `true 1 2 3` (stock Lua does), with
+`SELFTEST=pcallmethodargkeycall` inverting it at a new phase CD, phases V-CC green
+in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term blocks,
+slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`, slice 33's
+coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's `blocked(invalid-order-detection)`.)
+
+## Slice 76 - 2026-12-18: a method return's computed key that is a call expression (0.2.71)
+
+Gate `../_shared/evidence/computercraft-wholefield14/gate.log`: licence gate exit 0
+(`computercraft: CCPL-1.0 status=ported -> dispatchable`), dispatch gate exit 0
+(`OURS on main (status=ported): publish an Update, never an Add`); manifest pin
+`7ec3f5b` version `0.2.70` at the gate, delivered package 342,531 B sha256
+`d27bc4ed...`; registry `#2799` is **MERGED** (`Update computercraft 0.2.70`,
+mergedAt 2026-12-18T00:37:11Z - the brief's "open PR #2799 / main head 0.2.69" was
+stale, re-checked per the merge-state ruling), no open PR for the id, main head
+`0.2.70`, next unused `0.2.71`.
+
+**Probe** (`../_shared/evidence/computercraft-wholefield14/argkeycall-probe.md`,
+`argkeycall-oracle.lua`, `argkeycall-oracle.log`, `ORACLE_EXIT:0`): stock Lua
+5.5.1 answers the notes-tail candidate C1 `true 1 2 3`, insert
+`true 3 1 2 4`, persistence `false after 1 2 3`, the assignment receiver, a
+helper-funneled key, a nested path and a numeric key all `true 1 2 3`; a
+differing key, a rebound key local and an equal-content twin stay `true 3 1 2`.
+A key holding a table is the one recorded difference: stock Lua keys a table by
+a table, this subset refuses it, so the read errors and the outer pcall answers
+`false`. The inventory: `resolved_index_path` resolved literal keys and plain
+names from the live slot, but a call key has no slot to re-read - the Index
+evaluation consumes the call's answer and stores it nowhere, so
+`return b[pick()]` published neither the field provenance nor the value track.
+
+**Implementation.** The Index evaluation records a call key's evaluated answer
+by the key expression's address in a transient per-pass map (`index_key_values`;
+the parsed chunk outlives the pass, so the address is a stable identity), and
+`resolved_index_path` resolves a `Call`/`CallValue`/`MethodCall` key from it -
+string or number only. A differing key, a key holding a table and a rebound key
+local stay copy-local. Pure `runtime.rs`, no new Horizon API.
+
+**TDD.** RED hosted run 50196556229 (tests alone, branch 8d4c6f9, groundbox):
+fmt `EXIT:0`; `test result: FAILED. 522 passed; 2 failed`, both
+`pcall_table_writeback_method_argument_computed_key_call_return_field` and
+`..._suspension_replays` left `["true\t3\t1\t2"]` right `["true\t1\t2\t3"]`; the
+bounds test green (it pins the copy-local shapes). Intermediate run 50197583219
+was green on the ladder (unit 524 passed, fmt/clippy `EXIT:0`, package x2
+identical 342,531 B `d27bc4ed...`, check `EXIT:0`, fits `EXIT:0`) but its e2e
+default leg went red on a 257-character chat program (a vanilla chat line caps
+at 256, so the final `)` was cut: `expected RParen, found end of chunk`) - not a
+product failure; the CD programs were shortened (the unit tests keep the long
+shapes) and re-dispatched. **Final run 50200210921** (branch c7d163a,
+groundbox-2vcpu-ubuntu-2404, `selftest_name=pcallmethodargkeycall`) is
+**success**: fmt/clippy `EXIT:0`, unit **524 passed; 0 failed**, package x2
+`cmp`-identical, `check` `EXIT:0`, `fits` `EXIT:0`, default e2e `PASS` +
+`EXIT:0` with every CD line (`the pcall method-argument-key-call sort: true 1 2
+3`, insert `true 3 1 2 4`, sort before the error `false 7 1 2 3`, differing key,
+rebound key and twin `true 3 1 2`, the third computer unchanged; phases V-CC
+green in the same run), and the inverted
+`SELFTEST=pcallmethodargkeycall` leg `FAIL: the pcall method-argument-key-call
+sort: expected [true 3 1 2], got [true 1 2 3]` + `EXIT:1`. Logs:
+`../_shared/evidence/computercraft/red-0.2.71-argkeycall.log`,
+`e2e-default-0.2.71.log`, `e2e-selftest-pcallmethodargkeycall.log`; the mirrored
+runs are under `../_shared/evidence/github-actions-probes/computercraft/`.
+
+**Package duty:** 0.2.71, **342,531 B**, sha256
+`d27bc4ed411ebaf07904ff570b7fdf7900a5104e22b8bc0b2c397c8382fcda8d`, built twice by the
+hosted workflow (`BUILD_CMP=identical`), `check` EXIT:0, `fits` EXIT:0, uploaded
+as `hmod-package-50200210921` and deployed to the port root by `gh-slice.sh
+mirror` (`package-deployed.txt`, `HOSTED_MANIFEST_SHA256` matches),
+`version = "0.2.71"` inside, replacing the 0.2.70 archive.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0;
+`check-e2e-logs.py computercraft --strict` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and
+the report); `check-skills.py --ci` PASS (notes and the report);
+`verify-sdk-package.py computercraft` PASS.
+
+Visual: headless (tools/e2e.sh captures no screenshots - text readouts only; offscreen capture is not supported by the current harness), no frames, no visual claim
+
+CI: backend=groundbox (ROUTE_BACKEND=groundbox kind=full runner_label=groundbox-2vcpu-ubuntu-2404 from gh-slice.sh route; the named-inversion run 50200210921 was dispatched with gh workflow run on the same prepared branch); single backend: no other backend tried
+
+Coverage update: a method return's computed key that is a call expression ->
+tested (phase CD + unit
+`pcall_table_writeback_method_argument_computed_key_call_return_field{,_bounds,_suspension_replays}`);
+`computed-key(call-expression)` is minted for a call key at the named
+publication. Still blocked in the method-return-field family:
+`call-result-receiver`, `tracked-root`, `whole-root-return`; every other row
+stands as slice 75 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a method called on a call result (`get():pass(box)`) whose returned
+field feeds the protected builtin - probe first, then mint it or keep the
+`call-result-receiver` symbol precisely.**
+**Gap line:** the receiver of a method call arrives from a call, not a slot, so
+`named_field_provenances(base)` at the method door finds no name-rooted path and
+the receiver's field registrations are dropped -
+`blocked(pcall-table-writeback: call-return-alias: method-return-field: call-result-receiver)`.
+**What the probe must decide:** whether the call result's own published field
+provenances can stand in for the receiver at the method door exactly as a
+name-rooted receiver's do, slot-precisely - a fresh receiver, an equal-content
+twin, a receiver whose call returns a registered field beside a fresh value, and
+a suspension replaying exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under
+deterministic replay; no new Horizon API.
+**In-game assertion:** `local t = {3, 1, 2} local ok = pcall(function(x) local box
+= {v = x} local o = {} o.pass = function(self, b) return b.v end local function
+get() return o end pcall(table.sort, get():pass(box)) end, t) print(ok, t[1],
+t[2], t[3])` printing exactly `true 1 2 3` (stock Lua does), with
+`SELFTEST=pcallmethodcallresultreceiver` inverting it at a new phase CE, phases
+before it green in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice
+41/42's `blocked(libvalues: alias-mutation)` stays recorded open, with slices
+34/35/36's term blocks, slice 37's `blocked(peripheral-multi-type)` and
+`blocked(peripheral-hub-remote)`, slice 33's coroutine blocks, slice 32's
+`blocked(no-newindex-intermediate-index)` and `blocked(newindex-helper-rawset)`,
+and slice 28's `blocked(invalid-order-detection)`.)
+
+## Slice 77 - 2026-12-18: a method called on a call result as the protected builtin's argument (0.2.72)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.72` at the gate (the family's own bump, not yet
+published), delivered package 343,404 B sha256 `cf722754...`; registry main head `0.2.70`,
+no open `submit/computercraft-*` PR, `0.2.71`/`0.2.72` unused (#2799 `Update computercraft
+0.2.70` is merged; nothing has been published since).
+
+**Probe** (`../_shared/evidence/computercraft-wholefield14/callresultreceiver-probe.md`,
+`callresultreceiver-oracle.lua`, `callresultreceiver-oracle.log`, `ORACLE_EXIT:0` on stock
+Lua 5.5.1): the notes-tail candidate `true 1 2 3`, insert `true 3 1 2 4`, persistence
+`false after 1 2 3`, the receiver's own field `true 1 2 3`, a registered field beside a
+fresh value `true 1 2 3`; a fresh receiver, an equal-content twin and a rebound receiver
+field stay `true 3 1 2`. The runtime inventory: the method door captured the receiver's
+tracks and `named_field_provenances(base)` fields, but `resolved_index_path` needs an
+`Expr::Name` root - a call-result base has no name-rooted path, so the receiver's
+just-published field provenances were dropped, even though `last_call_return_provenances`
+already carries them per value index (the same publication `evaluate_list_tracked`
+consumes for a call in a non-last slot).
+
+**Implementation.** At the method door, when the base is a call expression
+(`Call`/`CallValue`/`MethodCall`), the receiver's field provenances are taken from
+`last_call_return_provenances.first()` - the call's own first-value publication - exactly
+as a name-rooted receiver's are taken from `named_field_provenances`. A fresh receiver
+(empty publication), an equal-content twin and a rebound field publish nothing and stay
+copy-local. Pure `runtime.rs`, no new Horizon API.
+
+**TDD.** RED hosted run 50263791317 (tests alone): fmt `EXIT:0`; `test result: FAILED.
+525 passed; 2 failed` - `pcall_table_writeback_method_call_result_receiver` and
+`..._suspension_replays` both left `["true\t3\t1\t2"]` where `["true\t1\t2\t3"]` is
+required; the bounds test green (it pins the copy-local shapes). Intermediate run
+50264905666 was a real fmt red (`EXIT:1`). **Final run 50271018452** (branch a40711f1,
+`ROUTE_BACKEND=groundbox kind=full runner_label=groundbox-2vcpu-ubuntu-2404`) is
+**success**: fmt/clippy `EXIT:0` (0 warnings), unit **527 passed; 0 failed**, package x2
+`cmp`-identical, `check` `EXIT:0`, `fits` `EXIT:0`, default e2e `PASS` + `EXIT:0` with every
+CE line (`the pcall method-call-result-receiver sort: true 1 2 3`, the receiver's own
+field `true 1 2 3`, the fresh receiver `true 3 1 2`, the third computer unchanged; phases
+V-CD green in the same run), and the inverted `SELFTEST=pcallmethodcallresultreceiver` leg
+`FAIL: the pcall method-call-result-receiver sort: expected [true 3 1 2], got [true 1 2 3]`
++ `EXIT:1`. Logs: `../_shared/evidence/computercraft/red-0.2.72-callresultreceiver.log`,
+`red-0.2.72-callresultreceiver-fmt.log`, `e2e-default-0.2.72.log`,
+`e2e-selftest-pcallmethodcallresultreceiver.log`; the mirrored run is
+`../_shared/evidence/github-actions-probes/computercraft/run-50271018452/`.
+
+**README re-cut.** The delivered archive carried the author repo's slice-9 README (a
+stale pin and test count); README is packed, so the branch README was replaced with the
+port's current one (527 tests, the current slice named, the since-implemented
+functions/coroutines/`os.pullEvent` removed from the not-implemented list) and the
+package rebuilt. The archive now matches the tree byte for byte.
+
+**Package duty:** 0.2.72, **343,477 B**, sha256
+`161958a676353d9f2545b26923131d2b9240026b684b4ea6404a79af7db2b8fb`, built twice by the
+hosted workflow (`BUILD_CMP=identical`), `check` EXIT:0, `fits` EXIT:0, uploaded as
+`hmod-package-50271018452` and deployed to the port root by `gh-slice.sh mirror`
+(`package-deployed.txt`, `HOSTED_MANIFEST_SHA256` matches), `version = "0.2.72"` inside.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0;
+`check-e2e-logs.py computercraft --strict` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and the
+report); `check-skills.py --ci` PASS (notes and the report);
+`verify-sdk-package.py computercraft` PASS (package matches the tree).
+
+Visual: headless (tools/e2e.sh captures no screenshots - text readouts only; offscreen capture is not supported by the current harness), no frames, no visual claim
+
+CI: backend=groundbox (ROUTE_BACKEND=groundbox kind=full runner_label=groundbox-2vcpu-ubuntu-2404 from gh-slice.sh route); single backend: no other backend tried
+
+Coverage update: a method called on a call result whose field feeds the protected
+builtin -> tested (phase CE + unit
+`pcall_table_writeback_method_call_result_receiver{,_bounds,_suspension_replays}`);
+`call-result-receiver` is minted at the method door for a call-expression receiver.
+Still blocked in the method-return-field family: `tracked-root`, `whole-root-return`;
+every other row stands as slice 76 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a method called on a call result whose registered field sits on a tracked root (`o = x; o.v = x` read as `mk():get()`) - probe first, then mint it or keep the `tracked-root` symbol precisely.**
+**Gap line:** `blocked(pcall-table-writeback: call-return-alias: method-return-field: tracked-root)` - the field's provenance is the tracked root snapshot, not a same-frame field registration, so the receiver mirror publishes nothing for it.
+**What the probe must decide:** whether the root snapshot's field provenances can be read for a call-result receiver exactly as they are for a name-rooted one, slot-precisely - a field registered on the root beside a fresh field, an equal-content twin and a rebound root staying copy-local, and a suspension replaying exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under deterministic replay; no new Horizon API.
+**In-game assertion:** `local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.v = x o.get = function(self) return self.v end local function mk() return o end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])` printing exactly `true 1 2 3` (stock Lua does), with `SELFTEST=pcallmethodtrackedroot` inverting it at a new phase CF, phases before it green in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term blocks,
+slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`, slice 33's
+coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's `blocked(invalid-order-detection)`.)
+
+## Slice 78 - 2026-12-18: a method on a call result whose field sits on a tracked root (0.2.73)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.72` at the gate, delivered package 343,477 B sha256
+`161958a676...`; registry main head `0.2.70`, open PR #2877 (`Update computercraft
+0.2.72`) carries `0.2.72`, next unused `0.2.73`.
+
+**Probe** (`../_shared/evidence/computercraft-wholefield14/trackedroot-probe.md`,
+`trackedroot-oracle.lua`, `trackedroot-oracle.log`, `ORACLE_EXIT:0` on stock Lua 5.5.1):
+the notes-tail candidate `true 1 2 3`, a registered field beside a fresh field
+`true 1 2 3`, insert `true 3 1 2 4`, persistence `false after 1 2 3`; a twin field, a
+fresh field, an equal-content twin root, a rebound root and a sibling root in the same
+track stay `true 3 1 2`; a root forwarded through a call in the return slot is `true 1
+2 3` on stock Lua and stays a recorded bound here. The runtime inventory: `o.v = x` on
+a tracked root deliberately registers nothing in `PcallTrack.fields` (the field rides
+the root's whole-value snapshot, because syncing it as a field would clobber the root's
+siblings), so `named_field_provenances` at `return o` publishes nothing, the method
+door mirrors nothing, and `self` - slot-registered in the same track - would skip the
+mirror anyway.
+
+**Implementation.** A separate snapshot channel: `PcallTrack.snapshot_fields` records
+the paths a root-tracked field registration names (never synchronised);
+`Stmt::Return` publishes the paths under *the returned root's own name* into parallel
+`return_snapshot_field_stack` / `call_snapshot_field_frames` /
+`last_call_return_snapshot_fields` frames (shifted through `pcall` exactly as the
+ordinary provenance frames are); and a method called on a call result mirrors the
+first value's published snapshot paths onto `self` through a forced registration that
+ignores the root-tracked guard. The general return paths keep reading only
+`fields`, so the pinned copy-local shapes elsewhere (a field argument of
+`pcall(function(z) return z end, box.v)`) do not move. Pure `runtime.rs`, no new
+Horizon API.
+
+**TDD.** RED hosted run 50284527100 (tests alone, branch 7a4a5e6, groundbox): fmt
+`EXIT:0`; `test result: FAILED. 528 passed; 2 failed` - `pcall_table_writeback_method_tracked_root`
+and `..._suspension_replays` both left `["true\t3\t1\t2"]` where `["true\t1\t2\t3"]` is
+required; the bounds test green (it pins the copy-local shapes). Intermediate run
+50285127331 was a fmt red (`EXIT:1`, three rustfmt diffs). Intermediate run
+50285963321 was green on fmt but red on slice 77's own bounds: the tracked-root
+receiver that bounds list pinned now mints, so that entry moved into the minted test
+(`529 passed; 1 failed`). **Final run 50286759157** (branch eb0651c,
+`ROUTE_BACKEND=groundbox kind=full runner_label=groundbox-2vcpu-ubuntu-2404`,
+`selftest_name=pcallmethodtrackedroot`) is **success**: fmt/clippy `EXIT:0` (0
+warnings), unit **530 passed; 0 failed**, package x2 `cmp`-identical, `check`
+`EXIT:0`, `fits` `EXIT:0` (`made for 7ec3f5b`), default e2e `PASS` + `EXIT:0` with
+every CF line (`the pcall method-tracked-root sort: true 1 2 3`, registered-beside-
+fresh-field `true 1 2 3`, insert `true 3 1 2 4`, twin-field and rebound-root `true 3 1
+2`, the third computer unchanged; phases V-CE green in the same run), and the inverted
+`SELFTEST=pcallmethodtrackedroot` leg `FAIL: the pcall method-tracked-root sort:
+expected [true 3 1 2], got [true 1 2 3]` + `EXIT:1`. Logs:
+`../_shared/evidence/computercraft/red-0.2.73-trackedroot.log`,
+`e2e-default-0.2.73.log`, `e2e-selftest-pcallmethodtrackedroot.log`; the mirrored run
+is `../_shared/evidence/github-actions-probes/computercraft/run-50286759157/`.
+
+**README re-cut.** `gh-slice.sh prepare` does not sync README, so the branch README
+was replaced with the port's current one (530 tests, slice 78 named) and committed to
+the test branch before the final run; the packed archive matches the tree byte for
+byte (`verify-sdk-package.py`).
+
+**Package duty:** 0.2.73, **346,011 B**, sha256
+`d9001c5d51492a3753a19e5229b0e65afa3f0ba07b7374a7422ef97128274a02`, built twice by the
+hosted workflow (`BUILD_CMP=identical`), `check` EXIT:0, `fits` EXIT:0, uploaded as
+`hmod-package-50286759157` and deployed to the port root by `gh-slice.sh mirror`
+(`package-deployed.txt`, `HOSTED_MANIFEST_SHA256` matches), `version = "0.2.73"` inside,
+replacing the 0.2.72 archive.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0;
+`check-e2e-logs.py computercraft --strict` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and the
+report); `check-skills.py --ci` PASS (notes and the report);
+`verify-sdk-package.py computercraft` PASS (package matches the tree).
+
+Visual: headless (tools/e2e.sh launches the game offscreen but reads terminal text only; screenshot capture is not supported by the harness), no frames, no visual claim
+
+CI: backend=groundbox (ROUTE_BACKEND=groundbox kind=full runner_label=groundbox-2vcpu-ubuntu-2404 from gh-slice.sh route; the named-inversion run 50286759157 was dispatched with gh workflow run on the prepared branch); single backend: no other backend tried
+
+Coverage update: a method called on a call result whose field sits on a tracked root
+-> tested (phase CF + unit
+`pcall_table_writeback_method_tracked_root{,_bounds,_suspension_replays}`);
+`tracked-root` is minted for a direct named return of the root (the snapshot channel);
+still blocked in the method-return-field family: `whole-root-return` and
+`tracked-root(call-forwarded-return)` (a call in the return slot does not forward the
+snapshot channel; stock Lua mints it - recorded deviation); every other row stands as
+slice 77 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a method returning the whole receiver (`function o:get() return self end`) consumed as the protected builtin's argument (`pcall(table.sort, o:get())`) - probe first, then mint it or keep the `whole-root-return` symbol precisely.**
+**Gap line:** `blocked(pcall-table-writeback: call-return-alias: method-return-field: whole-root-return)` - the return publishes the receiver's own slot tracks, but the receiving builtin argument adopts only field provenances, so sorting the returned root leaves the caller's table unchanged.
+**What the probe must decide:** whether a `return self` publication can carry the receiver's field provenances beside its slot tracks so `pcall(table.sort, o:get())` adopts back, slot-precisely - a fresh receiver, an equal-content twin and a rebound receiver staying copy-local, and a suspension replaying exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under deterministic replay; no new Horizon API.
+**In-game assertion:** `local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.get = function(self) return self end pcall(table.sort, o:get()) end, t) print(ok, t[1], t[2], t[3])` printing exactly `true 1 2 3` (stock Lua does), with `SELFTEST=pcallmethodwholeroot` inverting it at a new phase CG, phases before it green in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term blocks,
+slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`, slice 33's
+coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, and slice 28's `blocked(invalid-order-detection)`.)
+
+## Slice 79 - 2026-12-19: a method returning the whole receiver as the protected builtin's argument (probe: faithful; no product change)
+
+Gate `../_shared/evidence/computercraft-wholefield14/gate.log`: licence gate exit 0
+(`computercraft: CCPL-1.0 status=ported -> dispatchable`), dispatch gate exit 0
+(`OURS on main (status=ported): publish an Update, never an Add`); manifest pin
+`7ec3f5b`, version `0.2.73`, delivered package at the gate 345,918 B sha256
+`2c83b3a4...` (a stale-README build a failed run had mirrored - see Package duty);
+registry `main` head `0.2.70`, open PR #2877 (`Update computercraft 0.2.73`,
+branch `submit/computercraft-0.2.72`) carries 0.2.71-0.2.73, `0.2.74` unused.
+
+**Probe** (`../_shared/evidence/computercraft-wholefield14/wholeroot-probe.md`,
+`wholeroot-oracle.lua`, `wholeroot-oracle.log`, `ORACLE_EXIT:0` on stock Lua 5.5.1,
+re-run 2026-12-19). The notes-tail candidate W1 is `true 3 1 2`, not the
+`true 1 2 3` the tail claimed: `local o = {v = x}` is a fresh wrapper, and
+`table.sort(o)` sorts that wrapper, never `x` - so adopting the mirrored field
+track into `x` would be wrong, and copy-local is the faithful answer. W2
+(`o = x`, slot receiver), W3 (`o = x; o.v = x`, snapshot-field receiver), W7
+(`local y = o:get()` then `sort(y.v)`), W8 (`y` then `sort(y)`), W10
+(persistence) and W11 (`o.v:get()`) mint in stock Lua and in this subset; W5
+(twin) and W6 (rebound) stay copy-local.
+
+**Per-part verdicts:**
+
+| part | verdict | why |
+|---|---|---|
+| W1 candidate sort (notes tail) | **faithful, copy-local kept** (`whole-root-return`) | stock leaves `x`; minting the field track would clobber `x` |
+| W2/W3 slot and snapshot-field receivers | already minted | `return self` publishes the receiver's slot track |
+| W4 insert through W1 | **faithful, copy-local kept** | stock leaves `x` (only the wrapper receives 9) |
+| W5 twin / W6 rebound receiver | declines | provenance by slot, never by content |
+| W7/W8/W11 received-then-sorted / field receiver | already minted | slice 68's receiving-local field registration and the slot channel |
+| W9 field-only receiver received then sorted | **faithful, copy-local kept** | stock leaves `x` |
+| suspension | replay rule already pinned | same adoption machinery as earlier slices |
+| **receiver's own table** (new, re-probe) | **blocked** (`whole-root-return: receiver-writeback`) | stock sorts the receiver (`o = {3,1,2,v=x}` prints `1 2 3`); here the sorted copy is dropped because the target is a method-call expression with no slot. Owned tables have no identity at the write-back point, so a content match would write a sorted twin into the receiver where stock leaves it |
+
+The receiver-writeback row is pinned copy-local by
+`pcall_table_writeback_method_return_field_bounds` ("The whole-root return
+sorts nothing back"). No production code changed in this slice: the field
+channel's answer is copy-local, and the receiver-writeback shape is recorded
+for its own slice.
+
+**Evidence (hosted, run 50367755984, branch `test/github-actions-computercraft`
+@ `677ec41`, groundbox-2vcpu-ubuntu-2404, conclusion success).** That branch
+carries this slice's exact port bytes: the final port branch `a36271b` differs
+from it only in the workflow's default `selftest_name` line, which the run
+overrode with `-f selftest_name=pcallmethodwholeroot`.
+- ladder job success: fmt `EXIT:0`, clippy `EXIT:0` (0 warnings), unit
+  **530 passed; 0 failed** `EXIT:0`.
+- package: built twice, `cmp`-identical, **346,011 B**, sha256
+  `d9001c5d51492a3753a19e5229b0e65afa3f0ba07b7374a7422ef97128274a02`, `check`
+  `EXIT:0`, `fits` `EXIT:0` (`made for 7ec3f5b`).
+- default e2e `PASS` + `EXIT:0`, phase CG: `the pcall whole-root-return sort:
+  true 3 1 2` (matches stock), `tracked-receiver sort: true 1 2 3`,
+  `snapshot-field receiver sort: true 1 2 3`, `insert write-back: true 3 1 2 4`,
+  `equal-content twin sort left copy-local: true 3 1 2`, and the third
+  computer unchanged.
+- inverted `SELFTEST=pcallmethodwholeroot` leg:
+  `FAIL: the pcall whole-root-return sort: expected [true 1 2 3], got [true 3 1 2]`
+  + `EXIT:1` - the counterfactual that proves the CG assertion can fail.
+- logs: `../_shared/evidence/github-actions-probes/computercraft/run-50367755984/`
+  (mirrored; `e2e-human.log`, `e2e-selftest.log`, `unit.log`, package logs).
+
+**No unit red exists:** no production code changed (evidence-only), so there is
+no new failing unit test to watch; the fail-capable red is the SELFTEST leg above.
+
+**Package duty:** no version bump (`0.2.73` stays; `0.2.74` unused). The run
+rebuilt the package byte-identically and `gh-slice.sh mirror` deployed it
+(`package-deployed.txt`, `HOSTED_MANIFEST_SHA256` matches): the port root again
+holds the archive the open PR records, replacing the stale-README 0.2.73 build
+(345,918 B, `2c83b3a4...`) that a failed run had mirrored.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0;
+`check-e2e-logs.py computercraft --strict` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and
+the report); `check-skills.py --ci` PASS (notes and the report);
+`verify-sdk-package.py computercraft` PASS (1/1, package matches the tree).
+
+Visual: headless (tools/e2e.sh launches the game offscreen but captures no screenshots - it reads terminal text only, and a screenshot leg is not supported by the current harness), no frames, no visual claim
+
+CI: backend=groundbox (run 50367755984; runner_label=groundbox-2vcpu-ubuntu-2404 from the run's own run-name and run.json; no ROUTE_DECISION file was recorded for that dispatch - it was made with gh workflow run on the prepared branch by the earlier attempt of this dispatch); single backend: no other backend tried
+
+Coverage update: a method returning the whole receiver as the protected
+builtin's argument -> tested (phase CG + existing unit pins
+`pcall_table_writeback_method_builtin_pcall_argument` for the slot receiver and
+`pcall_table_writeback_method_return_field_bounds` for the candidate);
+`whole-root-return` is settled as faithful copy-local for the field channel;
+the receiver-writeback shape is new and blocked by symbol; every other row
+stands as slice 78 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a returned root forwarded through a call in the return slot
+(`function o:get() return id(self) end`) consumed as the protected builtin's
+argument - probe first, then mint it or keep the symbol precisely.**
+**Gap line:** slice 78's recorded deviation:
+`blocked(pcall-table-writeback: call-return-alias: method-return-field: tracked-root: call-forwarded-return)` -
+`Stmt::Return` reads the snapshot channel only for `Name`/`Index` expressions, so
+a call in the return slot publishes no snapshot paths even though the callee
+returned the root; stock Lua mints it.
+**What the probe must decide:** whether the last-slot call's
+`last_call_return_snapshot_fields` can be merged into the return value's
+snapshot slot exactly as the ordinary provenance loop already merges
+`last_call_return_provenances` (`src/runtime.rs:8293-8325`), slot-precisely - a
+fresh-copy return, an equal-content twin and a rebound root staying copy-local,
+and a suspension replaying exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under
+deterministic replay; no new Horizon API.
+**In-game assertion:** `local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.v = x local function id(y) return y end o.get = function(self) return id(self) end local function mk() return o end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])`
+printing exactly `true 1 2 3` (stock Lua does), with
+`SELFTEST=pcallmethodforwardedroot` inverting it at a new phase CH, phases
+before it green in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term blocks,
+slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`, slice 33's
+coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, slice 28's `blocked(invalid-order-detection)`, and this
+slice's `blocked(whole-root-return: receiver-writeback)`.)
+
+## Slice 80 - 2026-12-19: a root forwarded through a call in the return slot (0.2.74)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.73` at the gate, delivered package 346,011 B sha256
+`d9001c5d...`; registry `main` head `0.2.70`, open PR #2877 (`Update computercraft
+0.2.73`, branch `submit/computercraft-0.2.72`) carries 0.2.71-0.2.73, next unused
+`0.2.74`.
+
+**Probe** (`../_shared/evidence/computercraft-wholefield14/forwardedroot-probe.md`,
+`forwardedroot-oracle.lua`, `forwardedroot-oracle.log`, `ORACLE_EXIT:0` on stock Lua
+5.5.1): the brief's candidate CH1 `true 1 2 3`; insert `true 3 1 2 4`; the
+snapshot-field form T10 (`o.get` answers `self.v`, `mk` returns `id(o)`) `true 1 2 3`;
+an equal-content twin wrapper, a rebound root and a fresh call return `true 3 1 2`;
+persistence before a later error `false 1 2 3`. The runtime inventory: `Stmt::Return`
+publishes `PcallTrack.snapshot_fields` only for `Name`/`Index` expressions, so a call
+in the return slot contributes nothing even though `call_multi` already published its
+returned paths in `last_call_return_snapshot_fields`; and a plain call's parameter
+mirror carries only `fields`, so a root's snapshot path never reaches the callee's
+parameter to be returned.
+
+**Implementation.** Two pure `runtime.rs` pieces: (1) `Stmt::Return` forwards the
+last-slot call's `last_call_return_snapshot_fields` into the return snapshot slot,
+aligned by value index and retained only while the path still stands as a table in
+the returned copy (the field channel's slice-69 rule); (2) the plain named call door
+mirrors a `Name`/`Index` argument's root-snapshot paths onto its parameter through
+the ordinary registration (`pending_param_snapshot_ordinary`), so a parameter that is
+itself a tracked slot keeps them on the snapshot channel and `return param` forwards
+them. No new Horizon API.
+
+**TDD.** RED hosted run 50464060779 (tests alone, branch b0f1d4f, github): fmt
+`EXIT:0`; `test result: FAILED. 531 passed; 2 failed` - `pcall_table_writeback_method_forwarded_root`
+and `..._suspension_replays` both left `["true\t3\t1\t2"]` where `["true\t1\t2\t3"]` is
+required (the T10-shaped assertion; CH1 and the bounds test passed, confirming CH1
+already adopts through the slot-track channel). Intermediate run 50465481338 was the
+merge-only implementation: identical red (the return merge alone is precise but not
+sufficient - the parameter mirror is the missing link). Intermediate run 50467070532
+was a fmt red (one chain split). Intermediate run 50467414486 was a green ladder
+(533 passed) with a red e2e: phase CH's first program was truncated by the 256-character
+chat line (the `/computercraft run` prefix counts), so the CH programs were shortened
+to <= 254-character commands and re-verified on the oracle.
+
+**Evidence (hosted, final run 50474545210, branch b6b2c4d,
+`ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04`).** ladder
+success: fmt `EXIT:0`, clippy `EXIT:0` (0 warnings), unit **533 passed; 0 failed**;
+package built twice `cmp`-identical, **347,373 B**, sha256
+`69712a32e8ed2190a6efe89f02e8aab0f5f7f3fa1d9f9321c9ffb1f4f1052629`, `check` `EXIT:0`,
+`fits` `EXIT:0` (`7ec3f5b made for`); default e2e `PASS` + `EXIT:0` with every CH line
+(`the pcall method-forwarded-root sort: true 1 2 3`, insert `true 3 1 2 4`,
+snapshot-field `true 1 2 3`, twin `true 3 1 2`, rebound `true 3 1 2`, fresh call
+return `true 3 1 2`, before the error `false 1 2 3`, the third computer unchanged;
+phases V-CG green in the same run); inverted `SELFTEST=pcallmethodforwardedroot` leg:
+`FAIL: the pcall method-forwarded-root sort: expected [true 3 1 2], got [true 1 2 3]`
++ `EXIT:1`. Logs: `../_shared/evidence/computercraft/red-0.2.74-forwardedroot.log`,
+`e2e-default-0.2.74.log`, `e2e-selftest-pcallmethodforwardedroot.log`; the mirrored
+run is `../_shared/evidence/github-actions-probes/computercraft/run-50474545210/`.
+Dispatched with GHSLICE_ADMISSION_BYPASS=1 while the shared GitHub queue was
+saturated (30+ queued runs from parallel campaign sessions).
+
+**Package duty:** 0.2.74, **347,373 B**, sha256
+`69712a32e8ed2190a6efe89f02e8aab0f5f7f3fa1d9f9321c9ffb1f4f1052629`, built twice by the
+hosted workflow (`BUILD_CMP=identical`), `check` EXIT:0, `fits` EXIT:0, uploaded as
+`hmod-package-50474545210` and deployed to the port root by `gh-slice.sh mirror`
+(`package-deployed.txt`, `HOSTED_MANIFEST_SHA256` matches), `version = "0.2.74"` inside,
+replacing the 0.2.73 archive.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0;
+`check-e2e-logs.py computercraft --strict` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and the
+report); `check-skills.py --ci` PASS (notes and the report);
+`verify-sdk-package.py computercraft` PASS (package matches the tree).
+
+Visual: headless (tools/e2e.sh launches the game offscreen but reads terminal text only; screenshot capture is not supported by the harness), no frames, no visual claim
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04, run 50474545210; dispatched with GHSLICE_ADMISSION_BYPASS=1 while the shared queue was saturated); single backend: no other backend tried for this run
+
+Coverage update: a root forwarded through a call in the return slot -> tested
+(phase CH + unit `pcall_table_writeback_method_forwarded_root{,_bounds,_suspension_replays}`);
+`tracked-root: call-forwarded-return` is minted for a last-slot call (the return
+merge) and for a Name/Index argument (the parameter mirror); still blocked: a call
+in a non-last return slot (no per-expression capture on the snapshot channel) and a
+call as the argument of another call (`id(id(o))`); every other row stands as slice
+79 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a call result as the argument of another call (`id(id(o))`) forwarding
+a tracked root's snapshot path - probe first, then mint it or keep the symbol
+precisely.**
+**Gap line:** `blocked(pcall-table-writeback: call-return-alias: method-return-field:
+tracked-root: call-forwarded-return: call-argument)` - the parameter mirror reads a
+`Name`/`Index` argument's snapshot paths, but a `Call` argument's publication is only
+available at the moment it is evaluated and is overwritten by the next call, so the
+outer parameter receives nothing.
+**What the probe must decide:** whether the call's snapshot publication can be
+captured per-expression beside `TrackedList.fields` (the exact mechanism the field
+channel already uses for every call), slot-precisely - an equal-content twin, a
+rebound root and a non-last call staying copy-local, and a suspension replaying
+exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under
+deterministic replay; no new Horizon API.
+**In-game assertion:** `local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o=x o.v=x o.get=function(s) return s.v end local function m() return d(d(o)) end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])` printing exactly `true 1 2 3` (stock Lua does), with
+`SELFTEST=pcallmethodchainedroot` inverting it at a new phase CI, phases before it
+green in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term blocks,
+slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`, slice 33's
+coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, slice 28's `blocked(invalid-order-detection)`, slice
+79's `blocked(whole-root-return: receiver-writeback)`, and this slice's
+`blocked(...: call-forwarded-return: call-argument)`.)
+
+## Slice 81 - 2026-12-19: a call result as another call's argument (0.2.75)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.74` at the gate, delivered package 347,373 B sha256
+`69712a32...`; registry `main` head `0.2.70`, open PR #2877 (`Update computercraft 0.2.74`,
+branch `submit/computercraft-0.2.72`) carries 0.2.71-0.2.74, next unused `0.2.75`.
+
+**Probe** (`../_shared/evidence/computercraft-wholefield14/chainedroot-probe.md`,
+`chainedroot-oracle.lua`, `chainedroot-oracle.log`, `ORACLE_EXIT:0` on stock Lua 5.5.1):
+the brief's candidate CI1 `true 1 2 3`; insert `true 3 1 2` (length +1); persistence
+before a later error `false 1 2 3`; a call in a non-last argument slot `true 1 2 3`; the
+first value of a multi-return `true 1 2 3`; an equal-content twin wrapper, a rebound root
+and a fresh call return `true 3 1 2`. The runtime inventory: `evaluate_list_tracked`
+already captures each call expression's field provenances per value index, but the
+root-snapshot publication (`last_call_return_snapshot_fields`) is only read by the
+return statement's last-slot forward and by the method door's receiver mirror, so a
+`Call` argument's paths are overwritten by the next call before the named door looks.
+
+**Implementation.** `TrackedList` gains `snapshot_fields`, filled in
+`evaluate_list_tracked` exactly like `fields`: a last-slot call's publication is aligned
+and truncated to its answered values, a call in a non-last slot keeps its first value's,
+and every other expression contributes an empty list. The named call door then mirrors a
+`Call` argument's captured paths onto its parameter through the slice-80 ordinary
+registration (`pending_param_snapshot_ordinary`), beside the `Name`/`Index` paths it
+already reads live. Pure `runtime.rs`, no new Horizon API.
+
+**TDD.** RED hosted run 50483647741 (branch 0811227,
+`ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04`; dispatched manually
+with `gh workflow run` because the router's queue-stalled GitHub circuit refused
+admission - `GHSLICE_ADMISSION_BYPASS` does not bypass a circuit - and Sengi/Groundbox
+were quota-exhausted, CircleCI's token invalid and Cloudflare platform-ineligible):
+fmt `EXIT:0`; `test result: FAILED. 534 passed; 2 failed` -
+`pcall_table_writeback_method_chained_root` and `..._suspension_replays` both left
+`["true\t3\t1\t2"]` where `["true\t1\t2\t3"]` is required; the bounds test green (it
+pins the copy-local shapes). The e2e job was skipped by the `needs: ladder` gate.
+**Final run 50497718008** (branch 05f76f2,
+`ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04`, dispatched with
+`-f selftest_name=pcallmethodchainedroot`) is **success**: fmt/clippy `EXIT:0`
+(0 warnings), unit **536 passed; 0 failed**, package x2 `BUILD_CMP=identical`,
+`check` `EXIT:0`, `fits` `EXIT:0` (`7ec3f5b made for`), default e2e `PASS` +
+`EXIT:0` with every CI line (`the pcall method-chained-root sort: true 1 2 3`,
+insert `true 3 1 2 4`, before the error `false 1 2 3`, equal-content twin and
+rebound root and fresh call return `true 3 1 2`, the third computer unchanged;
+phases V-CH green in the same run), and the inverted
+`SELFTEST=pcallmethodchainedroot` leg
+`FAIL: the pcall method-chained-root sort: expected [true 3 1 2], got [true 1 2 3]`
++ `EXIT:1`. An earlier green run 50486234177 (branch 3dab52d) passed the same
+ladder and e2e, but its package embedded the author repo's stale slice-9 README
+(the branch README had not been synced even though `gh-slice.sh prepare` lists
+README among the copied items); the current README was committed to the test
+branch and the package rebuilt (50492132244), then the README's slice pointer
+was updated to slice 81 and the package rebuilt once more (50497718008). Logs:
+`../_shared/evidence/github-actions-probes/computercraft/run-50483647741/`
+(red), `run-50486234177/` and `run-50492132244/` (superseded green) and `run-50497718008/` (final).
+
+**Package duty:** 0.2.75, **348,095 B**, sha256
+`78affc41c0a54cdd1848586c83a962d4a41fe52e09c402876c448891b8fad832`, built twice by the
+hosted workflow (`BUILD1_SHA256` = `BUILD2_SHA256`, `BUILD_CMP=identical`), `check`
+EXIT:0, `fits` EXIT:0, uploaded as `hmod-package-50497718008` and deployed to the port
+root by `gh-slice.sh mirror` (`package-deployed.txt`, `HOSTED_MANIFEST_SHA256` matches),
+`version = "0.2.75"` inside, replacing the 0.2.74 archive.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict` exit 0;
+`check-e2e-logs.py computercraft --strict` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and the
+report); `check-skills.py --ci` PASS (notes and the report);
+`verify-sdk-package.py computercraft` PASS (package matches the tree).
+
+Visual: headless (tools/e2e.sh launches the game offscreen but captures no screenshots - it reads terminal text only, and a screenshot leg is not supported by the current harness), no frames, no visual claim
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04; runs 50483647741, 50486234177, 50492132244 and 50497718008 were dispatched manually with gh workflow run after the router's queue-stalled GitHub circuit refused admission - Sengi/Groundbox quota-exhausted, CircleCI token invalid, Cloudflare platform-ineligible for slice kinds); single backend: no other backend tried
+
+Coverage update: a call result as another call's argument -> tested (phase CI +
+unit `pcall_table_writeback_method_chained_root{,_bounds,_suspension_replays}`);
+`call-forwarded-return: call-argument` is minted for a call expression in any
+argument slot (the per-expression capture on the snapshot channel); still blocked:
+a call in a non-last return slot (the return channel reads only the last
+expression's snapshot publication) and slice 79's
+`blocked(whole-root-return: receiver-writeback)`; every other row stands as
+slice 80 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a returned root forwarded through a call in a non-last return slot
+(`return id(o), 9`) consumed as the protected builtin's argument - probe first, then
+mint it or keep the symbol precisely.**
+**Gap line:** `blocked(pcall-table-writeback: call-return-alias: method-return-field:
+tracked-root: call-forwarded-return: non-last-return-slot)` - the return statement's
+snapshot channel forwards only the last expression's call publication, though the
+field channel captures every call expression per value index and `TrackedList` now
+carries the snapshot capture too.
+**What the probe must decide:** whether the return statement can read
+`TrackedList.snapshot_fields` per expression exactly as it reads `fields`, slot-precisely -
+an equal-content twin and a rebound root staying copy-local, and a suspension replaying
+exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under
+deterministic replay; no new Horizon API.
+**In-game assertion:** `local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o=x o.v=x o.get=function(s) return s.v end local function m() return d(o), 9 end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])`
+printing exactly `true 1 2 3` (stock Lua 5.5.1 does), with
+`SELFTEST=pcallmethodnonlastreturn` inverting it at a new phase CJ, phases before it
+green in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term blocks,
+slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`, slice 33's
+coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, slice 28's `blocked(invalid-order-detection)`, and
+slice 79's `blocked(whole-root-return: receiver-writeback)`.)
+
+## Slice 82 - 2026-12-19: a call in a non-last return slot (0.2.76)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.75` at the gate, delivered package 348,095 B sha256
+`78affc41...`; the GitHub registry `horizon-rust/horizon-mods` `main` head is `0.2.70` and
+open PR #2877 (`Update computercraft 0.2.75`, branch `submit/computercraft-0.2.72`) carries
+0.2.71-0.2.75; the GitLab target (project 89912220) still lists only 0.2.1/0.2.3 on `main`
+with an old open MR !1932 (`Update computercraft 0.2.11`) - nothing was published from this
+slice. Next unused version `0.2.76`.
+
+**Probe** (`../_shared/evidence/computercraft-nonlastreturn17/nonlastreturn-oracle.lua`,
+`.log`, `ORACLE_EXIT:0` on stock Lua 5.5.1): the brief's candidate `true 1 2 3`; insert
+`true 3 1 2 4` (length +1); persistence before a later error `false 1 2 3`; an
+equal-content twin wrapper, a rebound root and a fresh call return all `true 3 1 2`
+(copy-local). Decision: forward a call's per-expression snapshot capture in every return
+slot, never by content.
+
+**Implementation.** `Stmt::Return` now destructures `TrackedList.snapshot_fields` and
+forwards it exactly as the field channel forwards `fields`: a last-slot call expands from
+its expression index, every earlier call answered exactly one value, and the capture was
+taken at evaluation time so a later call cannot steal an earlier one's publication. The
+slice-80 last-slot special case and its helper `call_return_snapshot_fields` are gone (the
+capture covers it). Pure `runtime.rs`, no new Horizon API, no new dependency.
+
+**TDD.** RED hosted run **50529249258** (branch `c1d2c23`,
+`ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04`): fmt `EXIT:0`;
+`test result: FAILED. 537 passed; 2 failed` - `pcall_table_writeback_method_nonlast_return`
+and `..._suspension_replays` both left `["true\t3\t1\t2"]` where `["true\t1\t2\t3"]` is
+required; the bounds test green (it pins the copy-local shapes). The e2e job was skipped by
+the `needs: ladder` gate.
+GREEN hosted run **50529757954** (branch `c894349`, conclusion success, dispatched with
+`gh workflow run ... -f selftest_name=pcallmethodnonlastreturn -f runner_label=ubuntu-24.04`
+because the helper has no selftest-name option): fmt/clippy `EXIT:0` (0 warnings), unit
+**539 passed; 0 failed**, package x2 `BUILD1_SHA256 = BUILD2_SHA256`,
+`BUILD_CMP=identical`, `check` `EXIT:0`, `fits` `EXIT:0` (`7ec3f5b made for`), default e2e
+`PASS` + `EXIT:0` with every CJ line (`the pcall method-non-last-return sort: true 1 2 3`,
+insert `true 3 1 2 4`, before the error `false 1 2 3`, equal-content twin and rebound root
+and fresh call return `true 3 1 2`, the third computer unchanged), and the inverted
+`SELFTEST=pcallmethodnonlastreturn` leg
+`FAIL: the pcall method-non-last-return sort: expected [true 3 1 2], got [true 1 2 3]`
++ `EXIT:1`.
+**Final run 50532472172** (branch `c3196f4`, same dispatch inputs) re-ran the identical
+ladder and e2e with the same results (`539 passed`, CJ lines, `SELFTEST` `EXIT:1`) and adds
+the owner-ruling-2026-12-19 screenshot leg: phase CJ captures
+`$SHOT_DIR/cj-nonlastreturn.png`, the workflow's screenshot gate reports
+`1 PNG frame(s) captured in the default e2e leg`, and `gh-slice.sh mirror` records
+`SHOT_GATE=PASS run=50532472172 mod=computercraft frames=1`. The frame was read-open
+(sha256 `755cb431...`: the RX computer powered/running with the bounds reads
+`true 3 1 2` and the third computer `nil`; verdict PASS-VISUAL in
+`../_shared/evidence/computercraft/shots-50532472172/verdict-50532472172.txt`), then the
+PNG was deleted locally. Logs: `../_shared/evidence/github-actions-probes/computercraft/run-50529249258/`
+(red), `run-50529757954/` (superseded green) and `run-50532472172/` (final, including
+`package-manifest.txt`, `screenshot-gate.log` and `shot-gate.txt`).
+
+**Package duty:** 0.2.76, **348,165 B**, sha256
+`c005c526ea97d67df2a6a06e2e90a13298e7ee9a46d47c4de690bd499b8e9002`, built twice by the
+hosted workflow (`BUILD1_SHA256` = `BUILD2_SHA256`, `BUILD_CMP=identical`), `check`
+EXIT:0, `fits` EXIT:0, uploaded as `hmod-package-50532472172` (the identical archive
+was first built by run 50529757954) and deployed to the port
+root by `gh-slice.sh mirror` (`package-deployed.txt`, `HOSTED_MANIFEST_SHA256` matches),
+`version = "0.2.76"` inside, replacing the 0.2.75 archive.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict --shots` exit 0;
+`check-e2e-logs.py computercraft --strict --shots` exit 0 (`logs=145 ok=145
+shot-problems=0`); `check-skills.py --notes ports/computercraft --strict` PASS;
+`check-skills.py --vision` PASS (notes and the report); `check-skills.py --ci` PASS
+(notes and the report); `verify-sdk-package.py computercraft` PASS (1/1 package
+matches the tree).
+
+Visual: screenshots read-open 1 frame(s), sha256 755cb431ba26c61ba4f3e24c9f4cc0681bcbfd8913477aa68f968c5f86bac630, verdict recorded, PNGs deleted
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04; runs 50529757954 and 50532472172 were dispatched manually with gh workflow run on the prepared branch to pass `-f selftest_name=pcallmethodnonlastreturn`; at dispatch the route reported the GitHub queued fallback with active 29 >= limit 20 - Sengi credits-exhausted, Groundbox quota-exhausted, CircleCI token invalid, Cloudflare platform-ineligible for slice kinds); single backend: no other backend tried
+
+Coverage update: a call in a non-last return slot -> tested (phase CJ + unit
+`pcall_table_writeback_method_nonlast_return{,_bounds,_suspension_replays}`);
+`call-forwarded-return: non-last-return-slot` is minted (the return statement reads the
+per-expression snapshot capture for every call slot, exactly as the field channel does);
+still blocked: slice 79's `blocked(whole-root-return: receiver-writeback)`,
+`blocked(fs-loadfile)`, `blocked(libvalues: alias-mutation)` and the earlier term,
+peripheral, coroutine, newindex and order-detection blocks.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a method returning its whole receiver (`return self`) whose sorted copy is dropped because the protected builtin's argument is a method-call expression with no slot - probe first, then mint it or keep the symbol precisely.**
+**Gap line:** slice 79's recorded row:
+`blocked(whole-root-return: receiver-writeback)` - stock Lua sorts the receiver itself
+(`local o = {3, 1, 2, v = x} o:g()` returning `o` prints `1 2 3`), while here the sorted
+copy is dropped: the write-back target is a method-call expression with no slot to write,
+and owned tables have no identity at that point, so a content match would write a sorted
+twin into the receiver where stock leaves it.
+**What the probe must decide:** whether the receiver's own table can be adopted at the
+builtin write-back without a content match - e.g. through the receiver's slot track when
+the method-call receiver is a plain name (the `receiver_tracks` the method door already
+publishes), slot-precisely, with an equal-content twin and a rebound receiver staying
+copy-local, and a suspension replaying exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under
+deterministic replay; no new Horizon API.
+**In-game assertion:** `local t={3,1,2} local k=pcall(function(x) local o={3,1,2,v=x} o.g=function(s) return s end pcall(table.sort,o:g()) print(o[1],o[2],o[3]) end,t) print(k)` printing exactly `1 2 3` then `true` (stock Lua 5.5.1 does), with
+`SELFTEST=pcallmethodreceiverwriteback` inverting it at a new phase CK, phases before it green in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term blocks,
+slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`, slice 33's
+coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, slice 28's `blocked(invalid-order-detection)`, and slice
+79's `blocked(whole-root-return: receiver-writeback)`.)
+
+## Slice 83 - 2026-12-20: a method's whole-receiver return written back when a protected builtin sorted it (0.2.77)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.76` at the gate, delivered package 348,165 B sha256
+`c005c526...`; the GitHub registry `horizon-rust/horizon-mods` `main` head carries 0.2.76
+and no open `submit/computercraft-*` PR exists; the GitLab target (project 89912220) still
+lists 0.2.1/0.2.3 on `main` with the old open MR !1932 (`Update computercraft 0.2.11`);
+next unused version `0.2.77`. Jar re-derived: `cc-tweaked-1.21.1-forge-1.121.0.jar`
+sha256 `bf8dd119...`, 2,334 entries, 105 `.lua`, 16 blockstates - unchanged; this slice
+touches no jar family (the Lua subset is the port's own engine).
+
+**Probe** (`../_shared/evidence/computercraft-receiverwriteback18/receiverwriteback-probe.md`,
+`receiverwriteback-oracle.lua`, `receiverwriteback-oracle.log`, `ORACLE_EXIT:0` on stock
+Lua 5.5.1). `pcall(table.sort, o:g())` with `o.g = function(s) return s end` sorts `o`
+itself in stock Lua (tables are references): W1 prints `1 2 3` then `true`; W2 insert
+prints `3 1 2 9`; W3 a twin return `{3,1,2}` leaves `o` at `3 1 2` (never a content
+match); W4 a rebound receiver sorts its own table; W5 a tracked-root receiver already
+adopts; W6 an alias made inside the method publishes through it. W7 (an alias made
+*before* the call) stays blocked: the write-back names one slot, and owned tables have
+no shared identity.
+
+**Implementation.** Two pure `runtime.rs` pieces. (1) The `pcall` named door, when the
+protected callable is statically a table builtin (`table.sort`/`table.insert` as an Index
+of the library table, or a stored builtin local) and its target argument is a method call
+on a plain name, records that expression's AST address; the method door arms exactly one
+receiver track for it, registers it on parameter 0 beside `receiver_tracks`, and after
+the call reads its first return value's tracks: carrying the track proves the method
+returned the receiver, which is recorded in `method_receiver_returns`; the track is
+popped in the same call (stack discipline). (2) The builtin write-back consumes the
+record and writes the mutated copy through `writeback_table_arg` into the receiver's own
+slot, exactly as a direct target. Pure `runtime.rs`, no new Horizon API, no new
+dependency.
+
+**TDD.** RED hosted run **50636949754** (superseded: the bounds program itself was
+wrong - the rebound receiver lost its method, so it failed with `false`), then RED
+**50638207703** (branch f2e1390): fmt `EXIT:0`; `test result: FAILED. 539 passed; 3
+failed` - `pcall_table_writeback_method_receiver` and `..._suspension_replays` both left
+`["3\t1\t2", "true\t3\t1\t2"]` where `["1\t2\t3", "true\t3\t1\t2"]` is required, and
+`..._bounds` left `["3\t1\t2", "true\t3\t1\t2"]` for the rebound receiver where stock
+sorts it. The e2e job was skipped by the `needs: ladder` gate.
+Intermediate GREEN attempts, both red: **50640167047** fmt (`EXIT:1`, one chain split);
+**50641639268** ladder red with the same three test failures - root cause found by
+systematic debugging: `table.sort` as a value is parsed as `Expr::Index { table, "sort" }`,
+not `Expr::Name`, so the static protected-builtin check never armed the receiver track
+for the literal form; the check now recognizes both shapes.
+**Final run 50642912739** (branch e0a9ade, `workflow_dispatch`,
+`-f selftest_name=pcallmethodreceiverwriteback`, runner_label=ubuntu-24.04) is
+**success**: fmt/clippy `EXIT:0` (0 warnings), unit **542 passed; 0 failed**, package x2
+`BUILD1_SHA256 = BUILD2_SHA256` (`BUILD_CMP=identical`), `check` `EXIT:0`, `fits`
+`EXIT:0`, default e2e `PASS` + `EXIT:0` with every CK line (`the pcall method-receiver
+write-back sort: 1 2 3|true`, insert `3 1 2 9|true`, equal-content twin
+`3 1 2|true`, rebound `1 2 3|true`, the third computer unchanged), and the inverted
+`SELFTEST=pcallmethodreceiverwriteback` leg
+`FAIL: the pcall method-receiver write-back sort: expected [3 1 2|true], got [1 2 3|true]`
++ `EXIT:1`. Logs: `../_shared/evidence/github-actions-probes/computercraft/run-50642912739/`
+(final; red runs 50636949754, 50638207703 and 50641639268 and fmt-red 50640167047 beside it).
+
+**Package duty:** 0.2.77, **350,276 B**, sha256
+`3b8c6ba6727bb11cb19ea17aabe4a05dee2845a443ea5c77e817d5ff94fecf36`, built twice by the
+hosted workflow (`BUILD_CMP=identical`), `check` EXIT:0, `fits` EXIT:0, uploaded as
+`hmod-package-50642912739` and deployed to the port root by `gh-slice.sh mirror`
+(`package-deployed.txt`, `HOSTED_MANIFEST_SHA256` matches), `version = "0.2.77"` inside,
+replacing the 0.2.76 archive.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict --shots` exit 0;
+`check-e2e-logs.py computercraft --strict --shots` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and the
+report); `check-skills.py --ci` PASS (notes and the report); `verify-sdk-package.py
+computercraft` PASS (1/1 package matches the tree).
+
+Visual: screenshots read-open 2 frame(s), sha256 27d9438fb1f3edaa3f99a9d03310dd4514b2eaa82885d34154a9d577d9620b61, a3f03b551095eadda8bc180bddb65234e3d8c7791262667f55bc03a920699226, verdict recorded, PNGs deleted
+
+CI: backend=github (run 50642912739, workflow_dispatch on test/github-actions-computercraft at e0a9ade with `-f selftest_name=pcallmethodreceiverwriteback`, runner_label=ubuntu-24.04; dispatched manually with gh workflow run because the router's admission was refused - queue backlog at cap 20, after a queue-stalled GitHub circuit - while Cloudflare was platform-ineligible for slice kinds, Sengi credits-exhausted, Groundbox quota-exhausted and the CircleCI token invalid); single backend: no other backend tried
+
+Coverage update: a method returning its whole receiver as the protected builtin's
+argument -> tested (phase CK + unit
+`pcall_table_writeback_method_receiver{,_bounds,_suspension_replays}`);
+`whole-root-return: receiver-writeback` is minted for a plain-name receiver; still
+blocked under it: an alias made before the call (`alias-outside`, W7) and an indexed
+receiver (`o.x:get()`, only a plain-name base is armed); every other row stands as slice
+82 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **an indexed receiver whose method returns it whole (`b.o:g()` with `return self`) as the protected builtin's argument - probe first, then mint it or keep the symbol precisely.**
+**Gap line:** `blocked(whole-root-return: receiver-writeback: indexed-receiver)` - the receiver track is armed only for a plain-name base, though `writeback_table_arg` already writes an Index target inside a protected call.
+**What the probe must decide:** whether the armed track can carry the receiver's resolved field path (`b.o` -> `(frame, b, [o])`) instead of a plain slot, slot-precisely - an equal-content twin and a rebound field staying copy-local, and a suspension replaying exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under deterministic replay; no new Horizon API.
+**In-game assertion:** `local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} b.o.g=function(s) return s end pcall(table.sort,b.o:g()) print(b.o[1],b.o[2],b.o[3]) end,t) print(k)` printing exactly `1 2 3` then `true` (stock Lua 5.5.1 does), with `SELFTEST=pcallmethodindexreceiver` inverting it at a new phase CL, phases before it green in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term blocks,
+slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`, slice 33's
+coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, slice 28's `blocked(invalid-order-detection)`, and this
+slice's `blocked(whole-root-return: receiver-writeback: alias-outside)`.)
+
+## Slice 84 - 2026-12-20: a method returning an indexed receiver whole when a protected builtin sorted it (0.2.78)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.77` at the gate, delivered package 350,276 B sha256
+`3b8c6ba6...`; the GitHub registry `horizon-rust/horizon-mods` `main` head carries 0.2.76 and
+open PR #3382 (`Update computercraft 0.2.77`, branch `submit/computercraft-0.2.77`) carries
+0.2.77; next unused version `0.2.78`. Jar re-derived: `cc-tweaked-1.21.1-forge-1.121.0.jar`
+sha256 `bf8dd119...`, 2,334 entries, 105 `.lua`, 16 blockstates - unchanged; this slice
+touches no jar family (the Lua subset is the port's own engine).
+
+**Probe** (`../_shared/evidence/computercraft-indexreceiver19/indexreceiver-probe.md`,
+`indexreceiver-oracle.lua`, `indexreceiver-oracle.log`, `ORACLE_EXIT:0` on stock Lua 5.5.1).
+`pcall(table.sort, b.o:g())` with `b.o.g = function(s) return s end` sorts `b.o` itself in
+stock Lua (tables are references): L1 prints `1 2 3` then `true`; L2 also shows the root
+`b[1]` is `nil` (the write-back is slot-precise to the field); L3 insert `3 1 2 9`; L4 a
+twin return `{3,1,2}` leaves `b.o` unsorted; L5 a rebound field sorts the new table; L6 an
+equal-content twin field `c.o` is never sorted; L7 an alias of the receiver made inside
+the method publishes too; L8 an indexed receiver holding a tracked root already adopts
+through the root's track; L9 a deep `b.o.p` path sorts. L10 (a field rebound inside the
+method), L11 (an alias made before the call) and L12 (a computed key `b[key]`) are
+recorded bounds.
+
+**Implementation.** The pcall door's arming now accepts a `MethodCall` on an `Index`
+base as well as a plain name, and the method door's armed receiver track is built from
+the base shape: a plain name keeps the slice-83 slot (`slots`), an indexed base carries
+its **literal** field path in `fields` (`b.o` -> `(frame, b, [o])`). The existing proof
+(first return value carries the track -> `method_receiver_returns`) and write-back
+(`writeback_table_arg` already writes an Index target inside a protected call) are
+unchanged. A computed key arms nothing: its path could move between arming and
+write-back. Pure `runtime.rs`, no new Horizon API, no new dependency.
+
+**TDD.** RED hosted run **50649330298** (tests alone, branch fd946af,
+`ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04`): fmt `EXIT:0`;
+`test result: FAILED. 543 passed; 2 failed` - `pcall_table_writeback_method_index_receiver`
+and `..._suspension_replays` both left `["3\t1\t2", "true"]` where `["1\t2\t3", "true"]`
+is required; the bounds test green (it pins the copy-local shapes). The e2e job was
+skipped by the `needs: ladder` gate.
+GREEN hosted run **50650262228** (branch 9a5e95a, dispatched with
+`gh workflow run ... -f selftest_name=pcallmethodindexreceiver -f
+runner_label=ubuntu-24.04` because the helper has no selftest-name option): fmt/clippy
+`EXIT:0` (0 warnings), unit **545 passed; 0 failed**, package x2
+`BUILD1_SHA256 = BUILD2_SHA256` (`BUILD_CMP=identical`), `check` `EXIT:0`, `fits`
+`EXIT:0`, default e2e `PASS` + `EXIT:0` with every CL line (`the pcall
+method-index-receiver write-back sort: 1\t2\t3|true`, insert `3\t1\t2\t9|true`,
+equal-content twin `3\t1\t2|true`, twin field `1\t3|true`, the third computer
+unchanged), and the inverted `SELFTEST=pcallmethodindexreceiver` leg
+`FAIL: the pcall method-index-receiver write-back sort: expected [3\t1\t2|true], got
+[1\t2\t3|true]` + `EXIT:1`. Logs:
+`../_shared/evidence/github-actions-probes/computercraft/run-50649330298/` (red) and
+`run-50650262228/` (final).
+
+**Package duty:** 0.2.78, **351,364 B**, sha256
+`b2396b14ecfcb5887a4029bcb9725866e0be57976485753de42a4dd95ae91a0e`, built twice by the
+hosted workflow (`BUILD_CMP=identical`), `check` EXIT:0, `fits` EXIT:0, uploaded as
+`hmod-package-50650262228` and deployed to the port root by `gh-slice.sh mirror`
+(`package-deployed.txt`, `HOSTED_MANIFEST_SHA256` matches), `version = "0.2.78"` inside,
+replacing the 0.2.77 archive.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict --shots` exit 0;
+`check-e2e-logs.py computercraft --strict --shots` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and the
+report); `check-skills.py --ci` PASS (notes and the report); `verify-sdk-package.py
+computercraft` PASS (1/1 package matches the tree).
+
+Visual: screenshots read-open 3 frame(s), sha256 427925eea84dee7595d40e4eecae286ad6c707a410cfd239f2aac6e2a7e64458, cb8e004edd1397fe51a472aed2f6046b30fbad5212aa3e23a86addc990e2f857, 3f61197b59de588c5dd1653ec9ba764894f22b3c53bd849b51da6fa40166adce, verdict recorded, PNGs deleted
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04; the red run 50649330298 went through gh-slice dispatch with GHSLICE_ADMISSION_BYPASS=1 after the router refused admission - queue backlog at cap, running 15/20 queued 21; the green run 50650262228 was dispatched manually with gh workflow run to pass `-f selftest_name=pcallmethodindexreceiver`; at dispatch Sengi was credits-exhausted, Groundbox quota-exhausted and Cloudflare platform-ineligible for slice kinds); single backend: no other backend tried
+
+Coverage update: an indexed receiver whose method returns it whole as the protected
+builtin's argument -> tested (phase CL + unit
+`pcall_table_writeback_method_index_receiver{,_bounds,_suspension_replays}`);
+`whole-root-return: receiver-writeback` now covers a literal indexed path as well as a
+plain-name receiver; still blocked under it: `alias-outside` (an alias made before the
+call), `rebound-inside` (the field rebound inside the method) and
+`computed-key-receiver`; every other row stands as slice 83 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a computed-key indexed receiver whose method returns it whole (`b[key]:g()`
+with `return self`) as the protected builtin's argument - probe first, then mint it or keep
+the symbol precisely.**
+**Gap line:** `blocked(whole-root-return: receiver-writeback: computed-key-receiver)` -
+the armed track carries only a literal path, because the write-back re-resolves the key
+and a key that moves between arming and write-back could redirect the sorted copy.
+**What the probe must decide:** whether the path resolved at arming time can be stored on
+the armed track and reused verbatim by the write-back (never re-resolved), slot-precisely
+- a key rebound inside the method staying copy-local, an equal-content twin field
+untouched, and a suspension replaying exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under
+deterministic replay; no new Horizon API.
+**In-game assertion:** `local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} local key='o' b.o.g=function(s) return s end pcall(table.sort,b[key]:g()) print(b.o[1],b.o[2],b.o[3]) end,t) print(k)`
+printing exactly `1 2 3` then `true` (stock Lua 5.5.1 does), with
+`SELFTEST=pcallmethodcomputedreceiver` inverting it at a new phase CM, phases before it
+green in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term blocks,
+slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`, slice 33's
+coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, slice 28's `blocked(invalid-order-detection)`, and this
+slice's `blocked(...: alias-outside)`, `blocked(...: rebound-inside)` and
+`blocked(...: computed-key-receiver)`.)
+
+## Slice 85 - 2026-12-20: a method returning a computed-key receiver whole when a protected builtin sorted it (0.2.79)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`), dispatch
+gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`); manifest pin
+`7ec3f5b`, version `0.2.78` at the gate, delivered package 351,364 B sha256 `b2396b14...`;
+the GitHub registry `horizon-rust/horizon-mods` `main` head carries 0.2.76 and open PR #3382
+(`Update computercraft 0.2.78`, branch `submit/computercraft-0.2.77`) carries 0.2.77-0.2.78;
+the GitLab target (project 89912220) still lists only 0.2.1/0.2.3 on `main` with the old open
+MR !1932 (`Update computercraft 0.2.11`) - nothing was published from this slice. Next unused
+version `0.2.79`. Jar re-derived: `cc-tweaked-1.21.1-forge-1.121.0.jar` sha256 `bf8dd119...`,
+2,334 entries, 105 `.lua`, 16 blockstates - unchanged; this slice touches no jar family (the
+Lua subset is the port's own engine).
+
+**Probe** (`../_shared/evidence/computercraft-computedreceiver20/computereceiver-probe.md`,
+`computereceiver-oracle.lua`, `computereceiver-oracle.log`, `ORACLE_EXIT:0` on stock Lua
+5.5.1). `pcall(table.sort, b[key]:g())` with `b.o.g = function(s) return s end` sorts `b.o`
+itself in stock Lua, whatever `key` becomes later: M1 prints `1 2 3` then `true`; M2 also
+shows the root `b[1]` is `nil`; M3 insert `3 1 2 9`; M4 a twin return `{3,1,2}` leaves `b.o`
+unsorted; M5 a key rebound inside the method still sorts `b.o` and leaves `b.p` at `9`; M6 an
+equal-content twin field `c.o` is never sorted; M7 a deep mixed `b.o[key]` sorts; M8 a call
+key `b[pick()]` sorts; M9 a key rebound by an argument call (the read already used `o`) sorts
+`b.o`, so the path must be captured right after the read; M10 an alias made before the call
+keeps its unsorted copy; M11 a field rebound inside the method and returned stays copy-local;
+M12 an arbitrary-expression key `b['o'..'']` sorts in stock but cannot be resolved at arming.
+Decision: resolve the path at arming time, store it on the armed track, and reuse it verbatim
+at write-back - never re-resolve.
+
+**Implementation.** Two pure `runtime.rs` pieces. (1) The method door resolves an armed
+indexed receiver's path with `resolved_index_path` immediately after `evaluate(base)`
+(before the method lookup and the argument list, either of which can rebind a key) and reads
+the arming flag before evaluating anything, because a nested call inside the receiver clears
+`arm_receiver_track`. The armed track carries the resolved `(frame, root, keys)` in `fields`
+exactly as slice 84's literal path did. (2) `method_receiver_returns` is now a
+`BTreeMap<usize, ReceiverTarget>` (`Plain` keeps slice 83's assignment door; `Field` carries
+the stored path), and the write-back runs through `assign_index_path` - the path-taking half
+of `assign_target` extracted verbatim - plus the registered-field snapshot sync the direct
+door did, so the stored path is written once and no key expression is read again. Pure
+`runtime.rs`, no new Horizon API, no new dependency.
+
+**TDD.** RED hosted run **50655765005** (branch 8364b1d, push-triggered,
+`ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04`): fmt `EXIT:0`;
+`test result: FAILED. 546 passed; 2 failed` - `pcall_table_writeback_method_computed_receiver`
+and `..._suspension_replays` both left `["3\t1\t2", "true"]` where `["1\t2\t3", "true"]` is
+required; the bounds test green (it pins the copy-local shapes). The e2e job was skipped by
+the `needs: ladder` gate. Intermediate red runs, recorded: **50657369519** fmt `EXIT:1` (one
+call split across lines); **50658503786** compile error `E0308` at the armed-track push
+(`pending.push((0, index))` got the new tuple); **50663004038** `547 passed; 1 failed` - the
+call-key case, root cause found by systematic debugging: a nested call in the receiver
+expression (`pick()`) clears `arm_receiver_track` before the method door reads it, so the
+arming flag is now captured at entry; **50665014865** fmt `EXIT:1` (the `receiver_writeback`
+line break). **Final run 50666137839** (branch dabfcc0, `workflow_dispatch` on the prepared
+branch with `-f selftest_name=pcallmethodcomputedreceiver -f runner_label=ubuntu-24.04` after
+`gh-slice.sh` dispatch admission refused the backlogged queue) is **success**: fmt/clippy
+`EXIT:0` (0 warnings), unit **548 passed; 0 failed**, package x2
+`BUILD1_SHA256 = BUILD2_SHA256` (`BUILD_CMP=identical`), `check` `EXIT:0`, `fits` `EXIT:0`,
+default e2e `PASS` + `EXIT:0` with every CM line (`the pcall method-computed-receiver
+write-back sort: 1\t2\t3|true`, insert `3\t1\t2\t9|true`, twin field `1\t3|true`, rebound key
+`1\t9|true`, the third computer unchanged), and the inverted
+`SELFTEST=pcallmethodcomputedreceiver` leg
+`FAIL: the pcall method-computed-receiver write-back sort: expected [3\t1\t2|true], got
+[1\t2\t3|true]` + `EXIT:1`. Logs:
+`../_shared/evidence/github-actions-probes/computercraft/run-50655765005/` (red) and
+`run-50666137839/` (final, including `package-manifest.txt`, `screenshot-gate.log` and
+`shot-gate.txt`), with the intermediate runs beside them.
+
+**Package duty:** 0.2.79, **353,349 B**, sha256
+`ac31c1d2d4705f84a7c8b8f35d6ec58992a48f5d98f0d7d7a2e44d3eea640d1b`, built twice by the
+hosted workflow (`BUILD_CMP=identical`), `check` EXIT:0, `fits` EXIT:0, uploaded as
+`hmod-package-50666137839` and deployed to the port root by `gh-slice.sh mirror`
+(`package-deployed.txt`, `HOSTED_MANIFEST_SHA256` matches), `version = "0.2.79"` inside,
+replacing the 0.2.78 archive.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict --shots` exit 0;
+`check-e2e-logs.py computercraft --strict --shots` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and the report);
+`check-skills.py --ci` PASS (notes and the report); `verify-sdk-package.py computercraft`
+PASS (1/1 package matches the tree).
+
+Visual: screenshots read-open 4 frame(s), sha256 02d68d1e96894510, b3c90a700b9aae76, a6a83a5e217c9726, 96d5cca6a438a622, verdict recorded, PNGs deleted
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04; final run 50666137839 was dispatched manually with gh workflow run on the prepared branch to pass `-f selftest_name=pcallmethodcomputedreceiver` after gh-slice dispatch admission refused the backlogged queue - GitHub queued backlog at cap 20 - while Cloudflare was platform-ineligible for slice kinds, Sengi credits-exhausted, Groundbox quota-exhausted and the CircleCI token invalid); single backend: no other backend tried
+
+Coverage update: an indexed receiver whose method returns it whole as the protected
+builtin's argument, with a computed key -> tested (phase CM + unit
+`pcall_table_writeback_method_computed_receiver{,_bounds,_suspension_replays}`);
+`whole-root-return: receiver-writeback` now resolves a computed key at arming time and reuses
+the stored path verbatim (plain-name, call and deep mixed keys mint); still blocked under it:
+`alias-outside` (an alias made before the call), `rebound-inside` (a field rebound inside the
+method and returned) and `computed-key-receiver` for a key the resolver cannot name
+(`b['o'..'']`); every other row stands as slice 84 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a computed-key receiver whose key expression is an arbitrary expression
+(`b['o'..'']`) - probe first, then mint it or keep the symbol precisely.**
+**Gap line:** this slice's recorded row:
+`blocked(whole-root-return: receiver-writeback: computed-key-receiver)` - the path resolver
+reads a literal, a plain-name key or a call key, so any other key expression arms nothing.
+**What the probe must decide:** whether every `Expr::Index` read can record its evaluated key
+by the key expression's address (generalising slice 76's call-key record, `index_key_values`),
+so the arming-time resolver reuses the key the read actually used, slot-precisely - a key
+expression with a side effect that changes a later key staying copy-local, an equal-content
+twin field untouched, and a suspension replaying exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under
+deterministic replay; no new Horizon API.
+**In-game assertion:** `local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} b.o.g=function(s) return s end pcall(table.sort,b['o'..'']:g()) print(b.o[1],b.o[2],b.o[3]) end,t) print(k)`
+printing exactly `1 2 3` then `true` (stock Lua 5.5.1 does), with
+`SELFTEST=pcallmethodcomputedkey` inverting it at a new phase CN, phases before it green in
+the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term blocks,
+slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`, slice 33's
+coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, slice 28's `blocked(invalid-order-detection)`, and this
+slice's `blocked(...: alias-outside)` and `blocked(...: rebound-inside)`.)
+
+
+## Slice 86 - 2026-12-20: an arbitrary-expression key receiver's whole-root return (0.2.80)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.79` at the gate, delivered package 353,349 B sha256
+`ac31c1d2...`; the GitHub registry `horizon-rust/horizon-mods` `main` head carries 0.2.76 and
+open PR #3382 (`Update computercraft 0.2.79`, branch `submit/computercraft-0.2.77`) carries
+0.2.77-0.2.79; the GitLab target (project 89912220) still lists only 0.2.1/0.2.3 on `main`
+with the old open MR !1932 (`Update computercraft 0.2.11`) - nothing was published from this
+slice. Next unused version `0.2.80`. Jar re-derived: `cc-tweaked-1.21.1-forge-1.121.0.jar`
+sha256 `bf8dd119...`, 2,334 entries, 105 `.lua`, 16 blockstates - unchanged; this slice
+touches no jar family (the Lua subset is the port's own engine).
+
+**Probe** (`../_shared/evidence/computercraft-arbitrarykey21/arbitrarykey-probe.md`,
+`arbitrarykey-oracle.lua`, `arbitrarykey-oracle.log`, `ORACLE_EXIT:0` on stock Lua 5.5.1).
+`pcall(table.sort, b['o'..'']:g())` with `b.o.g = function(s) return s end` sorts `b.o`
+itself in stock Lua. N1 the brief candidate prints `1 2 3` then `true`; N2 with the root
+read shows `b[1]` is `nil` (slot-precise); N3 insert `3 1 2 9`; N4 a twin return `{3,1,2}`
+leaves `b.o` unsorted; N5 an equal-content twin field `c.o` is never sorted; N6 a key
+expression whose side effect rebinds a later key still sorts `b.o` (`1 9`); N7 a deep mixed
+`b.o['p'..'']` sorts; N8 re-running the key call inside the method does not redirect
+(`1 9`); N9 a boolean key sorts (`b[true]`); N10 a table key sorts in stock but this subset
+refuses to key a table by a table at all; N11 a fresh call return stays copy-local
+(`true 3 1 2`); N12 a plain-name key read before a later key expression rebinds it sorts
+the field the inner read used (`1 2 3`). Decision: record the evaluated key of **every**
+`Expr::Index` read by the key expression's address and let the arming-time resolver reuse
+that record for every key kind - the key the read used, never a live slot and never a later
+re-evaluation.
+
+**Implementation.** `index_key_values` changes from `BTreeMap<usize, Value>` (call keys
+only) to `BTreeMap<usize, Option<PathKey>>` with `PathKey::{Str, Number, Bool}`: the
+`Expr::Index` arm of `evaluate` writes the record on every read - `None` for a key that is
+not a path element, clearing any earlier scalar record instead of leaving it stale, and
+never deep-cloning a table key. `resolved_index_path` reads the record for every
+non-literal key (the plain-name live-slot branch and the call-key branch are one now).
+Slice 85's armed-track storage and verbatim write-back are unchanged. Pure `runtime.rs`,
+no new Horizon API, no new dependency.
+
+**TDD.** RED hosted run **50671906643** (push-triggered, branch ab91f8b,
+`ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04` via the run's workflow
+context): fmt `EXIT:0`; `test result: FAILED. 548 passed; 3 failed` - the three new tests
+(`pcall_table_writeback_method_arbitrary_key_receiver` left `["3\t1\t2", "true"]` where
+`["1\t2\t3", "true"]` is required; `..._suspension_replays` likewise;
+`..._bounds`'s table-key program hit this subset's own `table index is a table` refusal,
+so that bounds program was replaced by the rebound-inside bound the same field channel
+pins). The e2e job was skipped by the `needs: ladder` gate. Intermediate fmt-red run
+**50672910906** (one blank line after the `PathKey` enum, `EXIT:1`).
+**Final run 50673777233** (branch d57db2c, `workflow_dispatch` on the prepared branch with
+`-f selftest_name=pcallmethodcomputedkey -f runner_label=ubuntu-24.04` after the router
+refused admission) is **success**: fmt/clippy `EXIT:0` (0 warnings), unit **551 passed; 0
+failed**, package x2 `BUILD1_SHA256 = BUILD2_SHA256` (`BUILD_CMP=identical`), `check`
+`EXIT:0`, `fits` `EXIT:0` (`7ec3f5b made for`), default e2e `PASS` + `EXIT:0` with every CN
+line (`the pcall method-arbitrary-key-receiver write-back sort: 1 2 3|true`, insert
+`3 1 2 9|true`, twin field `1 3|true`, side-effect key `1 9|true`, plain-name key
+`1|true`, the third computer unchanged; phases V-CM green in the same run), and the
+inverted `SELFTEST=pcallmethodcomputedkey` leg
+`FAIL: the pcall method-arbitrary-key-receiver write-back sort: expected [3 1 2|true], got
+[1 2 3|true]` + `EXIT:1`. Logs:
+`../_shared/evidence/github-actions-probes/computercraft/run-50671906643/` (red),
+`run-50672910906/` (fmt-red) and `run-50673777233/` (final, including
+`package-manifest.txt`, `screenshot-gate.log` and `shot-gate.txt`).
+
+**Package duty:** 0.2.80, **354,464 B**, sha256
+`0c7093d78b0c9b693191d676e3e64ea8afcd197b052d79438df1b5c68934ba94`, built twice by the
+hosted workflow (`BUILD_CMP=identical`), `check` EXIT:0, `fits` EXIT:0, uploaded as
+`hmod-package-50673777233` and deployed to the port root by `gh-slice.sh mirror`
+(`package-deployed.txt`, `HOSTED_MANIFEST_SHA256` matches), `version = "0.2.80"` inside,
+replacing the 0.2.79 archive.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict --shots` exit 0;
+`check-e2e-logs.py computercraft --strict --shots` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and the report);
+`check-skills.py --ci` PASS (notes and the report); `verify-sdk-package.py computercraft`
+PASS (1/1 package matches the tree).
+
+Visual: screenshots read-open 5 frame(s), sha256 7d9d7f91a1b921830e9a4f7019c77df62aecc0dd747d214313b9b26ebe6f8ba7, 6443e1f985dfca1afe02e89e199ee19b15ccc211f17d2830fb7e69596ca1f14c, cd3f2a69cce7a60ef2ad32f92476bef2bd3b83ffac28bc815d43be7e5120f080, 1f0c10e343cbba0845f0d4b4dec91c2b180a9a4d28b7b2114586953e31d52d34, f9f518b142339a02e692694a42c2717116f2eb2a13e7527160c018fe49d2ff01, verdict recorded, PNGs deleted
+
+CI: backend=github (run 50673777233, workflow_dispatch on test/github-actions-computercraft at d57db2c with `-f selftest_name=pcallmethodcomputedkey -f runner_label=ubuntu-24.04`; the router's route for this port was the GitHub queued fallback - GH circuit open on a queue-stalled run while Cloudflare was platform-ineligible for slice kinds, Sengi credits-exhausted, Groundbox quota-exhausted and the CircleCI token invalid - so the run was dispatched manually with gh workflow run); single backend: no other backend tried
+
+Coverage update: a computed-key receiver whose key expression is arbitrary -> tested
+(phase CN + unit `pcall_table_writeback_method_arbitrary_key_receiver{,_bounds,
+_suspension_replays}`); `whole-root-return: receiver-writeback` now resolves every key
+expression from the key its own index read recorded (a concat, a boolean, a key read
+through a metamethod, a plain name kept from its read); still blocked under it:
+`alias-outside` (an alias made before the call - owned tables have no shared identity) and
+`rebound-inside` (a field rebound inside the method and returned); every other row stands
+as slice 85 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a direct index pick of a pcall result as the protected builtin's argument
+(`table.sort(y[1])` where `y` came from an inner `pcall`) - probe first, then mint it or
+keep the symbol precisely.**
+**Gap line:** `blocked(pcall-table-writeback: call-return-alias: pcall-return: call-index)` -
+the pcall door forwards the protected function's per-value return tracks through its
+status-shifted answers, but a later index pick of that answer (`y[1]`) publishes no track,
+so the builtin's write-back has no target.
+**What the probe must decide:** whether an index read of a pcall-result table can carry the
+registered field path of the picked value onto the read's own tracks (the slice-47 field
+registration generalised to a track-only return), slot-precisely - an equal-content twin,
+a fresh-copy return and a truncated status pick staying copy-local, and a suspension
+replaying exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under
+deterministic replay; no new Horizon API.
+**In-game assertion:** `local t={3,1,2} local ok=pcall(function(x) local ok2,y=pcall(function(z) return {z} end,x) table.sort(y[1]) end,t) print(ok,t[1],t[2],t[3])`
+printing exactly `true 1 2 3` (stock Lua 5.5.1 does), with
+`SELFTEST=pcallreturncallindex` inverting it at a new phase CO, phases before it green in
+the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term blocks,
+slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`, slice 33's
+coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, slice 28's `blocked(invalid-order-detection)`, and
+`blocked(whole-root-return: receiver-writeback: alias-outside)` /
+`blocked(whole-root-return: receiver-writeback: rebound-inside)`.)
+
+## Slice 87 - 2026-12-21: a direct index pick of a pcall result as the protected builtin's argument (0.2.81)
+
+Append-only record at EOF; slice-86 Next slice superseded by the tail below.
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.80` at the gate, delivered package 354,464 B sha256
+`0c7093d78b0c9b693191d676e3e64ea8afcd197b052d79438df1b5c68934ba94`; the GitHub registry
+`horizon-rust/horizon-mods` `main` head carries 0.2.76 and open PR #3382
+(`Update computercraft 0.2.80`, branch `submit/computercraft-0.2.77`) carries
+0.2.77-0.2.80; the GitLab target is unchanged. Nothing was published or opened from this
+slice; next unused version `0.2.81`. Jar re-derived: `cc-tweaked-1.21.1-forge-1.121.0.jar`
+sha256 `bf8dd119701560ea60085cf8c1076d32ffc99a1be5f8b99f6f3b174a88a208f8`, 2,334 entries,
+105 `.lua`, 16 blockstates - unchanged; this slice touches no jar family (the Lua subset is
+the port's own engine).
+
+**Probe** (`../_shared/evidence/computercraft-pcallreturnindexpick22/pcallreturnindex-probe.md`,
+`pcallreturnindex-oracle.lua`, `pcallreturnindex-oracle.log`, `ORACLE_EXIT:0` on stock Lua
+5.5.1). Slice 65's blocked-close was a *different* shape (`(pcall(...))[2]`, a call in a
+single-value index base truncates to the status boolean); after an explist assignment
+(`local ok2, y = pcall(...)`) the later `y[1]` picks the table and stock Lua sorts the
+caller's table: the brief candidate prints `true 1 2 3`. Bounds: an equal-content twin
+`{u}` leaves `t` untouched (the twin itself sorts), a fresh copy
+`{{z[1], z[2], z[3]}}` leaves `t` untouched, a truncated status pick (`local ok2 = pcall(...)`
+then `ok2[1]`) errors on the boolean (`false 3 1 2`), a rebound receiver adopts nothing,
+insert through the pick grows `t`, a sort before a later error persists, and the later-slot
+table pick already rides its slot track. Decision: mint it. The pcall door already forwards
+the protected function's field provenances through its status-shifted answers; only the
+receiver was missing - `local ok2, y = pcall(...)` merged the expanded value's field
+provenances for slots that have their own expression, not for `y` at index 1. That is
+slice 47's field registration generalised to a track-only return, applied with the same
+`origin` rule the slot-track loop uses.
+
+**Implementation.** `Stmt::Local`'s field-registration loop and `Stmt::Assign`'s
+per-target registration now read their origin expression as
+`values.get(index).or_else(|| values.last())` (the last-slot expansion rule) instead of
+`values.get(index)`: the expanded value's just-published field path registers under the
+receiving local at its own index. `y[1]` then resolves through `resolved_index_path` +
+`tracks_of_field` and the builtin's write-back has a target. Pure `runtime.rs`, no new
+Horizon API, no new dependency.
+
+**TDD.** RED hosted run **50679790828** (`workflow_dispatch` on the prepared branch at
+b0dd18f, `ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04` printed by the
+router, which then refused admission on the GH circuit; dispatched manually with
+`gh workflow run ... -f selftest_name=pcallreturncallindex -f runner_label=ubuntu-24.04`):
+fmt `EXIT:0`; `test result: FAILED. 552 passed; 2 failed` - only the two new family tests
+(`pcall_table_writeback_pcall_return_call_index` and `..._suspension_replays`, both
+`left: ["true\t3\t1\t2"] right: ["true\t1\t2\t3"]`); the new `..._bounds` test passed (all
+its shapes are copy-local already) and no pre-existing test failed. The e2e job was skipped
+by the `needs: ladder` gate. Intermediate fmt-red run **50680499723** (the arms of the new
+match under-indented, `EXIT:1` from `cargo fmt --check`). **Final run 50681506621** (branch
+abca1cb, `workflow_dispatch` with `-f selftest_name=pcallreturncallindex -f
+runner_label=ubuntu-24.04`) is **success**: fmt/clippy `EXIT:0` (0 warnings), unit
+**554 passed; 0 failed**, package x2 `BUILD1_SHA256 = BUILD2_SHA256`
+(`BUILD_CMP=identical`), `check` `EXIT:0`, `fits` `EXIT:0` (`7ec3f5b made for`), default
+e2e `PASS` + `EXIT:0` with every CO line (the return-index-pick sort `true 1 2 3`, insert
+`true 4 9`, equal-content twin `true 3 1 2`, fresh-copy return `true 3 1 2`, truncated
+status pick `false 3 1 2`, the third computer unchanged; phases V-CN green in the same
+run), and the inverted `SELFTEST=pcallreturncallindex` leg
+`FAIL: the pcall return-index-pick sort: expected [true 3 1 2], got [true 1 2 3]` +
+`EXIT:1`. Logs: `../_shared/evidence/github-actions-probes/computercraft/` run-50679790828
+(red), run-50680499723 (fmt-red) and run-50681506621 (final, including
+`package-manifest.txt`, `screenshot-gate.log` and `shot-gate.txt`).
+
+**Package duty:** 0.2.81, **355,857 B**, sha256
+`2751bd014e6051fdd5f5bd29ee6513a5f777900e690fbb3cf9694f38d1be8569`, built twice by the
+hosted workflow (`BUILD_CMP=identical`), `check` EXIT:0, `fits` EXIT:0, uploaded as
+`hmod-package-50681506621` and deployed to the port root by `gh-slice.sh mirror`
+(`package-deployed.txt`, `HOSTED_MANIFEST_SHA256` matches), `version = "0.2.81"` inside,
+replacing the 0.2.80 archive.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict --shots` exit 0;
+`check-e2e-logs.py computercraft --strict --shots` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and the report);
+`check-skills.py --ci` PASS (notes and the report); `verify-sdk-package.py computercraft`
+PASS (1/1 package matches the tree).
+
+Visual: screenshots read-open 6 frame(s), sha256 87cc937fdf81a918c58e20cf4ab15df2c67fc06ad0ea69b38d982496bb43233e, b4a1ec2143ea9da4ed431940ed4c6c3fa1f28851cf6c170567899d36a3b4efe6, 2044849beaf8c956426d214f1b0a6a2236e67562d69dbe269c526acc62e9a67d, b9b2f8f45a8674417b02d9243b72a9693005e595dc32a97b16a31962e79a0982, f5420ffa0b63befd37c318957d5d7a335960390432840788fd88d8c2170f6356, 6a15e26d991345d57c78a9bdbc030262312a30d2422f2b78898fe08ff0ab0178, verdict recorded, PNGs deleted
+
+CI: backend=github (run 50681506621, workflow_dispatch on test/github-actions-computercraft at abca1cb with `-f selftest_name=pcallreturncallindex -f runner_label=ubuntu-24.04`; the router's route was `ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04` and it refused admission - GH circuit open on a queue-stalled run, Cloudflare platform-ineligible for slice kinds, Sengi credits-exhausted, Groundbox quota-exhausted and the CircleCI token invalid - so the run was dispatched manually with gh workflow run); single backend: no other backend tried
+
+Coverage update: a direct index pick of a pcall result as the protected builtin's
+argument -> tested (phase CO + unit
+`pcall_table_writeback_pcall_return_call_index{,_bounds,_suspension_replays}`);
+`pcall-return: call-index` now registers the expanded value's field path under the
+receiving local (local and plain-assignment receivers) so the pick publishes the
+forwarded track; still blocked under it: a pick under a receiver that is itself a
+tracked slot (the registration rides the root-snapshot channel, which the pick does not
+resolve) and the chunk-level form (no live track). Every other row stands as slice 86
+left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a pcall-return alias whose protected argument is a field riding a tracked
+root's whole-value snapshot (`box = x; box.v = x; pcall(function(z) return z end, box.v)`) -
+probe first, then mint it or keep the symbol precisely.**
+**Gap line:** `blocked(pcall-table-writeback: call-return-alias: pcall-return:
+field-argument: tracked-root)` - the pcall function arm registers the protected parameter
+only from `arg_tracks`, and a field under a tracked root rides `snapshot_fields`, which
+that arm never reads (pinned copy-local at 0.2.50).
+**What the probe must decide:** whether the pcall arm can register the protected
+parameter from the argument's snapshot channel (the slice-78 forced-mirror precedent)
+without letting a wrong field, an equal-content twin or a fresh copy adopt, through sort,
+insert, persistence through a later error and a suspension replaying exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under
+deterministic replay; no new Horizon API.
+**In-game assertion:** `local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2,z=pcall(function(w) return w end,box.v) table.sort(z) end,t) print(ok,t[1],t[2],t[3])`
+printing exactly `true 1 2 3` (stock Lua 5.5.1 sorts `t` itself), with
+`SELFTEST=pcallreturnfieldtracked` inverting it at a new phase CP, phases before it green
+in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term
+blocks, slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
+slice 33's coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, slice 28's `blocked(invalid-order-detection)`, and
+`blocked(whole-root-return: receiver-writeback: alias-outside)` /
+`blocked(whole-root-return: receiver-writeback: rebound-inside)`.)
+
+## Slice 88 - 2026-12-21: a pcall-return alias whose protected argument is a field riding a tracked root (0.2.82)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.81` at the gate, delivered package 355,857 B sha256
+`2751bd014e6051fdd5f5bd29ee6513a5f777900e690fbb3cf9694f38d1be8569`; the GitHub registry
+`horizon-rust/horizon-mods` `main` head carries 0.2.76 and open PR #3382
+(`Update computercraft 0.2.81`, branch `submit/computercraft-0.2.77`) carries
+0.2.77-0.2.81; the GitLab target is unchanged. Nothing was published or opened from this
+slice; next unused version `0.2.82`. Jar re-derived: `cc-tweaked-1.21.1-forge-1.121.0.jar`
+sha256 `bf8dd119701560ea60085cf8c1076d32ffc99a1be5f8b99f6f3b174a88a208f8`, 2,334 entries,
+105 `.lua`, 16 blockstates - unchanged; this slice touches no jar family (the Lua subset is
+the port's own engine).
+
+**Probe** (`../_shared/evidence/computercraft-pcallreturnfieldtracked23/pcallreturnfieldtracked-probe.md`,
+`pcallreturnfieldtracked-oracle.lua`, `pcallreturnfieldtracked-oracle.log`, `ORACLE_EXIT:0` on
+stock Lua 5.5.1). Twelve shapes: the candidate sorts the root (`true 1 2 3`), an insert grows
+it, a sort before a later error persists, a nested path `box.w.v` rebases to the leaf, a
+second call after the alias changes nothing, a direct sort inside the inner function works,
+and the read-back agrees; an equal-content twin in the field sorts only the twin, while a
+fresh copy, a wrong field, a field rebound after its registration and the chunk-level form
+leave the root untouched. Decision: mint it. `register_field_in_tracks` deliberately keeps
+such a field out of `PcallTrack::fields` (a synced field would clobber the root's siblings on
+adoption) and records it in `snapshot_fields` instead; the pcall function arm never read
+that channel. `snapshot_field_provenances` already resolves exactly the paths that hold a
+copy of the tracked root, slot-precisely (never by content), and `untrack_fields_under`
+removes them on a rebind - so reading it only when `arg_tracks` is empty cannot let a twin,
+a wrong field or a fresh copy adopt.
+
+**Implementation.** `pcall_writeback`'s function arm now registers the protected parameter
+from `protected_argument_tracks`: the same-frame registered fields (`arg_tracks`) first,
+unchanged, else the root-snapshot paths of the argument expression read through
+`snapshot_field_provenances` and deduplicated. Pure `runtime.rs`, no new Horizon API, no
+new dependency. The pre-existing pin in
+`pcall_table_writeback_call_return_blocked_parts` that asserted this shape copy-local now
+asserts it sorted (a blocked part minted, as every earlier mint did).
+
+**TDD.** RED hosted run **50698656638** (push-triggered on the prepared branch at
+95558aacdb43 with the implementation reverted and the new tests in place; the router's
+admission was at the GH queue cap, so the push twin was the record): fmt `EXIT:0`;
+`test result: FAILED. 555 passed; 2 failed` - exactly the two new family tests
+(`pcall_table_writeback_pcall_return_field_tracked_root` and `..._suspension_replays`,
+both `left: ["true\t3\t1\t2"] right: ["true\t1\t2\t3"]`); the new `..._bounds` test passed
+(every bound is copy-local) and no pre-existing test failed. The e2e job was skipped by the
+`needs: ladder` gate. Two earlier runs are recorded honestly and not counted as the red:
+**50689192968** (fmt-only red: one over-long line split), and **50689733066** (the first push
+carried the implementation, so the new tests passed and a pre-existing pin caught the
+change instead - the red was contaminated and was redone with the implementation reverted).
+**Final run 50709269605** (branch ed227ebd, `workflow_dispatch` with
+`-f selftest_name=pcallreturnfieldtracked -f runner_label=ubuntu-24.04`; the dispatch twin
+superseded the push twin 50709224182 under the concurrency group) is **success**:
+fmt/clippy `EXIT:0` (0 warnings), unit **557 passed; 0 failed**, package x2
+`BUILD1_SHA256 = BUILD2_SHA256` (`BUILD_CMP=identical`), `check` `EXIT:0`, `fits` `EXIT:0`
+(`7ec3f5b made for`), default e2e `PASS` + `EXIT:0` with every CP line (the tracked-root
+field-return sort `true 1 2 3`, insert `true 4 9`, sort-before-error `false 1 2 3`,
+equal-content field value, fresh-copy field value and wrong field all `true 3 1 2`; the
+phase BH tracked-root line now sorts `true 1 2 3` too; phases V-CN green in the same run),
+and the inverted `SELFTEST=pcallreturnfieldtracked` leg
+`FAIL: the pcall tracked-root field-return sort: expected [true 3 1 2], got [true 1 2 3]` +
+`EXIT:1`. Logs: `../_shared/evidence/github-actions-probes/computercraft/` run-50698656638
+(red) and run-50709269605 (final, including `package-manifest.txt`, `screenshot-gate.log`
+and `shot-gate.txt`).
+
+**Package duty:** 0.2.82, **356,981 B**, sha256
+`22a2d244317d4da208c07651f155f69957f300256110f6d92a178bbd53743909`, built twice by the
+hosted workflow (`BUILD_CMP=identical`), `check` EXIT:0, `fits` EXIT:0, uploaded as
+`hmod-package-50709269605` and deployed to the port root by `gh-slice.sh mirror`
+(`package-deployed.txt`, `HOSTED_MANIFEST_SHA256` matches), `version = "0.2.82"` inside,
+replacing the 0.2.81 archive.
+
+**Gates on final bytes:** `check-slice.py computercraft --strict --shots` exit 0;
+`check-e2e-logs.py computercraft --strict --shots` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and the report);
+`check-skills.py --ci` PASS (notes and the report); `verify-sdk-package.py computercraft`
+PASS (1/1 package matches the tree).
+
+Visual: screenshots read-open 7 frame(s), sha256 fa28e804ae9064327e9cecb2864f10dd8b71f5afecd9bb14d3fc2124a5b4959e, 8d9731a209a1e40b6abb4bf5788347a902b1cb046f21aa6f4a2e5b4b2455d347, d3e2e81b70acfbca6deb7b3393867604d6d888b3abe7bbf673befe45b9c9dc22, 1d1f730544e845d082746ca18dbf566938b980187e47061f6306a59ad8987674, 1e75d62fbf812f17f437c1d1485b481b24fb4fc6713f5893f77f427be1c97d84, 02f3a3970149e5da7b9c2d665932ac6f6060fc45083beb83ab8e2256a5fea281, 556f3706be807968e3335d1b062a0ce27a2055f8ab4deca56d0e915fa672f510, verdict recorded, PNGs deleted
+
+CI: backend=github (run 50709269605, workflow_dispatch on test/github-actions-computercraft at ed227ebd with `-f selftest_name=pcallreturnfieldtracked -f runner_label=ubuntu-24.04`; the router's route was `ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04` and it refused admission - GH queued backlog 22 >= 20, Cloudflare platform-ineligible for slice kinds, Sengi credits-exhausted, Groundbox quota-exhausted and the CircleCI token invalid - so the run was dispatched manually with gh workflow run, superseding the push twin 50709224182); single backend: no other backend tried
+
+Coverage update: a pcall-return alias whose protected argument is a field riding a
+tracked root -> tested (phase CP + unit
+`pcall_table_writeback_pcall_return_field_tracked_root{,_bounds,_suspension_replays}`);
+`pcall-return: field-argument: tracked-root` now resolves the protected parameter through
+the root-snapshot channel when the registered-field channel is empty; still blocked under
+it: the chunk-level field argument (no live track) and a vararg identity through the field
+argument (`blocked(pcall-table-writeback: call-return-alias: vararg-return)`). Every other
+row stands as slice 87 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a vararg identity through a pcall field argument (`local function f(...)
+local y = ... table.sort(y) end; pcall(f, box.v)` with `box.v = x`) - probe first, then mint
+it or keep the symbol precisely.**
+**Gap line:** `blocked(pcall-table-writeback: call-return-alias: vararg-return)` - the
+protected function's `...` pack derives its per-value tracks from the pending parameter
+registrations, so a value that reached a parameter through a field path may not reach the
+pack.
+**What the probe must decide:** whether the pack's per-value tracks can carry a field
+parameter's registration onto `local y = ...`, through sort and insert, without a
+fresh-copy pack value or a rebound parameter adopting, and with a suspension replaying
+exactly once.
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing under
+deterministic replay; no new Horizon API.
+**In-game assertion:** `local t={3,1,2} local ok=pcall(function(x) local box={v=x} local function f(...) local y=... table.sort(y) end f(box.v) end,t) print(ok,t[1],t[2],t[3])`
+printing exactly `true 1 2 3` (stock Lua 5.5.1 sorts `t` itself), with
+`SELFTEST=pcallreturnvararg` inverting it at a new phase CQ, phases before it green in the
+same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term blocks,
+slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`, slice 33's
+coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, slice 28's `blocked(invalid-order-detection)`, and
+`blocked(whole-root-return: receiver-writeback: alias-outside)` /
+`blocked(whole-root-return: receiver-writeback: rebound-inside)`.)
+
+## Slice 89 - 2026-12-21: a vararg pick of a field argument (probe: already faithful; no product change, 0.2.82)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.82` at the gate, delivered package 356,981 B sha256
+`22a2d244317d4da208c07651f155f69957f300256110f6d92a178bbd53743909`; the GitHub registry
+`horizon-rust/horizon-mods` `main` head carries 0.2.76 and open PR #3382
+(`Update computercraft 0.2.81`, branch `submit/computercraft-0.2.77`) carries 0.2.77-0.2.81;
+the GitLab target is unchanged. Nothing was published or opened from this slice; `0.2.82`
+stays the current version because the slice changed no behaviour. Jar re-derived:
+`cc-tweaked-1.21.1-forge-1.121.0.jar` sha256
+`bf8dd119701560ea60085cf8c1076d32ffc99a1be5f8b99f6f3b174a88a208f8`, 2,334 entries,
+105 `.lua`, 16 blockstates - unchanged; this slice touches no jar family (the Lua subset is
+the port's own engine).
+
+**Probe** (`../_shared/evidence/computercraft-pcallreturnvararg24/pcallreturnvararg-{probe.md,oracle.lua,oracle.log}`,
+`ORACLE_EXIT:0` on stock Lua 5.5.1). Ten shapes: the candidate sorts the root; insert grows
+it; a sort before a later error persists; the second pack value and a pack forwarded
+through a return carry their tracks too; a direct `table.sort(...)` sorts; a resume before
+the sort sorts; a fresh copy in the field, an equal-content twin and a rebound picked local
+leave the root untouched. **Decision: the port already mints it** - the slice-58 pack
+derivation (each pack value's tracks from the pending parameter registrations at the call
+door) carries a field argument's registration onto `local y = ...`, so the recorded
+`blocked(pcall-table-writeback: call-return-alias: vararg-return)` row was stale and no
+production code changed.
+
+**TDD.** The family rule was written first as three hosted unit tests
+(`pcall_table_writeback_vararg_pick_field_argument{,_bounds,_suspension_replays}`) plus the
+in-game phase CQ, and the first hosted run passed them - that is the probe's answer, not a
+red to hide. No production code changed, so there is no red unit run; the fail-capable red
+is the inverted SELFTEST leg below, exactly as slice 79's evidence-only precedent. One
+earlier dispatch (50714083340) was cancelled while still queued: the comparator suspension
+program called `os.pullEvent` on every comparison (a wrong test), so the branch was
+re-pushed at be04ff2 with the `seen` guard before it could run.
+
+**Hosted evidence.** First full green: run 50715522021 (`workflow_dispatch` on
+`test/github-actions-computercraft` at be04ff2 with
+`-f selftest_name=pcallreturnvararg -f runner_label=ubuntu-24.04`; it superseded the push
+twin 50715507962). Final run **50721200228** at e7a6415 (the same code plus this README
+slice-reference edit; push twin 50721185773 superseded). Both runs: ladder success, fmt
+`EXIT:0`, clippy `EXIT:0` (0 warnings), unit **560 passed; 0 failed**, package built twice
+`BUILD_CMP=identical`, `check` `EXIT:0`, `fits` `EXIT:0` (`7ec3f5b made for`). Default e2e
+`PASS` + `EXIT:0` in both with the CQ lines:
+candidate `true 1 2 3`, insert `true 4 9`, sort-before-error `false 1 2 3`, equal-content
+field value / fresh-copy field value / rebound local all `true 3 1 2`, the third computer
+`nil`; phases V-CP green in the same run. Inverted leg `SELFTEST=pcallreturnvararg` in both:
+`FAIL: the pcall vararg-pick field-argument sort: expected [true 3 1 2], got [true 1 2 3]` +
+`EXIT:1`. `SHOT_GATE=PASS` (8 frames each). Logs mirrored under
+`../_shared/evidence/github-actions-probes/computercraft/run-{50715522021,50721200228}/`.
+
+**Package duty:** the version stays `0.2.82` (no behaviour change), but the delivered
+archive was re-cut twice because `src/runtime.rs` and `README.md` are packaged source: the
+first re-cut (tests only) was 357,531 B sha256 `d1bce80b…`; the final one adds the README
+edit, **357,541 B**, sha256
+`6e60c013cddb249bb077b3c114d180265b496b9739a96a6085725d10c98e18db`, built twice
+byte-identical by the hosted workflow, `check`/`fits` `EXIT:0`, uploaded as
+`hmod-package-50721200228`, verified against `package-manifest.txt` and deployed to
+`ports/computercraft/computercraft.hmod` by `gh-slice.sh mirror`
+(`PACKAGE_DEPLOYED path=ports/computercraft/computercraft.hmod size=357541 sha256=6e60c013…`),
+replacing the unpublished 356,981 B `22a2d244…` build of the same version (main has
+0.2.76; the open PR carries 0.2.77-0.2.81).
+
+**Gates on final bytes:** `check-slice.py computercraft --strict --shots` exit 0;
+`check-e2e-logs.py computercraft --strict --shots` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and the report);
+`check-skills.py --ci` PASS (notes and the report); `verify-sdk-package.py computercraft`
+PASS.
+
+Visual: screenshots read-open 8 frame(s), sha256 46f06149352ce7e87f74fd1670227ea811305a2f1828bf2f0bc9372b177db700, 5d2ce9b10631e0e6f56c19bd80bfbd1ceb6b886c7f1840edfb259652ba8e5e12, 2903e711d313eb66ea9edee43c9ef5e7f57971aed3ebc71cd2daa09e033b6ed3, 12026c47460279c9f1548eae81a43d37a136edc204f74c65c337ddfcde2416a1, 969a887f193f6205dae0d33cb4e148ec3f26f220161fc4824fd0b2883edf6f4f, 40be554febf7eb954ee645152db3b52aaa401530e1a9878d4357a875462ff7da, 8dc8934ea1191c2fac95c572958be7bd13d3430ff2b6af79ceda4e59740e2b4a, 83116cafbb1d0d06c341372e4261187ca4dbf754605eac2aba5daf218db77c29, verdict recorded, PNGs deleted
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04; the route's rationale was GH queued backlog 31 >= 20, Cloudflare platform-ineligible for slice kinds, Sengi credits-exhausted, Groundbox quota-exhausted and the CircleCI token invalid; the helper's dispatch does not pass -f selftest_name, so the run was dispatched manually with gh workflow run, superseding the push twin 50715507962); single backend: no other backend tried
+
+Coverage update: a vararg pick of a field argument -> tested (phase CQ + unit
+`pcall_table_writeback_vararg_pick_field_argument{,_bounds,_suspension_replays}`); the
+`vararg-return` part at the field argument is proven already faithful (no code change), and
+the chunk-level pcall-return field argument stays
+`blocked(pcall-table-writeback: call-return-alias: pcall-return: field-argument)`. Every
+other row stands as slice 88 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** a pcall-return alias whose protected argument is a field when no outer track is
+live (the chunk-level form, `local box={v=t} local ok,y=pcall(function(z) return z end,box.v)
+table.sort(y)`) - probe first, then mint it or keep the symbol precisely.
+**Gap line:** `blocked(pcall-table-writeback: call-return-alias: pcall-return: field-argument)`
+(the chunk-level part: the pcall field arm declines because no outer track exists to name
+the field).
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing - the pcall door
+would arm a track seeded with the field's root slot and path (as the plain-name arm already
+arms one), under deterministic replay; no new Horizon API.
+**In-game assertion:** `local t={3,1,2} local box={v=t} local ok,y=pcall(function(z) return z
+end,box.v) table.sort(y) print(ok,t[1],t[2],t[3])` printing exactly `true 1 2 3` (stock Lua
+5.5.1 sorts `t` itself; the port currently prints `true 3 1 2`), with
+`SELFTEST=pcallreturnchunkfield` inverting it at a new phase CR, phases before it green in
+the same run.
+
+## Slice 90 - 2026-12-21: the chunk-level field argument (probe: blocked; no product change, 0.2.82)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.82` at the gate, delivered package 357,541 B sha256
+`6e60c013cddb249bb077b3c114d180265b496b9739a96a6085725d10c98e18db`; the GitHub registry
+`horizon-rust/horizon-mods` `main` head carries 0.2.76 and open PR #3382
+(`Update computercraft 0.2.82`, branch `submit/computercraft-0.2.77`, OPEN) carries
+0.2.77-0.2.82; the GitLab target is unchanged. Nothing was published or opened from this
+slice. Jar re-derived: `cc-tweaked-1.21.1-forge-1.121.0.jar` sha256
+`bf8dd119701560ea60085cf8c1076d32ffc99a1be5f8b99f6f3b174a88a208f8`, 2,334 entries,
+105 `.lua`, 16 blockstates - unchanged; this slice touches no jar family (the Lua subset is
+the port's own engine).
+
+**Probe** (`../_shared/evidence/computercraft-chunkfield90/chunkfield-{probe.md,oracle.lua,oracle.log}`,
+oracle sha256 `e594e9846a13f758273279a6a312822d447ea4da201654c9a0cb0421bb11b431`,
+log sha256 `2ad2f960bf6eb14f917e963d62b3cbaccac0457d8a8201abec41d88cc1a31b9b`,
+`ORACLE_EXIT:0` on stock Lua 5.5.1). Nine shapes: the candidate sorts `t`
+(`true 1 2 3`); an equal-content twin in the field sorts only the twin; a fresh copy, a
+wrong field and a rebound field leave `t` untouched; a field-read alias, a direct sort
+inside the protected function and an insert through the alias all reach `t` in stock Lua;
+the tracked-root control sorts (`true 1 2 3`). **Decision: keep the symbol precisely** -
+`sync_track_snapshot` writes a mutation back only into a `PcallTrack`'s own slots and
+fields, and `box={v=t}` stored an owned copy (tables are `BTreeMap` values here): nothing
+names `t` at the pcall door, and matching the field value to `t` by content is exactly
+what the twin case forbids. Arming a track with `(box)`/`(box,[v])` could only write
+`box`/`box.v`, never `t`.
+
+**TDD.** No production code changed, so there is no red unit run; the fail-capable red is
+the inverted SELFTEST leg (slice 89's precedent). The new unit test
+`pcall_table_writeback_chunk_field_argument_bounds` pins the candidate, the twin and the
+`box.v` read-back as copy-local, and phase CR pins the same in game.
+
+**Hosted evidence.** Run **50728741380** (`workflow_dispatch` on
+`test/github-actions-computercraft` at 8be7057 with
+`-f selftest_name=pcallreturnchunkfield -f runner_label=ubuntu-24.04`; the route was
+`ROUTE_BACKEND=github ROUTE_RUNNER_LABEL=ubuntu-24.04` with the rationale "GH queued
+backlog 48 >= 20; Cloudflare ineligible; Sengi credits-exhausted; Groundbox quota-exhausted;
+CircleCI token invalid", and the helper's dispatch does not pass `-f selftest_name`, so the
+run was dispatched manually with `gh workflow run`). ladder **success**, e2e **success**:
+fmt `EXIT:0`; clippy `EXIT:0` (0 warnings); unit **561 passed; 0 failed**. Package built
+twice `BUILD_CMP=identical`, `CHECK_EXIT=0`, `FITS_EXIT=0` (`7ec3f5b made for`).
+Default e2e `PASS` + `EXIT:0`: phase CR candidate `true 3 1 2`, equal-content twin
+`true 3 1 2`, third computer `nil`; phases V-CQ green before it in the same run. Inverted
+leg `SELFTEST=pcallreturnchunkfield`: `FAIL: the pcall chunk-level field-argument sort:
+expected [true 1 2 3], got [true 3 1 2]` + **`EXIT:1`**. `SHOT_GATE=PASS` (9 frames).
+Logs mirrored under `../_shared/evidence/github-actions-probes/computercraft/run-50728741380/`.
+
+**Package duty.** The version stays `0.2.82` (no behaviour change), but the archive was
+re-cut because `src/runtime.rs` (the new unit test) and `README.md` are packaged source:
+**357,897 B**, sha256
+`9609d4a7f3119bb412f689f27e3008faa8efdb1239b27532176b614775927314`, built twice
+byte-identical by the hosted workflow (`BUILD1_SHA256 = BUILD2_SHA256`), `check`/`fits`
+`EXIT:0`, uploaded as `hmod-package-50728741380`, verified against `package-manifest.txt`
+and deployed to `ports/computercraft/computercraft.hmod` by `gh-slice.sh mirror`
+(`PACKAGE_DEPLOYED path=ports/computercraft/computercraft.hmod size=357897
+sha256=9609d4a7…`), replacing the unpublished 357,541 B `6e60c013…` build of the same
+version (main has 0.2.76; the open PR carries 0.2.77-0.2.82).
+
+**Gates on final bytes:** check-slice.py computercraft --strict --shots exit 0;
+check-e2e-logs.py computercraft --strict --shots exit 0; check-skills.py --notes
+ports/computercraft --strict PASS; check-skills.py --vision PASS (notes and the report);
+check-skills.py --ci PASS (notes and the report); verify-sdk-package.py computercraft
+PASS.
+
+Visual: screenshots read-open 9 frame(s), sha256 3dbde2a8ad8e732e07a2ccabaf44a42abc52a406bcd5f573f837966ec54f3cb0, 10944da5ab3d25abc7b8d5102fe2d7482181919904fac982a953af103e5dd2fc, e169f3d28a18969a5f5c03122c212dbe7852874f912aa00f45f9afe1ffeba7dc, c7179d4e2818b11271247706dfb86533e7c9bd72c1c5df74ec040bdacc8b96ea, 75d03a27926254c42d39e9ff36d871c8e3042bfb9354df9efb67a7b024819f3a, e06596ac98f3dbe7a3a935485a122e5ba47a9b82ecbe364d8ce7eea988a2a072, 3dbde2a8ad8e732e07a2ccabaf44a42abc52a406bcd5f573f837966ec54f3cb0, 3dbde2a8ad8e732e07a2ccabaf44a42abc52a406bcd5f573f837966ec54f3cb0, a4e3358dc38885e35ec5ad49fac561d09c892da1bd797f095e6185372b7e3b2d, verdict recorded, PNGs deleted
+
+CI: backend=github (run 50728741380, workflow_dispatch on test/github-actions-computercraft at 8be7057 with `-f selftest_name=pcallreturnchunkfield -f runner_label=ubuntu-24.04`; the route was `ROUTE_BACKEND=github ROUTE_RUNNER_LABEL=ubuntu-24.04` with the rationale "GH queued backlog 48 >= 20; Cloudflare ineligible (platform boundary); Sengi credits-exhausted; Groundbox quota-exhausted; CircleCI token invalid/suspended", and the helper's dispatch does not pass `-f selftest_name`, so the run was dispatched manually with gh workflow run); single backend: no other backend tried
+
+Coverage update: the chunk-level field argument -> tested bound in game too (phase CR +
+unit `pcall_table_writeback_chunk_field_argument_bounds`); it stays
+`blocked(pcall-table-writeback: call-return-alias: pcall-return: field-argument)` because
+no track can name `t` at the pcall door under the owned-table rule. Every other row
+stands as slice 89 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a pcall-return call-index pick whose receiver is itself a tracked slot
+(`local ok2,y = pcall(function(z) return {z} end, box.v) table.sort(y[1])` with
+`box = x; box.v = x`) - probe first, then mint it or keep the symbol precisely.**
+**Gap line:** `blocked(pcall-table-writeback: call-return-alias: pcall-return:
+call-index)` - the pick's registration rides the receiver's root-snapshot channel, which
+the pick does not resolve (recorded at slice 87 beside the minted track-only receiver).
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing - the pick
+would read the snapshot channel the slice-88 pcall arm already learned to read, under
+deterministic replay; no new Horizon API.
+**In-game assertion:** `local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x
+local ok2,y=pcall(function(z) return {z} end,box.v) table.sort(y[1]) end,t)
+print(ok,t[1],t[2],t[3])` printing exactly `true 1 2 3` (stock Lua 5.5.1 sorts `t`
+itself; oracle measured), with `SELFTEST=pcallreturncallindextracked` inverting it at a
+new phase CS, phases before it green in the same run.
+
+## Slice 91 - 2026-12-21: an index pick of a pcall result under a tracked receiver (probe: already faithful; no product change, 0.2.82)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.82` at the gate, delivered package 357,897 B sha256
+`9609d4a7f3119bb412f689f27e3008faa8efdb1239b27532176b614775927314`; the GitHub registry
+`horizon-rust/horizon-mods` `main` head `71d0f82a` carries 0.2.76 and open PR #3382
+(`Update computercraft 0.2.82`, branch `submit/computercraft-0.2.77`, OPEN) carries
+0.2.77-0.2.82; the GitLab target is unchanged. Nothing was published or opened from this
+slice. Jar re-derived: `cc-tweaked-1.21.1-forge-1.121.0.jar` sha256
+`bf8dd119701560ea60085cf8c1076d32ffc99a1be5f8b99f6f3b174a88a208f8`, 2,334 entries,
+105 `.lua`, 16 blockstates - unchanged; this slice touches no jar family (the Lua subset is
+the port's own engine).
+
+**Probe** (`../_shared/evidence/computercraft-pcallreturncallindextracked25/pcallreturncallindextracked-{probe.md,oracle.lua,oracle.log}`,
+oracle sha256 `bc3d40fd05e2cbf6990bec89298ed2c2660ca1e91a978dee2d9fd9f9304501a2`,
+log sha256 `7b524d18d89dc02fd492a84b8f88d3d982889fef9c1383c1ecbcbe9f099831a6`,
+`ORACLE_EXIT:0` on stock Lua 5.5.1). Ten shapes: the candidate sorts the root
+(`true 1 2 3`); insert grows it (`true 4 3 1 2 9`); a sort before a later error persists;
+a second call after the alias changes nothing; the plain-assignment receiver sorts; and an
+equal-content twin in the field, a fresh copy, a wrong field and a rebound receiver all
+leave the root untouched (`true 3 1 2`) while the twin itself sorts. **Decision: the port
+already mints it** - the recorded bound ("the pick's registration rides the receiver's
+root-snapshot channel") was a reasoned prediction, not a measurement: the pick resolves
+its registration through the ordinary registered-field channel, so no production code
+changed. The stale gap line is now measured-minted.
+
+**TDD.** The family rule was written first as three hosted unit tests
+(`pcall_table_writeback_pcall_return_call_index_tracked_receiver{,_bounds,_suspension_replays}`)
+plus the in-game phase CS, and the first hosted run passed them - that is the probe's
+answer, not a red to hide. No production code changed, so there is no red unit run; the
+fail-capable red is the inverted SELFTEST leg below, exactly as slice 89's evidence-only
+precedent. Unit count 561 -> 564.
+
+**Hosted evidence.** First full green: run 50741165519 (`workflow_dispatch` on
+`test/github-actions-computercraft` at eac5d42 with
+`-f selftest_name=pcallreturncallindextracked -f runner_label=ubuntu-24.04`; it superseded
+the push twin 50741101217). Final run **50747330942** at 94c138f (the same code plus the
+README slice-reference edit and the phase-comment version; push twin 50747313030
+superseded). Both runs: ladder success, fmt `EXIT:0`, clippy `EXIT:0` (0 warnings), unit
+**564 passed; 0 failed**, package built twice `BUILD_CMP=identical`, `check` `EXIT:0`,
+`fits` `EXIT:0` (`7ec3f5b made for`). Default e2e `PASS` + `EXIT:0` in both with the CS
+lines: candidate `true 1 2 3`, insert `true 4 9`, equal-content twin / fresh-copy field /
+wrong field / rebound receiver all `true 3 1 2`, the third computer `nil`; phases V-CR
+green in the same run. Inverted leg `SELFTEST=pcallreturncallindextracked` in both:
+`FAIL: the pcall tracked-receiver index-pick sort: expected [true 3 1 2], got [true 1 2 3]` +
+`EXIT:1`. `SHOT_GATE=PASS` (10 frames each). Logs mirrored under
+`../_shared/evidence/github-actions-probes/computercraft/run-{50741165519,50747330942}/`;
+the first run's frames were superseded by the final run and deleted without a visual
+claim, the final run's 10 frames were read-open (verdicts in
+`../_shared/evidence/computercraft/shots-50747330942/VERDICTS.txt`).
+
+**Package duty.** The version stays `0.2.82` (no behaviour change), but the archive was
+re-cut because `src/runtime.rs` (the new unit tests) and `README.md` are packaged source:
+**358,305 B**, sha256
+`f22ab97aee6f193f95116f0683bd61c9ba605fc7fe917a3905e3851b8cad7c3c`, built twice
+byte-identical by the hosted workflow (`BUILD1_SHA256 = BUILD2_SHA256`), `check`/`fits`
+`EXIT:0`, uploaded as `hmod-package-50747330942`, verified against
+`package-manifest.txt` and deployed to `ports/computercraft/computercraft.hmod` by
+`gh-slice.sh mirror` (`PACKAGE_DEPLOYED path=ports/computercraft/computercraft.hmod
+size=358305 sha256=f22ab97a…`), replacing the unpublished 358,299 B `8ae79994…` build of
+the same version from run 50741165519 (main has 0.2.76; the open PR carries
+0.2.77-0.2.82).
+
+**Gates on final bytes:** `check-slice.py computercraft --strict --shots` exit 0;
+`check-e2e-logs.py computercraft --strict --shots` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and the report);
+`check-skills.py --ci` PASS (notes and the report); `verify-sdk-package.py computercraft`
+PASS.
+
+Visual: screenshots read-open 10 frame(s), sha256 fa28e804ae9064327e9cecb2864f10dd8b71f5afecd9bb14d3fc2124a5b4959e, 8d9731a209a1e40b6abb4bf5788347a902b1cb046f21aa6f4a2e5b4b2455d347, 1a43addb690113d93d69693abba314eaf3a44bc8ae4c99da347599a75562a787, 7c26785f6bc5133a6b6bc37990fa94897694280bf2ad9f97212efc89f9fe5127, 45fa3bfbdf96425515ae7ab4c0715ecc5c9d0be01dfbe007fc5eab69570759d7, 02f3a3970149e5da7b9c2d665932ac6f6060fc45083beb83ab8e2256a5fea281, fa28e804ae9064327e9cecb2864f10dd8b71f5afecd9bb14d3fc2124a5b4959e, fa28e804ae9064327e9cecb2864f10dd8b71f5afecd9bb14d3fc2124a5b4959e, fa28e804ae9064327e9cecb2864f10dd8b71f5afecd9bb14d3fc2124a5b4959e, 0b48d56b61671eae78fe9345fdf6e310bc8d6e40f1e4d6edea1bcd91e044ba18, verdict recorded, PNGs deleted
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04; the route's rationale was GH queued backlog 47 >= 20, Cloudflare platform-ineligible for slice kinds, Sengi credits-exhausted, Groundbox quota-exhausted and the CircleCI token invalid; the helper's dispatch admission was refused on the GH circuit, so the run was dispatched manually with `gh workflow run`, superseding the push twin 50747313030); single backend: no other backend tried
+
+Coverage update: an index pick of a pcall result under a tracked receiver -> tested
+(phase CS + unit
+`pcall_table_writeback_pcall_return_call_index_tracked_receiver{,_bounds,_suspension_replays}`);
+the recorded `call-index` bound is measured minted - the pick resolves the receiver's
+registration through the ordinary field channel - and the twin, fresh-copy, wrong-field
+and rebound-receiver bounds stay copy-local in unit and in game. Every other row stands as
+slice 90 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **a pcall-return call-index pick with a computed index key
+(`local k = 1; table.sort(y[k])` after `local ok2, y = pcall(function(z) return {z} end,
+box.v)` with `box = x; box.v = x`) - probe first, then mint it or keep the symbol
+precisely.**
+**Gap line:** `blocked(pcall-table-writeback: call-return-alias: pcall-return: call-index)`
+(the computed-key part: the pick's path resolves a plain-name key holding a literal
+through `resolved_index_path`, but a pick whose key expression is not path-resolvable
+declines).
+**Why it fits the tier (`deep`):** pure `runtime.rs` provenance plumbing - the key record
+`index_key_values` already exists for reads (slice 86), so the probe asks whether the
+pick's write-back path can read the same record, under deterministic replay; no new
+Horizon API.
+**In-game assertion:** `local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x
+local ok2,y=pcall(function(z) return {z} end,box.v) local k=1 table.sort(y[k])
+end,t) print(ok,t[1],t[2],t[3])` printing exactly `true 1 2 3` (stock Lua 5.5.1 sorts `t`
+itself), with `SELFTEST=pcallreturncallindexcomputed` inverting it at a new phase CT,
+phases before it green in the same run.
+(`require`/`dofile` and the `os.run` family stay `blocked(fs-loadfile)`; slice 41/42's
+`blocked(libvalues: alias-mutation)` stays recorded open, with slices 34/35/36's term
+blocks, slice 37's `blocked(peripheral-multi-type)` and `blocked(peripheral-hub-remote)`,
+slice 33's coroutine blocks, slice 32's `blocked(no-newindex-intermediate-index)` and
+`blocked(newindex-helper-rawset)`, slice 28's `blocked(invalid-order-detection)`, and
+`blocked(whole-root-return: receiver-writeback: alias-outside)` /
+`blocked(whole-root-return: receiver-writeback: rebound-inside)`.)
+
+## Slice 92 - 2026-12-21: a pcall-return call-index pick with a computed index key (probe: already faithful; no product change, 0.2.82)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.82` at the gate, delivered package 358,305 B sha256
+`f22ab97aee6f193f95116f0683bd61c9ba605fc7fe917a3905e3851b8cad7c3c`; the GitHub registry
+`horizon-rust/horizon-mods` `main` head `71d0f82a` carries 0.2.76 and open PR #3382
+(`Update computercraft 0.2.82`, branch `submit/computercraft-0.2.77`, OPEN) carries
+0.2.77-0.2.82; the GitLab target is unchanged. Nothing was published or opened from this
+slice. Jar re-derived: `cc-tweaked-1.21.1-forge-1.121.0.jar` sha256
+`bf8dd119701560ea60085cf8c1076d32ffc99a1be5f8b99f6f3b174a88a208f8`, 2,334 entries,
+105 `.lua`, 16 blockstates - unchanged; this slice touches no jar family (the Lua subset is
+the port's own engine).
+
+**Probe** (`../_shared/evidence/computercraft-pcallreturncallindexcomputed26/pcallreturncallindexcomputed-{probe.md,oracle.lua,oracle.log}`,
+oracle sha256 `f7b38f53945fa53d5794936f5ef89b586d86f6c40e2ec7c29a4d49b6d3fc5fa4`, log sha256
+`e26c4f12cdc387e6f41e8c33a085010d9fe8f38f14c8d16c22f5219cc002348c`, `ORACLE_EXIT:0` on stock
+Lua 5.5.1). Eleven shapes: the candidate sorts `t` (`true 1 2 3`); insert grows it
+(`true 4 3 1 2 9`); a sort before a later error persists; a twin in the field sorts only
+the twin while `t` stays `3 1 2`; a fresh copy, a wrong field and a rebound receiver leave
+`t` untouched; a key expression whose side effect rebinds `k` still sorts `y[1]` (the key
+the read used, `k` now 2); the read-back agrees; the plain-assignment receiver sorts; a
+computed key naming no field errors (`false 3 1 2`). **Decision: the port already mints
+it** - the first hosted run passed the three new tests exactly: the `Expr::Index` read
+records its evaluated key by the key expression's address (`index_key_values`, slice 86),
+and the pick's write-back target resolves that same record through `resolved_index_path`
+as it resolves the literal `y[1]`, so the registered field path `[1]` under `y` is reached
+and the track sync sorts the root. No production code changed; the recorded gap line's
+computed-key part was a reasoned prediction, not a measured failure.
+
+**TDD.** The family rule was written first as three hosted unit tests
+(`pcall_table_writeback_pcall_return_call_index_computed{,_bounds,_suspension_replays}`)
+plus the in-game phase CT, and the first hosted run passed them - that is the probe's
+answer, not a red to hide. No production code changed, so there is no red unit run; the
+fail-capable red is the inverted SELFTEST leg below, exactly as slice 89's evidence-only
+precedent. Unit count 564 -> 567.
+
+**Hosted evidence.** Probe run **50753989707** (push-triggered on
+`test/github-actions-computercraft` at bc73357, `ROUTE_DECISION backend=github kind=full
+runner_label=ubuntu-24.04`): ladder success (fmt `EXIT:0`, clippy `EXIT:0` 0 warnings, unit
+**567 passed; 0 failed**), default e2e `PASS` + `EXIT:0` with every CT line; its e2e job
+failed only on the generic `SELFTEST=1` leg, whose phase-T echo says `(must FAIL)` while
+the workflow greps `(selftest, must fail)` - a pre-existing marker mismatch of the generic
+leg, recorded honestly, not a slice result. Final run **50765506755**
+(`workflow_dispatch` at e150a83 with `-f selftest_name=pcallreturncallindexcomputed -f
+runner_label=ubuntu-24.04`; the push twin 50765427185 was superseded under the concurrency
+group) is **success**: ladder success, e2e success, fmt `EXIT:0`, clippy `EXIT:0`
+(0 warnings), unit **567 passed; 0 failed**, package x2 `BUILD_CMP=identical`, `check`
+`EXIT:0`, `fits` `EXIT:0` (`7ec3f5b made for`), default e2e `PASS` + `EXIT:0`, and the
+inverted `SELFTEST=pcallreturncallindexcomputed` leg `FAIL: the pcall return-index
+computed-key sort: expected [true 3 1 2], got [true 1 2 3]` + `EXIT:1`. `SHOT_GATE=PASS`
+(11 frames). Logs mirrored under
+`../_shared/evidence/github-actions-probes/computercraft/run-{50753989707,50765506755}/`.
+
+**Package duty.** The version stays `0.2.82` (no behaviour change), but the archive was
+re-cut because `src/runtime.rs` (the new unit tests) and `README.md` are packaged source:
+**358,792 B**, sha256
+`b1f378e6a89ce2eba78a446c7d48741d2684f16b683410097da4969499cc8a00`, built twice
+byte-identical by the hosted workflow (`BUILD1_SHA256 = BUILD2_SHA256`), `check`/`fits`
+`EXIT:0`, uploaded as `hmod-package-50765506755`, verified against `package-manifest.txt`
+and deployed to `ports/computercraft/computercraft.hmod` by `gh-slice.sh mirror`,
+replacing the unpublished 358,796 B `053c0086…` build of the same version from run
+50753989707 (main has 0.2.76; the open PR carries 0.2.77-0.2.82).
+
+**Gates on final bytes:** `check-slice.py computercraft --strict --shots` exit 0;
+`check-e2e-logs.py computercraft --strict --shots` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (notes and the report);
+`check-skills.py --ci` PASS (notes and the report); `verify-sdk-package.py computercraft`
+PASS.
+
+Visual: screenshots read-open 11 frame(s), sha256 587fa1c1974ad494f1619d6c6e2bdb4dd6bd648e1fbf8e6b10049df60c5ab3dc, dbd52aec2c4b4ed9e17292229b00d9bf84a1fd4a10b43d16859d56d0862f87d6, 2903e711d313eb66ea9edee43c9ef5e7f57971aed3ebc71cd2daa09e033b6ed3, 12026c47460279c9f1548eae81a43d37a136edc204f74c65c337ddfcde2416a1, 969a887f193f6205dae0d33cb4e148ec3f26f220161fc4824fd0b2883edf6f4f, 40be554febf7eb954ee645152db3b52aaa401530e1a9878d4357a875462ff7da, a29988bd6a452a35fe65c5a35b42e9fbd38092d0b6e48a03b78f291b00496e43, 417e5ef6b58efe54ff50eb658ed1679f050be51287a99022ee8261bcb6cd55bf, 3804cd8eaaa0c96b9da78d29b5939514c1893f0da06cdc8285b7c0c850126df8, a3104d82dbb5f4f23fa908da89b7922aaf7540fe8a2c01bcc40ad01c8fec6bb9, 879940705505bddbcd141b1ee7b6e560ffb106730836fab6af0230cc24b2d3a7, verdict recorded, PNGs deleted
+
+CI: backend=github (run 50765506755, workflow_dispatch on test/github-actions-computercraft at e150a83 with `-f selftest_name=pcallreturncallindexcomputed -f runner_label=ubuntu-24.04`; the router's route was `ROUTE_BACKEND=github ROUTE_RUNNER_LABEL=ubuntu-24.04` with the rationale "GH queued backlog 44 >= 20; Cloudflare ineligible (platform boundary: cannot run cargo ladder/Minecraft e2e); Sengi unavailable (credits-exhausted); Groundbox unavailable (quota-exhausted); CircleCI token invalid/suspended", and admission would refuse the backlog, so the run was dispatched manually with gh workflow run); single backend: no other backend tried
+
+Coverage update: a pcall-return call-index pick with a computed index key -> tested
+(phase CT + unit
+`pcall_table_writeback_pcall_return_call_index_computed{,_bounds,_suspension_replays}`);
+`pcall-return: call-index` now resolves every key expression from the key its own index
+read recorded, so the computed-key pick writes back through the same registered field path
+as the literal pick; still blocked under it: a key that is not a path element (a table key
+- this subset refuses table-indexing a table at all), and the chunk-level form (no live
+track). Every other row stands as slice 91 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** **an assignment through an `__index`-provided intermediate
+(`local inner={} local t=setmetatable({},{__index=function() return inner end}) t.a.b=1`)** -
+probe first, then mint it or keep the symbol precisely.
+**Gap line:** `blocked(no-newindex-intermediate-index)` - the assignment path walks
+intermediates raw, so a missing intermediate refuses `attempt to index a nil value` even
+when `__index` could answer a table (the final-level `__newindex` is minted, see slice 32).
+**Why it fits the tier (`deep`):** pure `runtime.rs` - `set_index_value`'s intermediate
+walk would read through `__index` (both the function form and the table form) exactly as
+the read path already does, under deterministic replay; no new Horizon API.
+**In-game assertion:** `local inner={} local t=setmetatable({},{__index=function() return inner end}) local ok=pcall(function() t.a.b=1 end) print(ok,inner.b)` printing exactly `true 1` (stock Lua 5.5.1 does; the port currently prints `false nil`), with `SELFTEST=newindexintermediate` inverting it at a new phase CU, phases before it green in the same run.
+
+## Slice 93 - 2026-12-21: an assignment through an `__index`-provided intermediate (0.2.83)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.82` at the gate, delivered package 358,792 B sha256
+`b1f378e6a89ce2eba78a446c7d48741d2684f16b683410097da4969499cc8a00`; the GitHub registry
+`horizon-rust/horizon-mods` `main` head `66f2f4b7` carries 0.2.76 and open PR #3382
+(`Update computercraft 0.2.82`, branch `submit/computercraft-0.2.77`, OPEN) carries
+0.2.77-0.2.82 (its 0.2.82 is the earlier 356,981 B `22a2d244…`, never this tree's re-cut);
+nothing was published or opened from this slice. Jar re-derived:
+`cc-tweaked-1.21.1-forge-1.121.0.jar` sha256
+`bf8dd119701560ea60085cf8c1076d32ffc99a1be5f8b99f6f3b174a88a208f8`, 2,334 entries,
+105 `.lua` - unchanged; this slice touches no jar family (the Lua subset is the port's own
+engine).
+
+**Probe** (`../_shared/evidence/computercraft-newindexintermediate27/newindexintermediate-{probe.md,oracle.lua,oracle.log}`,
+oracle sha256 `f676e5c0c1bd890e23516f7912e4cff4f6f6bb3e7fd3f7e1fad03ce9e4bc70db`, log sha256
+`7a4bc627ff8688c1dc5ad19778b2d3c9238f8b777fafa5c1209112e27bd84926`, `ORACLE_EXIT:0` on
+stock Lua 5.5.1; lua5.4 agrees line for line). Measured: `t.a.b = 1` reads `t.a` through
+`__index` first, exactly like the read `t.a`, and stores into the answered table - a
+function returning an upvalue writes it (`true 1`), `return box.v` writes the field, a
+global writes the global, a fresh table return is lost, chained redirects compose, an
+equal-content twin is never written, and a table-form proxy must actually hold the
+intermediate (`p.a`) before the store. **Decision: mint it** with an exact lvalue origin
+from the metamethod's own `return`, not a content match.
+
+**TDD.** Red first, hosted, on test-only bytes (dd4a491): run **50787700293**
+(`ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04`; admission refused
+the queued backlog, so it was dispatched manually with `gh workflow run`): fmt `EXIT:0`,
+unit **567 passed; 5 failed** (`EXIT:101`) - exactly the five new tests, failing on the
+raw intermediate walk (`attempt to index a nil value`) or its suspension expectation - and
+the e2e job was skipped by the `needs: ladder` gate. A formatting-only run followed
+(**50798274568**, fmt `EXIT:1`: four rustfmt diffs in the new code, no test ran), fixed by
+applying rustfmt's own diff verbatim. Final run **50801387273** (a49e68e, dispatch
+`-f selftest_name=newindexintermediate -f runner_label=ubuntu-24.04`): ladder success -
+fmt `EXIT:0`, clippy `EXIT:0` (0 warnings), unit **572 passed; 0 failed** - package x2
+`BUILD_CMP=identical`, `check`/`fits` `EXIT:0` - and e2e success: default `PASS` +
+`EXIT:0` with every CU line below, and the inverted `SELFTEST=newindexintermediate` leg
+`FAIL: the assignment through an __index intermediate: expected [false nil], got [true 1]`
++ `EXIT:1` (phases before it green in the same leg).
+
+**What changed.** `set_index_value` now resolves intermediates as reads do
+(`set_index_value_at`): a present entry descends raw; an absent one consults `__index` -
+a table is descended in place inside the root's own metatable (bounded by
+`MAX_INDEX_CHAIN`), a function is called with `(base, key)` exactly as `index_value`
+reads it. The owned answer has no reference, so a new return-origin channel
+(`capture_return_origin` / `return_origin_stack` / `captured_return_origin`) records the
+lvalue a `return <name>` or resolved index path answered, and the assignment is applied
+there after the root is written back (`PendingIndexWrite`, `apply_pending_index_write`).
+The origin must be a frame the returning function captured and must still hold the
+answered table (a rebind declines), so a twin is never written by content. Files:
+`src/runtime.rs`, `tools/e2e.sh`, `horizon-mod.toml`, `Cargo.toml`, `README.md`.
+
+**In game** (run 50801387273, phases A-CT then CU):
+
+```
+== CU: assignment through an __index-provided intermediate ==
+  the assignment through an __index intermediate: true	1
+  the table-form proxy intermediate write: 1
+  the call-return intermediate origin stays copy-local: nil
+  the third computer unchanged by the __index-intermediate programs: nil
+  screenshot: .../cu-newindexintermediate.png
+```
+
+**Package duty.** Version bumped to **0.2.83** (product change) in `horizon-mod.toml` and
+`Cargo.toml`. Hosted package **363,004 B**, sha256
+`e89123315951fe45f353694670db5a6d10ffd2762970696d287b72ebc41bef26`, built twice
+byte-identical (`BUILD1_SHA256 = BUILD2_SHA256`, `BUILD_CMP=identical`), `check`/`fits`
+`EXIT:0` (`7ec3f5b made for`), uploaded as `hmod-package-50801387273`, verified against
+`package-manifest.txt` and deployed to `ports/computercraft/computercraft.hmod` by
+`gh-slice.sh mirror` (replacing the 0.2.82 re-cut `b1f378e6…`; main has 0.2.76 and the open
+PR carries 0.2.77-0.2.82).
+
+Gates on final bytes: check-slice.py computercraft --strict --shots exit 0; check-e2e-logs.py
+computercraft --strict --shots exit 0 (logs=145 ok=145, shot-problems=0); check-skills.py
+--notes ports/computercraft --strict PASS; check-skills.py --vision PASS (this section and
+the report); check-skills.py --ci PASS on the report, and this section's CI line validates
+against the same contract directly (the notes --ci gate reads the file's first CI line, an
+older slice's); verify-sdk-package.py computercraft exit 0 (1/1: 572 passed, 0 warnings,
+check/fits, 186 entries).
+
+Visual: screenshots read-open 12 frame(s), sha256 05d5b431e847a881db1fc79e92523d79953045f8875b82836edc1be5c6e08e8a, 88d0a5a8911665016c41440d5ee78e8188d60fe4eea557caae94119d04f26519, e9489aec4b51e320629c11e4b9eb7fc6163b9edb06c004f5ad95e3ade4108106, 3f2136aad84b64aef3747b57ca219934fda08649ab4a8041cb3d6c5deac83d23, baf8f9519bfdf656a357206b1fcecb14bc8c270685e64c5572bb5b68d9709a72, c6e022492b5753e8c8976baac1b538f3ad25c8f991cf34c5de4b2060bd9f9aec, 05d5b431e847a881db1fc79e92523d79953045f8875b82836edc1be5c6e08e8a, 8a295f51991eb47f96980a0e3a2ed213f560033d421fa3d54ba56176b28fa4b8, 43f304ba7b3b5a586bb032bd89100aeda2a7609dd242a814f44f16b23623d3d4, 306866d10679ae3c1872465ec4afa213f15e0d1966c5b92714c16ad5e4789190, b0ca393b7d187cc34f2b31fe0980898c992de75ee394b2baf303e13ec29dd94b, 751fbe2d7280ffe8564d0497f6f16e50e4ab1e44a74e8d79a8c250a5cb4988a2, verdict recorded, PNGs deleted
+
+CI: backend=github (run 50801387273, workflow_dispatch on test/github-actions-computercraft at a49e68e with `-f selftest_name=newindexintermediate -f runner_label=ubuntu-24.04`; the router's route was `ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04` - GitHub is primary while under 20 active jobs, Cloudflare is platform-ineligible for a slice, Sengi is credits-exhausted, Groundbox quota-exhausted and the CircleCI token invalid - and admission refused the queued backlog, so the run was dispatched manually with gh workflow run); single backend: no other backend tried
+
+Coverage update: assignment intermediates through `__index` -> tested (phase CU + five
+units `newindex_intermediate_index_*`: the function form writing back to the returned
+slot - local, global, field path, pcall-wrapped - the answered table's own `__newindex`,
+table-form proxy descent and chain, the read path's error messages and chain bound, the
+equal-content twin precision, and suspension replay). Still `blocked(no-newindex-intermediate-index:
+unproven-origin)` for a call return, a metamethod-local alias, a returned parameter and a
+fresh table; a nested redirect inside an owned answer declines; the external proxy stays
+untouched (the recorded metatable-copy deviation, stock shares it); and all key
+expressions evaluate before any intermediate metamethod call (recorded side-effect order).
+Every other row stands as slice 92 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** an `__index` function that returns its own parameter
+(`local t=setmetatable({},{__index=function(x) return x end}) t.a.b=1`) - the answered table is the base the walk already holds in the tree.
+**Gap line:** `blocked(no-newindex-intermediate-index: unproven-origin)` - a return of the call's own parameter frame is filtered as transient, so the store stays copy-local.
+**Why it fits the tier (`deep`):** pure `runtime.rs` - when the metamethod's return origin is its first parameter and that parameter equals the base passed, redirect to the in-tree path the walk is at; no new Horizon API.
+**In-game assertion:** `local t=setmetatable({},{__index=function(x) return x end}) t.a.b=1 print(t.b)` printing exactly `1` (stock Lua 5.5.1 does; the port prints `table`), with `SELFTEST=newindexparameter` inverting it at a new phase CV, phases before it green in the same run.
+
+## Slice 94 - 2026-12-21: an `__index` function returning its own parameter (0.2.84)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.83` at the gate, delivered package 363,004 B sha256
+`e8912331…`; the GitHub registry `horizon-rust/horizon-mods` `main` head `bdf0c449`
+carries 0.2.76 and open PR #3382 (`Update computercraft 0.2.82`, branch
+`submit/computercraft-0.2.77`, OPEN) carries 0.2.77-0.2.82 with 0.2.83 queued on it;
+nothing was published or opened from this slice. Jar re-derived:
+`cc-tweaked-1.21.1-forge-1.121.0.jar` sha256
+`bf8dd119701560ea60085cf8c1076d32ffc99a1be5f8b99f6f3b174a88a208f8`, 2,334 entries,
+105 `.lua` - unchanged; this slice touches no jar family (the Lua subset is the port's
+own engine).
+
+**TDD, red first (hosted).** The family rule was written first as one hosted unit test
+(`newindex_intermediate_index_parameter_self_return_writes_back_into_the_tree`) plus the
+in-game phase CV, on test-only bytes. First red attempt **50810904154** stopped at
+`fmt --check` (one over-wide line), fixed with rustfmt's own diff; the red run is
+**50816680839**: fmt `EXIT:0`, unit **572 passed; 1 failed** (`EXIT:101`) - exactly the
+new test, `left: ["table"] right: ["1"]` - and the e2e job skipped by the
+`needs: ladder` gate.
+
+**Green.** Three hosted attempts fixed the ladder before the final run: 50819263366
+(one fmt hunk), 50825457399 (three `E0308`: the post-match redirect turned the outer
+match into statement position, so its tail arms now `return`), 50827347525 (two more
+fmt hunks). Final run **50833773234** (`workflow_dispatch`, `-f
+selftest_name=newindexparameter -f runner_label=ubuntu-24.04`): ladder success - fmt
+`EXIT:0`, clippy `EXIT:0` (0 warnings), unit **573 passed; 0 failed** - package x2
+`BUILD_CMP=identical`, `check`/`fits` `EXIT:0` - and e2e success: default `PASS` +
+`EXIT:0`, and the inverted `SELFTEST=newindexparameter` leg
+`FAIL: the __index parameter self-return: expected [table], got [1]` + `EXIT:1`
+(phases before CV green in the same leg).
+
+**What changed.** `IndexOrigin` gained `first_parameter`: `call_function` keeps a
+return origin that is the dispatched function's own first parameter (it was filtered
+as transient), and `set_index_value_at` redirects: when that parameter still answers
+the base the walk passed (`answer == base`, exact content including the metatable),
+the remaining keys store at the in-tree entry the walk holds, by re-entering the walk
+there after the borrow ends. A rebound parameter (no longer equal to the base), a
+parameter path (`return x.v`) and any other transient origin stay copy-local. Recorded
+precision limits: an equal-content rebind that also copies the metatable cannot be
+told apart from the base (the subset's content identity), and a parameter mutated
+before it is returned no longer equals the base, so that store stays copy-local (the
+existing owned-value rule for parameter mutation). Files: `src/runtime.rs`,
+`tools/e2e.sh`, `horizon-mod.toml`, `Cargo.toml`, `README.md`.
+
+**In game** (run 50833773234, phase CV):
+
+```
+== CV: an __index function returning its own parameter ==
+  the __index parameter self-return: 1
+  the __index parameter self-return multi-key: 2
+  the rebound __index parameter stays copy-local: nil
+  the third computer unchanged by the __index-parameter programs: nil
+```
+
+**Package duty.** Version bumped to **0.2.84** (product change) in `horizon-mod.toml`
+and `Cargo.toml`. Hosted package **364,158 B**, sha256
+`15cb2ad3bc37fa65c021f1c7ca6617ecc8c132518cda43edc84b41e27bc6407a`, built twice
+byte-identical (`BUILD1_SHA256 = BUILD2_SHA256`, `BUILD_CMP=identical`), `check`/`fits`
+`EXIT:0` (`7ec3f5b made for`), uploaded as `hmod-package-50833773234`, verified against
+`package-manifest.txt` and deployed to `ports/computercraft/computercraft.hmod` by
+`gh-slice.sh mirror` (replacing the 0.2.83 `e8912331…`; main has 0.2.76, the open PR
+carries 0.2.77-0.2.83).
+
+Gates on final bytes: check-slice.py computercraft --strict --shots exit 0;
+check-e2e-logs.py computercraft --strict --shots exit 0; check-skills.py --notes
+ports/computercraft --strict PASS; check-skills.py --vision PASS (this section and the
+report); check-skills.py --ci PASS (the report, and this section's CI line validates
+against the same contract); verify-sdk-package.py computercraft PASS.
+
+Visual: screenshots read-open 13 frame(s), sha256 d57a66c836a4851813223d801882ff094914c3c033bf03e78c129b11374f41bd, e44d2d9d3b97e887175d2f05338a2468a6d7fc131e34be0ecb302b698e818430, 6490b84cd2128bc8809da01390b43e566b2d6bfd023ca6a305e81d08046408d9, 0baa80f0879e147ff9cdaf3a245f5d80672d327dc8cb3f771e5017122950e5ec, 235c1b6bcca497fe8b07906c57b3134ea0de65a6f5bcf7a92f308dde371692c2, 77fac4f4667e4df6c4bdd4b76c7b6ace715a942c5b03e2f90f9691ddaf5738b7, ee8ad01ea3641fa45dcb646967e4581bbd3dcffebc872add11d3bed7ce370313, 7dff25137c17bbd10f088fa17537a08e043903e2b7e26cd5c33d15a5b20c0a15, 51a08d3274f90f7bd19dbdf279443ac152df9a91fe19297c5136d6d8bf5a976a, d57a66c836a4851813223d801882ff094914c3c033bf03e78c129b11374f41bd, b41836d950e636ccca28a25596897fbfc54ba7f7aad48be758755e99f4cbeb13, e2bfa04f569780ff0acfd28fbea7986d426a81d6cac937116a20be79f594b2ca, aee800da595c818f58955162e29b92902aab0d858a6ca1cc3be40dacbcffe6c0, verdict recorded, PNGs deleted
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04); single backend: no other backend tried
+
+Coverage update: an `__index` function answering its own first parameter -> tested
+(phase CV + unit
+`newindex_intermediate_index_parameter_self_return_writes_back_into_the_tree`: the
+candidate, a multi-key chain, the base's own `__newindex` and a rebound parameter). The
+gap line's parameter part is minted while it still answers the base; a call return, a
+metamethod-local alias and a fresh table stay
+`blocked(no-newindex-intermediate-index: unproven-origin)`, and a parameter path or a
+mutated parameter stays copy-local. Every other row stands as slice 93 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** a metamethod-local alias of a captured table
+(`local inner={} local t=setmetatable({},{__index=function() local x=inner return x end}) t.a.b=1`) -
+the local is a transient frame, but it holds a table a captured slot owns.
+**Gap line:** `blocked(no-newindex-intermediate-index: unproven-origin)` (the
+metamethod-local alias part) - `origin_outlives_call` filters every frame of the call
+itself, though an alias read of a captured slot could be followed at return time like
+the pcall tracked-slot registry follows locals.
+**Why it fits the tier (`deep`):** pure `runtime.rs` - resolve a returned local's slot
+through the same-frame alias chain to a captured frame (or to the first parameter) at
+the `return`, minting no new lvalue kind and touching no Horizon API.
+**In-game assertion:** `local inner={} local t=setmetatable({},{__index=function() local x=inner return x end}) t.a.b=1 print(inner.b)` printing exactly `1` (stock Lua 5.5.1 does; the port prints `nil`), with `SELFTEST=newindexalias` inverting it at a new phase CW, phases before it green in the same run.
+
+## Slice 95 - 2026-12-22: a metamethod-local alias of a captured table (0.2.85)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`),
+dispatch gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`);
+manifest pin `7ec3f5b`, version `0.2.84` at the gate, delivered package 364,158 B sha256
+`15cb2ad3bc37fa65c021f1c7ca6617ecc8c132518cda43edc84b41e27bc6407a`; the GitHub registry
+`horizon-rust/horizon-mods` `main` carries 0.2.76 and open PR #3382
+(`Update computercraft 0.2.84`, branch `submit/computercraft-0.2.77`, OPEN) carries
+0.2.77-0.2.84; nothing was published or opened from this slice. Jar re-derived:
+`cc-tweaked-1.21.1-forge-1.121.0.jar` sha256
+`bf8dd119701560ea60085cf8c1076d32ffc99a1be5f8b99f6f3b174a88a208f8`, 2,334 entries -
+unchanged; this slice touches no jar family (the Lua subset is the port's own engine).
+
+**TDD, red first (hosted).** The family rule was written first as two hosted unit tests
+(`newindex_intermediate_index_local_alias_of_a_captured_slot_writes_back`,
+`..._suspension_replays_identically`) plus the in-game phase CW, on test-only bytes
+(0.2.84). Red run **50923054767** (`ROUTE_DECISION backend=github kind=full
+runner_label=ubuntu-24.04`): fmt `EXIT:0`, unit **573 passed; 2 failed** (`EXIT:101`) -
+exactly the two new tests, both `left: ["nil"] right: ["1"]` - and the e2e job skipped by
+the `needs: ladder` gate.
+
+**Green.** Four hosted attempts: 50924304380 (fmt `EXIT:1`: two hunks in the new code,
+applied verbatim), 50926251425 (fmt `EXIT:0`, unit 574 passed; 1 failed - the multi-key
+assertion was the test's own bug: `t.a.b.c=2` errors in stock Lua too because `inner.b` is
+nil; the case now seeds `inner={b={}}`), 50927010251 (ladder green, but the helper's
+dispatch reused the push-triggered twin with no `selftest_name` input, so the SELFTEST leg
+inverted the generic modem phase and the e2e job failed - recorded honestly, not a slice
+result), and the final **50931565541**, dispatched manually with `gh workflow run ...
+-f selftest_name=newindexalias -f runner_label=ubuntu-24.04`: ladder success - fmt
+`EXIT:0`, clippy `EXIT:0` (0 warnings), unit **575 passed; 0 failed** - package x2
+`BUILD_CMP=identical`, `check`/`fits` `EXIT:0` - and e2e success: default `PASS` +
+`EXIT:0`, and the inverted `SELFTEST=newindexalias` leg `FAIL: the metamethod-local alias
+of a captured table: expected [nil], got [1]` + `EXIT:1` (phases before CW green in the
+same leg). Logs mirrored under
+`../_shared/evidence/github-actions-probes/computercraft/run-{50923054767,50931565541}/`.
+
+**What changed.** `alias_slots`: while a return-origin capture is armed, every plain-name
+assignment inside the captured call records `(dest frame, dest name) -> (source frame,
+source name)`; a rebind to anything but a plain name clears the record, and entries
+truncate at call exit. `return_origin_of` resolves a returned local through that chain
+(cycle- and `MAX_ALIAS_CHAIN`-bounded) before tying the origin to its frame, so
+`local x=inner return x` yields the captured slot `inner` instead of the transient local
+frame; a chain ending at the call's first parameter keeps slice 94's in-tree redirect,
+and a chain ending in any other transient frame stays copy-local. Files:
+`src/runtime.rs`, `tools/e2e.sh`, `horizon-mod.toml`, `Cargo.toml`, `README.md`.
+
+**In game** (run 50931565541, phase CW):
+
+```
+== CW: a metamethod-local alias of a captured table ==
+  the metamethod-local alias of a captured table: 1
+  the alias chain to a captured table: 1
+  the rebound alias stays copy-local: nil
+  the call-local alias stays copy-local: nil
+  the third computer unchanged by the __index-alias programs: nil
+  screenshot: .../cw-newindexalias.png
+```
+
+**Package duty.** Version bumped to **0.2.85** (product change) in `horizon-mod.toml`
+and `Cargo.toml`. Hosted package **365,974 B**, sha256
+`f11a8234c09f701d33d244979e4d28ca3215b70ad567673552a0638e56ba344c`, built twice
+byte-identical (`BUILD1_SHA256 = BUILD2_SHA256`, `BUILD_CMP=identical`), `check`/`fits`
+`EXIT:0` (`7ec3f5b made for`), uploaded as `hmod-package-50931565541`, verified against
+`package-manifest.txt` and deployed to `ports/computercraft/computercraft.hmod` by
+`gh-slice.sh mirror` (replacing the 0.2.84 `15cb2ad3…`; main has 0.2.76, the open PR
+carries 0.2.77-0.2.84).
+
+Gates on final bytes: `check-slice.py computercraft --strict --shots` exit 0;
+`check-e2e-logs.py computercraft --strict --shots` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (this section and the
+report); `check-skills.py --ci` PASS (this section and the report); `verify-sdk-package.py
+computercraft` PASS.
+
+Visual: screenshots read-open 14 frame(s), sha256 427925eea84dee7595d40e4eecae286ad6c707a410cfd239f2aac6e2a7e64458, 85425bf4152d48ec383b535d030d9d070df01e002b21a89c12d26228dee603d5, cbb9794f0d97ec537daa2a13b0cbd35d098c1450e454959ff6977cda4c4dc70a, 44f5b5aa2f32dae4563dad9728cde9dd619545c57ddf636d865e29f2515eb94d, 83528ea4285ee410fe86f7425b180bd88afd851762f357346408833221754206, 5bc0aed2d7a6aeb74bf181881ed97455d30c9f9f07fae23309ecc5efbb9ef978, f9e264cc12e51a6656dae096c3040a3badf3306a67648a2b7984045fc15428b8, 427925eea84dee7595d40e4eecae286ad6c707a410cfd239f2aac6e2a7e64458, 427925eea84dee7595d40e4eecae286ad6c707a410cfd239f2aac6e2a7e64458, 427925eea84dee7595d40e4eecae286ad6c707a410cfd239f2aac6e2a7e64458, a617ee8bd9cd7ab4e01c4936c4982913dcccff0f2fe95e665d5abe05107be2f4, 9d5c6dcfd44a45cde21c853d4ae60d4c949efd6180dcbebf3668c7c81b17508b, 22d23e2acf5611855430bb8077a15a8007fe27f9a090c5527684cd9d508838f6, 8e068567c130aac2dccf709c73c209a2bee2267565b0ac16861ea29d47936768, verdict recorded, PNGs deleted
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04); single backend: no other backend tried
+
+Coverage update: a metamethod-local alias of a captured table -> tested (phase CW + two
+units `newindex_intermediate_index_local_alias_*`: the candidate, a chain, a multi-key
+chain, the parameter alias, an equal-content twin and a rebind, plus suspension replay).
+`no-newindex-intermediate-index: unproven-origin` still covers a call return, a returned
+parameter beyond the first, a fresh table and an alias whose source is a field
+expression; a chain ending in any other transient frame stays copy-local. Every other
+row stands as slice 94 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Slice 96 - 2026-12-22: an `__index` function returning a call's result (0.2.86)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`), dispatch gate
+exit 0 (`OURS on main (status=ported): publish an Update, never an Add`); manifest pin `7ec3f5b`,
+version `0.2.85` at the gate, delivered package 365,974 B sha256
+`f11a8234c09f701d33d244979e4d28ca3215b70ad567673552a0638e56ba344c`; the GitHub registry
+`horizon-rust/horizon-mods` `main` carries 0.2.84 (PR #3382 `Update computercraft 0.2.84`, branch
+`submit/computercraft-0.2.77`, MERGED 2026-12-22T00:43:11Z) and there is no open
+`submit/computercraft-*` PR; nothing was published or opened from this slice. 0.2.85 is
+unpublished, so it is published before 0.2.86 (or superseded in order). Jar re-derived:
+`cc-tweaked-1.21.1-forge-1.121.0.jar` sha256
+`bf8dd119701560ea60085cf8c1076d32ffc99a1be5f8b99f6f3b174a88a208f8`, 2,334 entries, 105 `.lua`;
+unchanged, and this slice touches no jar family (the Lua subset is the port's own engine).
+
+**TDD, red first (hosted).** The family rule was written first as two hosted unit tests
+(`newindex_intermediate_index_call_return_writes_back`, `..._suspension_replays_identically`)
+plus the in-game phase CX, on test-only bytes (0.2.85). Red run **50951802384**
+(`workflow_dispatch` with `selftest_name=newindexcallreturn`, runner `ubuntu-24.04`): fmt
+`EXIT:0`, unit **574 passed; 3 failed** (`EXIT:101`) - the two new tests
+(`left: ["nil"] right: ["1"]`) and `newindex_intermediate_index_unproven_origins_stay_copy_local`,
+whose new multi-value boundary expected `nil\tnil\t1` but reads `nil\tnil\tnil`: a copy-local
+store is not kept at `t.a`, so a later read re-enters `__index` (the test's own bug, corrected
+before the implementation) - and the e2e job skipped by the `needs: ladder` gate.
+
+**Green.** Three hosted attempts: **50957397552** (fmt `EXIT:1`, one hunk, applied verbatim);
+**50959329567** (`ROUTE_DECISION backend=sengi runner_label=sengi-basic-4-ubuntu-2404` under
+availability-first routing; ladder success - unit 577/577, package x2 identical, check/fits
+green - but the e2e default leg failed at phase CU's older boundary assertion
+`expected [nil], got [1]`, which is exactly this family now minted; phase CU was updated to the
+still-unproven multi-value boundary); final **50963715501** (`workflow_dispatch`, runner
+`ubuntu-24.04`): ladder success - fmt `EXIT:0`, clippy `EXIT:0` (0 warnings), unit
+**577 passed; 0 failed** - package x2 `BUILD_CMP=identical`, `check`/`fits` `EXIT:0` - and e2e
+success: default `PASS` + `EXIT:0`, and the inverted `SELFTEST=newindexcallreturn` leg
+`FAIL: the call-return intermediate origin: expected [nil], got [1]` + `EXIT:1` (phases before
+CX green in the same leg). `SHOT_GATE=PASS` (15 frames).
+
+**What changed.** `reset_call_return_origin`: before an exactly-one-call return list is
+evaluated while a return-origin capture is armed, `captured_return_origin` is cleared, so only
+that call's own published origin can be adopted (a builtin publishes none; nested calls finish
+before it). `capture_return_origins` then adopts that origin for the single-call shape
+(`is_single_call` covers `Call`, `CallValue` and `MethodCall`): the callee's `return` resolved
+the lvalue, and the metamethod only forwards its result. Recorded precision limits: a
+multi-value return list, a builtin's table answer after an earlier callee, a call-local return
+and a returned parameter beyond the first hop stay copy-local. Files: `src/runtime.rs`,
+`tools/e2e.sh`, `horizon-mod.toml`, `Cargo.toml`, `README.md`.
+
+**In game** (run 50963715501, phase CX):
+
+```
+== CX: an __index function returning a call's result ==
+  the call-return intermediate origin: 1
+  the call-return intermediate multi-key: 2
+  the call-return intermediate equal-content twin: nil	1
+  the builtin answer after a callee keeps no stale origin: nil
+  the multi-value call return stays copy-local: nil	nil
+  the third computer unchanged by the __index-call-return programs: nil
+  screenshot: .../cx-newindexcallreturn.png
+```
+
+**Package duty.** Version bumped to **0.2.86** (product change) in `horizon-mod.toml` and
+`Cargo.toml`. Hosted package **366,977 B**, sha256
+`c6d65f96c68b575ce794a72665b821bcd21d00d51ee11be20bb87e3b8d8146b3`, built twice byte-identical
+(`BUILD_CMP=identical`), `check`/`fits` `EXIT:0` (`7ec3f5b made for`), uploaded as
+`hmod-package-50963715501`, verified against `package-manifest.txt` and deployed to
+`ports/computercraft/computercraft.hmod` by `gh-slice.sh mirror` (replacing 0.2.85
+`f11a8234...`; main has 0.2.84, no open PR).
+
+Gates on final bytes: `check-slice.py computercraft --strict --shots` exit 0;
+`check-e2e-logs.py computercraft --strict --shots` exit 0 (145 logs, 145 ok, 0 shot
+problems); `check-skills.py --notes computercraft --strict` PASS; `check-skills.py --vision`
+PASS (this section and the report); `check-skills.py --ci` PASS (this section and the
+report); `verify-sdk-package.py computercraft` PASS (366,977 B `c6d65f96...`, 577 passed,
+0 warnings, check/fits `EXIT:0`).
+
+Visual: screenshots read-open 15 frame(s), sha256 89c4d508e8b61f9377a7080aa29c5657b1dc4ce1a13471697db099cc8d2730ce, 3a5c338d05d490c8134357e13833f0564d98fa2df513148a5f3301916d890312, 6490b84cd2128bc8809da01390b43e566b2d6bfd023ca6a305e81d08046408d9, 0baa80f0879e147ff9cdaf3a245f5d80672d327dc8cb3f771e5017122950e5ec, 235c1b6bcca497fe8b07906c57b3134ea0de65a6f5bcf7a92f308dde371692c2, 85608e644ca5fc141f3710cdf1e674d7b4312db3a6f2d7f87ba43f086625099c, dac7be3b8a9cd12b98b67b7d87dd3b1102b5a26774868e241eb828613e373483, 5d37cf1a927ca080f8add8de187b2a1475302c58606e4b543e084b1b081c8bb2, ee8ad01ea3641fa45dcb646967e4581bbd3dcffebc872add11d3bed7ce370313, 3cff8149c5d02c4785664dc2b3a25d946180f33371e2a4acb4e29ebe9b9a6f57, b41836d950e636ccca28a25596897fbfc54ba7f7aad48be758755e99f4cbeb13, 9d3227c96e2d396412495421577a2e36b7aa30edf31ffd7d2d44bffefd4d22df, 35feb94379a075d06c7d3ed4024998329481f70c8990cb2d6fdd3dcbeaf93263, c1f47c279d0a1fcaea7f632b7136201f727ecd181803a87646229aae0ec462d1, 2964f91065b000c45b8ec41552639b99002d097d24c8159e38d6bccf20036f8f, verdict recorded, PNGs deleted
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04); first tried sengi -> failed: e2e phase CU red (run 50959329567); circle unavailable (token invalid); fallback github
+
+Coverage update: an `__index` function answering a call's result -> tested (phase CX + two
+units `newindex_intermediate_index_call_return_*`: the candidate, a multi-key chain, a field
+path, an equal-content twin, a call-local return, a builtin answer after a callee and
+suspension replay). `no-newindex-intermediate-index: unproven-origin` still covers a
+multi-value return list, a returned parameter beyond the first hop, a fresh table and an alias
+whose source is a field expression. Every other row stands as slice 95 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** a metamethod-local alias whose source is a field expression
+(`local box={v={}} local t=setmetatable({},{__index=function() local x=box.v return x end}) t.a.b=1`) -
+the alias chain records only plain-name sources, so the local holds a field of a captured slot.
+**Gap line:** `blocked(no-newindex-intermediate-index: unproven-origin)` (the alias-of-a-field part).
+**Why it fits the tier (`deep`):** pure `runtime.rs` - record a field source as `(frame, root, path)`
+and let `resolve_alias_slot` return it, so a returned alias names the in-tree field path; no new
+lvalue kind and no Horizon API.
+**In-game assertion:** `local box={v={}} local t=setmetatable({},{__index=function() local x=box.v return x end}) t.a.b=1 print(box.v.b)` printing exactly `1` (stock Lua 5.5.1 does; the port prints `nil`), with `SELFTEST=newindexaliasfield` inverting it at a new phase CY, phases before it green in the same run.

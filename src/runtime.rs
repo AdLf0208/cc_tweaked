@@ -600,11 +600,29 @@ pub fn run_events_with(
         rng_state: RANDOM_DEFAULT_SEED,
         capture_first_param: false,
         captured_first_param: None,
+        capture_return_origin: false,
+        captured_return_origin: None,
+        return_origin_stack: Vec::new(),
+        alias_slots: Vec::new(),
+        intermediate_redirect_depth: 0,
         pcall_tracks: Vec::new(),
         pending_param_tracks: None,
+        pending_param_fields: None,
+        pending_param_snapshot_fields: None,
+        pending_param_snapshot_ordinary: None,
+        pending_vararg_tracks: None,
         last_call_return_tracks: Vec::new(),
         call_return_frames: Vec::new(),
         return_track_stack: Vec::new(),
+        last_call_return_provenances: Vec::new(),
+        call_provenance_frames: Vec::new(),
+        return_provenance_stack: Vec::new(),
+        last_call_return_snapshot_fields: Vec::new(),
+        call_snapshot_field_frames: Vec::new(),
+        return_snapshot_field_stack: Vec::new(),
+        index_key_values: BTreeMap::new(),
+        arm_receiver_track: None,
+        method_receiver_returns: BTreeMap::new(),
         coroutine_stack: Vec::new(),
         next_thread_id: 1,
         redirect: RedirectTarget::Native,
@@ -3198,6 +3216,11 @@ fn contains_function_table(table: &LuaTable) -> bool {
 /// by a program, since owned copies cannot cycle). The subset's bound.
 const MAX_INDEX_CHAIN: usize = 100;
 
+/// How many same-frame alias hops a returned local may be resolved through
+/// (slice 95). A cycle is detected separately, so this only bounds
+/// pathological data; real chains are a handful of names.
+const MAX_ALIAS_CHAIN: usize = 64;
+
 /// The raw metamethod `name` of `value`'s metatable, or `nil` — the lookup
 /// every consultation point (`__index`, `__add`, `__call`) shares. Only a
 /// table can carry one in this subset.
@@ -4015,6 +4038,32 @@ type FieldProvenances = Vec<(Vec<Value>, Vec<usize>)>;
 /// (local name, path, track indices).
 type LocalFieldRegistrations = Vec<(String, Vec<Value>, Vec<usize>)>;
 
+/// Slice 66: one evaluated explist with provenance: the values, the
+/// slice-45 tracks each value arrived through, and the field
+/// provenances each table expression minted or named (path from the
+/// value's root table, track indices). Slice 67 also reads a literal
+/// name-rooted argument's registered fields (slice 63's
+/// `named_field_provenances`). All three are aligned by value index
+/// after last-slot expansion; a value without fields carries an empty
+/// list. A call leaf's tracks are captured while its return tracks are
+/// still the just-published ones, because `last_call_return_tracks`
+/// only holds the most recent call.
+struct TrackedList {
+    values: Vec<Value>,
+    tracks: Vec<Vec<usize>>,
+    fields: Vec<FieldProvenances>,
+    /// Slice 81: the root-snapshot field paths each value arrived with (a
+    /// call result's publication, captured per expression - the next call
+    /// overwrites `last_call_return_snapshot_fields`), aligned by value
+    /// index like `fields`.
+    snapshot_fields: Vec<FieldProvenances>,
+}
+
+/// Slice 67: pending parameter field mirrors for the next
+/// `call_function` entry - (parameter index, path from the argument's
+/// root table, track indices).
+type ParamFieldMirrors = Vec<(usize, Vec<Value>, Vec<usize>)>;
+
 struct PcallTrack {
     slots: Vec<(Frame, String)>,
     /// Slice 47: same-frame table fields whose value originated from
@@ -4026,7 +4075,90 @@ struct PcallTrack {
     /// snapshots onto this track exactly like a plain tracked slot;
     /// a whole-field rebind untracks it. Transient like `slots`.
     fields: Vec<(Frame, String, Vec<Value>)>,
+    /// Slice 78: field paths under a root slot that hold a copy of this
+    /// track's table but ride the root's whole-value snapshot instead of a
+    /// same-frame registration (`o = x; o.v = x`) - the shape
+    /// `register_field_in_tracks` deliberately keeps out of `fields`,
+    /// because synchronising such a field would clobber the root's sibling
+    /// fields. Never synchronised; read only to publish a returned root's
+    /// field paths to a method-call-result receiver
+    /// (`snapshot_field_provenances`). Transient like `fields`.
+    snapshot_fields: Vec<(Frame, String, Vec<Value>)>,
     snapshot: Option<Value>,
+}
+
+/// Slice 57: one live call's vararg pack — its values and, per
+/// value, the tracks each arrived through at the method door
+/// (empty from every other door).
+type VarargPack = (Vec<Value>, Vec<Vec<usize>>);
+
+/// Slice 85: how a proved whole-receiver return writes its sorted copy back.
+/// A plain-name receiver reuses slice 83's assignment door; an indexed
+/// receiver carries the field path resolved when the method door armed it,
+/// reused verbatim - never re-resolved, so a key rebound after the read
+/// cannot redirect the copy.
+#[derive(Debug, Clone)]
+enum ReceiverTarget {
+    Plain,
+    Field(Frame, String, Vec<Value>),
+}
+
+/// Slice 93: the lvalue a returned value came from - a plain-name root and the
+/// key path resolved below it at the `return` statement. It is the owned-value
+/// stand-in for the reference stock Lua hands back from a metamethod: applying
+/// a redirected write there keeps an assignment through an `__index`-provided
+/// intermediate observable. Captured only while `capture_return_origin` is
+/// armed; a captured frame is applied by path, a local of the call is
+/// transient and never adopted, and the call's own first parameter only
+/// redirects the walk it aliases (slice 94, [`Machine::set_index_value_at`]).
+#[derive(Debug, Clone)]
+struct IndexOrigin {
+    frame: Frame,
+    root: String,
+    path: Vec<Value>,
+    /// Slice 94: the origin is the dispatched function's own first parameter.
+    /// A parameter frame is transient, so a redirect there is valid only when
+    /// the answered table is the base the assignment walk holds in the tree
+    /// (then the parameter aliases that in-tree entry, stock Lua's reference);
+    /// a captured slot carries no such restriction and is applied by path.
+    first_parameter: bool,
+}
+
+/// Slice 97: the lvalue a same-frame alias read its value from - a plain
+/// slot (`path` empty) or a resolved field path below `root`, with the
+/// path ordered from `root` down to the aliased slot.
+#[derive(Debug, Clone)]
+struct AliasSource {
+    frame: Frame,
+    root: String,
+    path: Vec<Value>,
+}
+
+/// Slice 93: the write an assignment intermediate redirects when a
+/// function-form `__index` answered a table from a resolvable lvalue. Applied
+/// after the assignment root is written back, at the origin's own path.
+struct PendingIndexWrite {
+    origin: IndexOrigin,
+    /// The keys left below the origin, the current one included.
+    keys: Vec<Value>,
+    value: Value,
+    /// The table the metamethod answered: the origin must still hold it when
+    /// the write applies, so a rebind between answer and write declines and
+    /// the write stays copy-local.
+    answered: Value,
+}
+
+/// Slice 86: a path-usable index key exactly as an index read evaluated
+/// it. Only scalars whose equality is exact are path elements - a string, a
+/// number or a boolean names exactly one Lua key - so a recorded path can
+/// never resolve to a different field. A table/function/thread key is
+/// recorded as no key at all: this subset's value equality is content, and
+/// Lua keys tables by identity.
+#[derive(Debug, Clone, PartialEq)]
+enum PathKey {
+    Str(String),
+    Number(f64),
+    Bool(bool),
 }
 
 struct Machine<'a> {
@@ -4043,8 +4175,11 @@ struct Machine<'a> {
     /// call to a `...` function, `None` for any other call. Transient to one
     /// execution pass — never stored or snapshotted; a suspension abandons
     /// the pass whole and replay re-derives every pack from the already
-    /// evaluated argument lists, exactly as it re-derives scopes.
-    vararg_stack: Vec<Option<Vec<Value>>>,
+    /// evaluated argument lists, exactly as it re-derives scopes. Slice 57:
+    /// each pack also carries, per value, the tracks that value arrived
+    /// through at the method door (see `pending_vararg_tracks`); other
+    /// doors leave them empty, keeping their vararg shapes copy-local.
+    vararg_stack: Vec<Option<VarargPack>>,
     /// The `math.random` generator's state (slice 29): transient to one
     /// execution pass like `steps` and `cursor`, never stored or
     /// snapshotted. A pass starts from [`RANDOM_DEFAULT_SEED`] and
@@ -4073,6 +4208,37 @@ struct Machine<'a> {
     /// `capture_first_param` was set. Nested calls finish first, so when
     /// the dispatched metamethod returns this holds *its* parameter.
     captured_first_param: Option<Value>,
+    /// Slice 93: arms the return-origin capture while an assignment
+    /// intermediate is resolved through a function-form `__index`: a
+    /// `return <name>` (or a resolved index path) records the lvalue it
+    /// read, so the assignment applies there instead of to the owned copy
+    /// the metamethod answered. Transient like `capture_first_param`.
+    capture_return_origin: bool,
+    /// Slice 93: the first returned value's lvalue origin, recorded by the
+    /// most recently finished call while `capture_return_origin` was set.
+    /// Nested calls finish first, so the dispatched metamethod's own
+    /// answer remains. Slice 96: an exactly-one-call return keeps the
+    /// callee's origin (the only candidate after a reset), so forwarding a
+    /// captured slot through a call still names it.
+    captured_return_origin: Option<IndexOrigin>,
+    /// Slice 93: per live Lua call, the origins of its returned values,
+    /// filled by its `return` statement and popped by `call_function` at
+    /// exit - the lvalue twin of `return_track_stack`.
+    return_origin_stack: Vec<Vec<Option<IndexOrigin>>>,
+    /// Slice 95/97: while a return-origin capture is armed, each plain-name
+    /// assignment inside the captured call records the lvalue its value was
+    /// read from (`dest frame`, `dest name` -> [`AliasSource`]), so a
+    /// returned local resolves through the same-frame alias chain to the
+    /// captured frame (or first parameter) and field path that owns its
+    /// table. A later rebind of the destination replaces or clears the
+    /// record; entries are truncated when the call ends. Transient to one
+    /// pass like `captured_return_origin`.
+    alias_slots: Vec<(Frame, String, AliasSource)>,
+    /// Slice 93: how many redirected intermediate writes are being applied
+    /// right now. Bounds the lvalue chain at the read path's own
+    /// [`MAX_INDEX_CHAIN`], so a pathological metamethod loop declines
+    /// instead of recursing without end.
+    intermediate_redirect_depth: usize,
     /// Slice 45: the live `pcall` write-back tracks, innermost last
     /// (stack discipline: nested pcalls push and pop their own).
     /// Transient to one pass like `captured_first_param`.
@@ -4086,6 +4252,40 @@ struct Machine<'a> {
     /// tracked slot's current value (metamethod, coroutine and
     /// iterator entries, where no argument expression exists).
     pending_param_tracks: Option<Vec<(usize, usize)>>,
+    /// Slice 67: the (parameter index, field path, track indices) mirrors
+    /// for the very next `call_function` entry, set by the named call door
+    /// from its argument expressions' registered field provenances and
+    /// consumed at that entry: the parameter named by each entry registers
+    /// the field path in those tracks, so `return b.v` can carry a field
+    /// registered under the caller's root (`get(box)`). Removed again when
+    /// the call ends. `None` at every other door.
+    pending_param_fields: Option<ParamFieldMirrors>,
+    /// Slice 78: the root-snapshot field paths for the very next
+    /// `call_function` entry, set only by the method door when its receiver
+    /// is a call result (the returned root's fields that ride the whole-root
+    /// snapshot). Registered into the parameter frame **forcing past** the
+    /// root-tracked guard of [`Self::register_field_in_tracks`]: the
+    /// receiver slot is already registered in the same track, which the
+    /// ordinary mirror skips. Removed with the other mirrors when the call
+    /// ends.
+    pending_param_snapshot_fields: Option<ParamFieldMirrors>,
+    /// Slice 80: the root-snapshot field paths a plain named call mirrors
+    /// onto its parameters (a `Name`/`Index` argument whose root stands in a
+    /// track beside a snapshot field). Registered through the ordinary
+    /// [`Self::register_field_in_tracks`], so a parameter that is itself a
+    /// tracked slot keeps the path on the root's snapshot channel and a
+    /// `return param` forwards it. Removed with the other mirrors when the
+    /// call ends. `None` at every other door.
+    pending_param_snapshot_ordinary: Option<ParamFieldMirrors>,
+    /// Slice 57: the per-argument track lists for the very next
+    /// `call_function` entry, aligned with its full argument list
+    /// (receiver first), set ONLY by the method door beside
+    /// `pending_param_tracks` and consumed at that entry to build
+    /// the vararg pack's tracks (`arguments[params.len()..]`, the
+    /// values' own slicing). Slice 58: doors without this channel
+    /// derive pack tracks from `pending_param_tracks`
+    /// registrations instead (see `call_function`).
+    pending_vararg_tracks: Option<Vec<Vec<usize>>>,
     /// Slice 46: the per-return-value track lists of the most
     /// recently completed `call_multi`, published by its wrapper for
     /// the explist evaluators that capture them immediately after
@@ -4110,6 +4310,50 @@ struct Machine<'a> {
     /// see [`Self::evaluate_list_tracked`]). Popped by
     /// `call_function` at exit — empty for a fall-off-the-end call.
     return_track_stack: Vec<Vec<Vec<usize>>>,
+    /// Slice 62: parallel provenance frames (constructor-return
+    /// element provenances), mirroring the three slot-track frames
+    /// above: per live call, per `call_multi`, and the last
+    /// published call's, aligned with its returned values.
+    last_call_return_provenances: Vec<FieldProvenances>,
+    call_provenance_frames: Vec<Vec<FieldProvenances>>,
+    return_provenance_stack: Vec<Vec<FieldProvenances>>,
+    /// Slice 78: parallel provenance frames for root-snapshot fields (a
+    /// field under a tracked root, see [`PcallTrack::snapshot_fields`]),
+    /// mirroring the three provenance frames above exactly: per live call,
+    /// per `call_multi`, and the last published call's, aligned with its
+    /// returned values. Kept apart from `last_call_return_provenances` so
+    /// the general returns (a local receiving a returned field, a pcall
+    /// field argument) keep their pinned copy-local shapes; only the
+    /// method-call-result receiver door reads this channel.
+    last_call_return_snapshot_fields: Vec<FieldProvenances>,
+    call_snapshot_field_frames: Vec<Vec<FieldProvenances>>,
+    return_snapshot_field_stack: Vec<Vec<FieldProvenances>>,
+    /// Slice 76: the evaluated key of every index expression this pass
+    /// read, keyed by the key expression's address (the AST outlives the
+    /// pass, so the address is a stable identity). Slice 86: recorded for
+    /// **every** key expression, not only a call key, so the arming-time
+    /// path resolver reuses the key the read actually used instead of
+    /// re-reading a live slot or a later evaluation. A key that is not a
+    /// path element (a table, a function, a thread, nil) records `None`,
+    /// which clears any earlier scalar record for the same expression
+    /// instead of leaving it stale. Transient to one pass like
+    /// `last_call_return_tracks`; a replay re-derives every entry.
+    index_key_values: BTreeMap<usize, Option<PathKey>>,
+    /// Slice 83: the address ([`Self::expr_address`]) of the method-call
+    /// expression whose plain-name receiver the `pcall` door is about to
+    /// evaluate as its protected table builtin's target argument. Set
+    /// around that argument list's evaluation and read by the method
+    /// door, which arms a receiver track for it. Transient to one pass.
+    arm_receiver_track: Option<usize>,
+    /// Slice 83: the method-call expressions this pass proved to return
+    /// their whole receiver (the receiver track armed for them rode their
+    /// first return value), consumed by the builtin write-back so it can
+    /// write the mutated copy into the receiver's slot. Slice 85: the entry
+    /// also carries how to write back - a plain-name receiver keeps slice
+    /// 83's assignment door, an indexed one carries the field path resolved
+    /// at arming time and reused verbatim (never re-resolved). Transient to
+    /// one pass like `index_key_values`; a replay re-derives every entry.
+    method_receiver_returns: BTreeMap<usize, ReceiverTarget>,
     /// Where `print` and the `term.*` builtins write (slice 36):
     /// transient to one pass, starting native; `term.redirect` swaps it
     /// and replay re-derives the swap from the chunk text.
@@ -4690,10 +4934,19 @@ impl Machine<'_> {
     /// the same wording, as a runtime error rather than a silent pack.
     fn vararg_values(&self) -> FlowResult<Vec<Value>> {
         match self.vararg_stack.last() {
-            Some(Some(pack)) => Ok(pack.clone()),
+            Some(Some((pack, _))) => Ok(pack.clone()),
             _ => Err(
                 LuaError::runtime(self.line, "cannot use '...' outside a vararg function").into(),
             ),
+        }
+    }
+
+    /// Slice 57: the innermost pack's per-value tracks, aligned
+    /// with `vararg_values`; empty for a trackless door's pack.
+    fn vararg_tracks(&self) -> Vec<Vec<usize>> {
+        match self.vararg_stack.last() {
+            Some(Some((_, tracks))) => tracks.clone(),
+            _ => Vec::new(),
         }
     }
 
@@ -4728,22 +4981,32 @@ impl Machine<'_> {
     /// name bound to a tracked slot contributes that slot's tracks;
     /// a call contributes its published return tracks (every value
     /// of a last-slot call, the first value of a truncated one);
-    /// `...` contributes none (the pack is values, not slots:
+    /// `...` contributes its pack's tracks (slice 57, method door
+    /// only; other doors' packs are trackless:
     /// `blocked(pcall-table-writeback: call-return-alias:
-    /// vararg-return)`). With no live track every list is empty and
-    /// the values are exactly `evaluate_list`'s.
-    fn evaluate_list_tracked(
-        &mut self,
-        values: &[Expr],
-    ) -> FlowResult<(Vec<Value>, Vec<Vec<usize>>)> {
+    /// vararg-return)`). Slice 66: a table constructor also carries the
+    /// field provenances it minted, captured during evaluation because
+    /// a call's return tracks are published only until the next call.
+    /// With no live track every list is empty and the values are
+    /// exactly `evaluate_list`'s.
+    fn evaluate_list_tracked(&mut self, values: &[Expr]) -> FlowResult<TrackedList> {
         let tracking = !self.pcall_tracks.is_empty();
         let mut resolved: Vec<Value> = Vec::new();
         let mut tracks: Vec<Vec<usize>> = Vec::new();
+        let mut fields: Vec<FieldProvenances> = Vec::new();
+        let mut snapshot_fields: Vec<FieldProvenances> = Vec::new();
         for (index, expression) in values.iter().enumerate() {
             let last = index + 1 == values.len();
             if last && matches!(expression, Expr::Vararg) {
                 let pack = self.vararg_values()?;
-                tracks.extend(vec![Vec::new(); pack.len()]);
+                // Slice 57: a method-door pack carries its values'
+                // tracks; other doors' packs are trackless and
+                // contribute empty lists as before.
+                let mut pack_tracks = self.vararg_tracks();
+                pack_tracks.resize(pack.len(), Vec::new());
+                tracks.extend(pack_tracks);
+                fields.extend(vec![Vec::new(); pack.len()]);
+                snapshot_fields.extend(vec![Vec::new(); pack.len()]);
                 resolved.extend(pack);
                 continue;
             }
@@ -4759,21 +5022,78 @@ impl Machine<'_> {
                     answered_tracks.resize(answered.len(), Vec::new());
                     answered_tracks.truncate(answered.len());
                     tracks.extend(answered_tracks);
+                    // Slice 68: the call's returned field provenances
+                    // ride beside its slot tracks, aligned by value
+                    // index, so a receiving local can register them.
+                    let mut answered_fields = self.last_call_return_provenances.clone();
+                    answered_fields.resize(answered.len(), Vec::new());
+                    answered_fields.truncate(answered.len());
+                    fields.extend(answered_fields);
+                    // Slice 81: its root-snapshot publication rides beside
+                    // them, captured now because the next call overwrites it.
+                    let mut answered_snapshots = self.last_call_return_snapshot_fields.clone();
+                    answered_snapshots.resize(answered.len(), Vec::new());
+                    answered_snapshots.truncate(answered.len());
+                    snapshot_fields.extend(answered_snapshots);
                 } else {
                     tracks.extend(vec![Vec::new(); answered.len()]);
+                    fields.extend(vec![Vec::new(); answered.len()]);
+                    snapshot_fields.extend(vec![Vec::new(); answered.len()]);
                 }
                 resolved.extend(answered);
+                continue;
+            }
+            if tracking && let Expr::Table(constructor) = expression {
+                let mut found: FieldProvenances = Vec::new();
+                // The plain path would have ticked once inside `evaluate`.
+                self.tick()?;
+                let value = self.evaluate_table(constructor, &[], Some(&mut found))?;
+                tracks.push(self.expr_value_tracks(expression, &value));
+                fields.push(found);
+                snapshot_fields.push(Vec::new());
+                resolved.push(value);
                 continue;
             }
             let value = self.evaluate(expression)?;
             if tracking {
                 tracks.push(self.expr_value_tracks(expression, &value));
+                // Slice 67: a literal name-rooted argument also carries the
+                // registered field provenances below it (box -> [v]), which
+                // the named call door mirrors onto its parameter.
+                // Slice 68: a call in a non-last slot keeps its first
+                // return value's field provenances the same way.
+                let mut found = FieldProvenances::new();
+                let mut snapshot = FieldProvenances::new();
+                if matches!(value, Value::Table(_)) {
+                    match expression {
+                        Expr::Call { .. } | Expr::CallValue { .. } | Expr::MethodCall { .. } => {
+                            if let Some(first) = self.last_call_return_provenances.first() {
+                                found = first.clone();
+                            }
+                            // Slice 81: the same per-expression capture on
+                            // the root-snapshot channel.
+                            if let Some(first) = self.last_call_return_snapshot_fields.first() {
+                                snapshot = first.clone();
+                            }
+                        }
+                        _ => self.named_field_provenances(expression, &[], &mut found),
+                    }
+                }
+                fields.push(found);
+                snapshot_fields.push(snapshot);
             } else {
                 tracks.push(Vec::new());
+                fields.push(Vec::new());
+                snapshot_fields.push(Vec::new());
             }
             resolved.push(value);
         }
-        Ok((resolved, tracks))
+        Ok(TrackedList {
+            values: resolved,
+            tracks,
+            fields,
+            snapshot_fields,
+        })
     }
 
     /// Slice 46: the tracks a single evaluated expression's value
@@ -4788,14 +5108,19 @@ impl Machine<'_> {
                 .unwrap_or_default(),
             // Slice 47: a registered field read carries the field's
             // tracks (a local alias, a same-frame closure's return).
-            Expr::Index { .. } if matches!(value, Value::Table(_)) => {
-                Self::literal_index_path(expression)
-                    .and_then(|(root, path)| {
-                        self.slot_frame(&root)
-                            .map(|frame| self.tracks_of_field(&frame, &root, &path))
-                    })
-                    .unwrap_or_default()
-            }
+            // Slice 62: an index into a call result carries the
+            // element provenance the call's constructor return
+            // published (see `call_index_tracks`).
+            // Slice 74: the path resolves a plain-name key at the read
+            // exactly as the return's named publication does, so
+            // `local k = 'v' return b[k]` carries the field's tracks.
+            Expr::Index { .. } if matches!(value, Value::Table(_)) => self
+                .resolved_index_path(expression)
+                .and_then(|(root, path)| {
+                    self.slot_frame(&root)
+                        .map(|frame| self.tracks_of_field(&frame, &root, &path))
+                })
+                .unwrap_or_else(|| self.call_index_tracks(expression)),
             Expr::Call { .. } | Expr::CallValue { .. } | Expr::MethodCall { .. } => self
                 .last_call_return_tracks
                 .first()
@@ -4805,11 +5130,51 @@ impl Machine<'_> {
         }
     }
 
+    /// Slice 62: the tracks of an indexed element of the most
+    /// recently published call's constructor return. The index
+    /// chain must end at a call base with literal Str/Number keys
+    /// (computed keys decline); the base call truncated to its
+    /// first return value, so only that value's provenances apply.
+    fn call_index_tracks(&self, expression: &Expr) -> Vec<usize> {
+        let mut keys: Vec<Value> = Vec::new();
+        let mut at = expression;
+        loop {
+            match at {
+                Expr::Index { base, key } => {
+                    keys.push(match &**key {
+                        Expr::Str(text) => Value::Str(text.clone()),
+                        Expr::Number(number) => Value::Number(*number),
+                        _ => return Vec::new(),
+                    });
+                    at = base;
+                }
+                Expr::Call { .. } | Expr::CallValue { .. } | Expr::MethodCall { .. } => {
+                    keys.reverse();
+                    let Some(first) = self.last_call_return_provenances.first() else {
+                        return Vec::new();
+                    };
+                    return first
+                        .iter()
+                        .find(|(path, _)| *path == keys)
+                        .map(|(_, tracks)| tracks.clone())
+                        .unwrap_or_default();
+                }
+                _ => return Vec::new(),
+            }
+        }
+    }
+
     /// Slice 46: empties the innermost return-track frame — the
     /// answers of the builtin, coroutine and `pcall` doors carry no
     /// slot tracks (their blocked parts are recorded in the probe).
     fn clear_top_return_frame(&mut self) {
         if let Some(frame) = self.call_return_frames.last_mut() {
+            frame.clear();
+        }
+        if let Some(frame) = self.call_provenance_frames.last_mut() {
+            frame.clear();
+        }
+        if let Some(frame) = self.call_snapshot_field_frames.last_mut() {
             frame.clear();
         }
     }
@@ -4834,27 +5199,68 @@ impl Machine<'_> {
             let answered = std::mem::take(frame);
             let mut shifted = vec![Vec::new()];
             for tracks in answered {
-                let mut forwarded: Vec<usize> = Vec::new();
-                let push = |index: usize, forwarded: &mut Vec<usize>| {
-                    if !forwarded.contains(&index) {
-                        forwarded.push(index);
-                    }
-                };
-                for track in tracks {
-                    match own_track {
-                        Some(own) if track == own => {
-                            for &replacement in own_tracks {
-                                push(replacement, &mut forwarded);
-                            }
-                        }
-                        Some(own) if track > own => push(track - 1, &mut forwarded),
-                        _ => push(track, &mut forwarded),
-                    }
-                }
-                shifted.push(forwarded);
+                shifted.push(Self::remap_track_list(&tracks, own_track, own_tracks));
             }
             *frame = shifted;
         }
+        // Slice 62: provenances shift past the status slot exactly
+        // as slot tracks do (same remap per entry).
+        if let Some(frame) = self.call_provenance_frames.last_mut() {
+            let answered = std::mem::take(frame);
+            let mut shifted = vec![Vec::new()];
+            for provenances in answered {
+                shifted.push(
+                    provenances
+                        .into_iter()
+                        .map(|(path, tracks)| {
+                            (path, Self::remap_track_list(&tracks, own_track, own_tracks))
+                        })
+                        .collect(),
+                );
+            }
+            *frame = shifted;
+        }
+        // Slice 78: the root-snapshot channel shifts identically.
+        if let Some(frame) = self.call_snapshot_field_frames.last_mut() {
+            let answered = std::mem::take(frame);
+            let mut shifted = vec![Vec::new()];
+            for provenances in answered {
+                shifted.push(
+                    provenances
+                        .into_iter()
+                        .map(|(path, tracks)| {
+                            (path, Self::remap_track_list(&tracks, own_track, own_tracks))
+                        })
+                        .collect(),
+                );
+            }
+            *frame = shifted;
+        }
+    }
+
+    fn remap_track_list(
+        tracks: &[usize],
+        own_track: Option<usize>,
+        own_tracks: &[usize],
+    ) -> Vec<usize> {
+        let mut forwarded: Vec<usize> = Vec::new();
+        let push = |index: usize, forwarded: &mut Vec<usize>| {
+            if !forwarded.contains(&index) {
+                forwarded.push(index);
+            }
+        };
+        for &track in tracks {
+            match own_track {
+                Some(own) if track == own => {
+                    for &replacement in own_tracks {
+                        push(replacement, &mut forwarded);
+                    }
+                }
+                Some(own) if track > own => push(track - 1, &mut forwarded),
+                _ => push(track, &mut forwarded),
+            }
+        }
+        forwarded
     }
 
     /// The table builtin a named callee denotes *directly*: a minted
@@ -4890,10 +5296,16 @@ impl Machine<'_> {
     /// on an error, so a stale publication is never read).
     fn call_multi(&mut self, expression: &Expr) -> FlowResult<Vec<Value>> {
         self.call_return_frames.push(Vec::new());
+        self.call_provenance_frames.push(Vec::new());
+        self.call_snapshot_field_frames.push(Vec::new());
         let called = self.call_multi_inner(expression);
         let frame = self.call_return_frames.pop().unwrap_or_default();
+        let provenances = self.call_provenance_frames.pop().unwrap_or_default();
+        let snapshot_fields = self.call_snapshot_field_frames.pop().unwrap_or_default();
         if called.is_ok() {
             self.last_call_return_tracks = frame;
+            self.last_call_return_provenances = provenances;
+            self.last_call_return_snapshot_fields = snapshot_fields;
         }
         called
     }
@@ -4901,11 +5313,54 @@ impl Machine<'_> {
     fn call_multi_inner(&mut self, expression: &Expr) -> FlowResult<Vec<Value>> {
         match expression {
             Expr::Call { callee, args } => {
+                // Slice 83: a method call on a plain name as the protected
+                // table builtin's target argument may write its sorted copy
+                // back into the receiver. The method door arms one receiver
+                // track for exactly that expression (by its AST address),
+                // and the target's own return decides whether the mutation
+                // lands there - never a content match, because owned tables
+                // have no identity at the write-back point.
+                let protected_builtin = match args.first() {
+                    // A stored builtin local, or a dotted name path.
+                    Some(Expr::Name(name)) => self.direct_table_builtin(name).is_some(),
+                    // `table.sort` as a value is an index of the library
+                    // table (the parser emits `Index` for every dot).
+                    Some(Expr::Index { base, key }) => match (&**base, &**key) {
+                        (Expr::Name(root), Expr::Str(field)) => {
+                            self.resolved_callee(root).is_none()
+                                && table_builtin_of(field).is_some()
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                self.arm_receiver_track = if callee == "pcall"
+                    && self.resolved_callee("pcall").is_none()
+                    && protected_builtin
+                    && let Some(target @ Expr::MethodCall { base, .. }) = args.get(1)
+                    && matches!(&**base, Expr::Name(_) | Expr::Index { .. })
+                {
+                    Some(Self::expr_address(target))
+                } else {
+                    None
+                };
                 // Slice 48: evaluate the argument list with provenance
                 // so a nested call argument registers this callee's
                 // parameter from its own return tracks; the values are
                 // exactly `evaluate_list`'s.
-                let (arguments, arg_tracks) = self.evaluate_list_tracked(args)?;
+                let tracked = self.evaluate_list_tracked(args);
+                self.arm_receiver_track = None;
+                let tracked = tracked?;
+                let (arguments, arg_tracks) = (tracked.values, tracked.tracks);
+                // Slice 67: the argument expressions' registered field
+                // provenances (box -> [v], a constructor leaf's minted
+                // path) travel beside the slot tracks, for the callee's
+                // parameter frame to mirror at entry.
+                let arg_fields = tracked.fields;
+                // Slice 81: the argument expressions' captured root-snapshot
+                // paths (a call result's publication, read at evaluation time)
+                // travel beside them for the same mirror.
+                let arg_snapshot_fields = tracked.snapshot_fields;
                 // Slice 44: a `pcall` whose callee value is a table
                 // builtin or a function, with the mutated table passed
                 // as a plain-name argument, writes the mutation back to
@@ -4914,7 +5369,8 @@ impl Machine<'_> {
                 // shadows the builtin and keeps the plain door.
                 if callee == "pcall"
                     && self.resolved_callee("pcall").is_none()
-                    && let Some(answered) = self.pcall_writeback(&arguments, args, &arg_tracks)?
+                    && let Some(answered) =
+                        self.pcall_writeback(&arguments, args, &arg_tracks, &arg_fields)?
                 {
                     return Ok(answered);
                 }
@@ -4994,9 +5450,60 @@ impl Machine<'_> {
                 // itself: a plain name or registered field contributes
                 // its slot's tracks, a nested call its returned
                 // tracks, slot-precisely and never by content.
+                // Slice 67: the same evaluation's field provenances ride
+                // beside them, mirrored onto the parameter frame at entry.
                 self.pending_param_tracks = Some(Self::pending_tracks_from_values(&arg_tracks));
+                self.pending_param_fields = Some(
+                    arg_fields
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(index, fields)| {
+                            fields
+                                .iter()
+                                .map(move |(path, tracks)| (index, path.clone(), tracks.clone()))
+                        })
+                        .collect(),
+                );
+                // Slice 80: a Name/Index argument standing on a tracked root
+                // with snapshot fields mirrors those paths onto its parameter
+                // too, through the ordinary registration (a parameter that is
+                // a tracked slot keeps them on the snapshot channel, so a
+                // `return param` can forward them).
+                // Slice 81: a Call argument mirrors the snapshot paths captured
+                // when it was evaluated - the exact per-expression mechanism the
+                // field channel above already uses - so `d(d(o))` forwards the
+                // inner call's returned root instead of losing it to the next
+                // call's publication.
+                let mut arg_snapshots: ParamFieldMirrors = Vec::new();
+                for (index, expression) in args.iter().enumerate() {
+                    if !matches!(arguments.get(index), Some(Value::Table(_))) {
+                        continue;
+                    }
+                    match expression {
+                        Expr::Name(_) | Expr::Index { .. } => {
+                            let mut found = FieldProvenances::new();
+                            self.snapshot_field_provenances(expression, &[], &mut found);
+                            for (path, tracks) in found {
+                                arg_snapshots.push((index, path, tracks));
+                            }
+                        }
+                        Expr::Call { .. } | Expr::CallValue { .. } | Expr::MethodCall { .. } => {
+                            for (path, tracks) in
+                                arg_snapshot_fields.get(index).cloned().unwrap_or_default()
+                            {
+                                arg_snapshots.push((index, path, tracks));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !arg_snapshots.is_empty() {
+                    self.pending_param_snapshot_ordinary = Some(arg_snapshots);
+                }
                 let called = self.call_named_multi(callee, &arguments);
                 self.pending_param_tracks = None;
+                self.pending_param_fields = None;
+                self.pending_param_snapshot_ordinary = None;
                 let answered = called?;
                 // Slice 26 write-back: tables are values here, so the
                 // `setmetatable` builtin attaches to a copy and answers it;
@@ -5030,7 +5537,8 @@ impl Machine<'_> {
                 let callee_value = self.evaluate(callee)?;
                 // Slice 48: the computed-callee twin of the named
                 // door's tracked argument evaluation.
-                let (arguments, arg_tracks) = self.evaluate_list_tracked(args)?;
+                let tracked = self.evaluate_list_tracked(args)?;
+                let (arguments, arg_tracks) = (tracked.values, tracked.tracks);
                 // The computed-callee twin of the named write-back above:
                 // `local f = table.sort; f(t)` mutates `t` exactly as the
                 // named call does, because the callee evaluated to the
@@ -5085,7 +5593,13 @@ impl Machine<'_> {
                 self.pending_param_tracks = None;
                 called
             }
-            Expr::MethodCall { base, name, args } => {
+            method_call @ Expr::MethodCall { base, name, args } => {
+                // Slice 85: read the arming flag before evaluating anything -
+                // a nested call inside the receiver expression clears
+                // `arm_receiver_track` (its own `call_multi_inner` resets it),
+                // so the check must not be re-read after `evaluate(base)`.
+                let receiver_armed =
+                    self.arm_receiver_track == Some(Self::expr_address(method_call));
                 // Lua's sugar, evaluated honestly: the base is evaluated
                 // once, the method is read from it through the ordinary
                 // index door (the string library, table fields, `__index`
@@ -5102,12 +5616,69 @@ impl Machine<'_> {
                 // before the method lookup and the argument
                 // evaluation overwrite the publication.
                 let receiver_tracks = self.expr_value_tracks(base, &base_value);
+                // Slice 85: resolve an indexed receiver's field path right
+                // after the read - before the method lookup and the
+                // argument list, either of which can rebind the key - so
+                // the write-back reuses this path verbatim instead of
+                // re-resolving a key that may have moved.
+                let armed_index_path = if receiver_armed && matches!(&**base, Expr::Index { .. }) {
+                    self.resolved_index_path(base)
+                } else {
+                    None
+                };
+                // Slice 72: the receiver's registered field provenances,
+                // captured beside its tracks (the argument evaluation
+                // overwrites the publication): mirrored onto the
+                // method's `self` below, so `return self.v` reaches the
+                // `(frame, self, [v])` registration `named_field_provenances`
+                // keys on.
+                // Slice 77: a call-result receiver has no name-rooted
+                // path, but its call just published the returned value's
+                // own field provenances - read the first return value's,
+                // exactly as `evaluate_list_tracked` does for a call in a
+                // non-last slot, so `get():pass()` mirrors what
+                // `get` registered on the receiver.
+                let receiver_fields = {
+                    let mut found = FieldProvenances::new();
+                    if matches!(base_value, Value::Table(_)) {
+                        match &**base {
+                            Expr::Call { .. }
+                            | Expr::CallValue { .. }
+                            | Expr::MethodCall { .. } => {
+                                if let Some(first) = self.last_call_return_provenances.first() {
+                                    found = first.clone();
+                                }
+                            }
+                            _ => self.named_field_provenances(base, &[], &mut found),
+                        }
+                    }
+                    found
+                };
+                // Slice 78: a call-result receiver whose returned root carries
+                // a field riding that root's whole-value snapshot
+                // (`o = x; o.v = x` read as `mk():get()`): the call's own
+                // snapshot publication names those paths, mirrored onto `self`
+                // by a forced registration below - the ordinary mirror skips a
+                // parameter already slot-registered in the same track.
+                let receiver_snapshot_fields = if matches!(
+                    &**base,
+                    Expr::Call { .. } | Expr::CallValue { .. } | Expr::MethodCall { .. }
+                ) {
+                    self.last_call_return_snapshot_fields
+                        .first()
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let method = self.index_value(base_value.clone(), &Value::Str(name.clone()))?;
                 let mut arguments = Vec::with_capacity(args.len() + 1);
                 arguments.push(base_value);
                 // Slice 48: tracked argument evaluation, as at the
                 // named and computed doors.
-                let (arg_values, arg_tracks) = self.evaluate_list_tracked(args)?;
+                let tracked = self.evaluate_list_tracked(args)?;
+                let (arg_values, arg_tracks, arg_fields) =
+                    (tracked.values, tracked.tracks, tracked.fields);
                 arguments.extend(arg_values);
                 // The table-builtin write-back twin of the computed
                 // callee above: a minted table builtin called by colon
@@ -5131,6 +5702,70 @@ impl Machine<'_> {
                     }
                     return Ok(answered);
                 }
+                // Slice 83: a method call armed as the protected table
+                // builtin's target argument gets one receiver track, so a
+                // method returning its whole receiver (`return self`)
+                // publishes that slot. The track lives for exactly this
+                // call; its presence in the first return value's tracks
+                // proves the return was the receiver, never a twin.
+                // Slice 84: an indexed receiver (`b.o:g()`) rides the same
+                // track as its literal field path (`b.o` -> `(frame, b,
+                // [o])`) instead of a plain slot - `writeback_table_arg`
+                // already writes an Index target inside a protected call, so
+                // the proof-then-write-back channel is unchanged. A key that
+                // could move between arming and write-back (a computed key)
+                // arms nothing and keeps its precise blocked symbol.
+                // Slice 85: a computed key whose path resolves at arming
+                // time (`b[key]`, `b.o[key]`, a call key) arms the track
+                // with that resolved path, stored beside it so the
+                // write-back reuses it verbatim - the key is never read
+                // again, so a later rebind cannot redirect the sorted copy.
+                let receiver_table = matches!(arguments.first(), Some(Value::Table(_)));
+                let receiver_writeback = if receiver_armed && receiver_table {
+                    let armed = match &**base {
+                        Expr::Name(receiver_name) => self
+                            .slot_frame(receiver_name)
+                            .or_else(|| self.scopes.first().cloned())
+                            .map(|frame| {
+                                (
+                                    PcallTrack {
+                                        slots: vec![(frame, receiver_name.clone())],
+                                        fields: Vec::new(),
+                                        snapshot_fields: Vec::new(),
+                                        snapshot: None,
+                                    },
+                                    ReceiverTarget::Plain,
+                                )
+                            }),
+                        Expr::Index { .. } => armed_index_path.and_then(|(root, path)| {
+                            self.slot_frame(&root)
+                                .or_else(|| self.scopes.first().cloned())
+                                .map(|frame| {
+                                    (
+                                        PcallTrack {
+                                            slots: Vec::new(),
+                                            fields: vec![(
+                                                frame.clone(),
+                                                root.clone(),
+                                                path.clone(),
+                                            )],
+                                            snapshot_fields: Vec::new(),
+                                            snapshot: None,
+                                        },
+                                        ReceiverTarget::Field(frame, root, path),
+                                    )
+                                })
+                        }),
+                        _ => None,
+                    };
+                    armed.map(|(track, target)| {
+                        let index = self.pcall_tracks.len();
+                        self.pcall_tracks.push(track);
+                        (index, target)
+                    })
+                } else {
+                    None
+                };
                 // Slice 45/47/48: the receiver is argument 0 (its
                 // captured tracks: a tracked plain name, a registered
                 // field or a nested call's return), the written
@@ -5139,13 +5774,70 @@ impl Machine<'_> {
                 {
                     let mut pending: Vec<(usize, usize)> =
                         receiver_tracks.iter().map(|track| (0, *track)).collect();
+                    if let Some((index, _)) = receiver_writeback.as_ref() {
+                        pending.push((0, *index));
+                    }
                     for (index, track) in Self::pending_tracks_from_values(&arg_tracks) {
                         pending.push((index + 1, track));
                     }
                     self.pending_param_tracks = Some(pending);
+                    // Slice 72: the receiver's registered fields ride to
+                    // the method's parameter 0 (`self`). Slice 73: the
+                    // argument fields ride to their parameters
+                    // (`index + 1`) exactly as the named door's do, so
+                    // `o:pass(box)` answering `b.v` carries the path.
+                    self.pending_param_fields = Some(
+                        receiver_fields
+                            .iter()
+                            .map(|(path, tracks)| (0usize, path.clone(), tracks.clone()))
+                            .chain(arg_fields.iter().enumerate().flat_map(|(index, fields)| {
+                                fields.iter().map(move |(path, tracks)| {
+                                    (index + 1, path.clone(), tracks.clone())
+                                })
+                            }))
+                            .collect(),
+                    );
+                    // Slice 78: the receiver's snapshot paths force their way
+                    // past the root-tracked guard at the call entry.
+                    if !receiver_snapshot_fields.is_empty() {
+                        self.pending_param_snapshot_fields = Some(
+                            receiver_snapshot_fields
+                                .iter()
+                                .map(|(path, tracks)| (0usize, path.clone(), tracks.clone()))
+                                .collect(),
+                        );
+                    }
+                    // Slice 57: the full-argument-aligned tracks
+                    // (receiver first) become the callee's vararg
+                    // pack tracks if it is a `...` function.
+                    let mut full_tracks = vec![receiver_tracks];
+                    full_tracks.extend(arg_tracks.iter().cloned());
+                    self.pending_vararg_tracks = Some(full_tracks);
                 }
                 let called = self.call_value_multi(method, &arguments);
                 self.pending_param_tracks = None;
+                self.pending_param_fields = None;
+                self.pending_param_snapshot_fields = None;
+                self.pending_vararg_tracks = None;
+                if let Some((index, target)) = receiver_writeback {
+                    let returned = self
+                        .call_return_frames
+                        .last()
+                        .and_then(|frame| frame.first())
+                        .cloned()
+                        .unwrap_or_default();
+                    if called.is_ok() && returned.contains(&index) {
+                        self.method_receiver_returns
+                            .insert(Self::expr_address(method_call), target);
+                    }
+                    // The track's stack discipline is this call's: pop it
+                    // when it is topmost (a suspended or failing pass may
+                    // leave nested tracks behind, and the pass is then
+                    // abandoned or unwound whole).
+                    if index + 1 == self.pcall_tracks.len() {
+                        self.pcall_tracks.pop();
+                    }
+                }
                 called
             }
             Expr::Vararg => self.vararg_values(),
@@ -7404,11 +8096,15 @@ impl Machine<'_> {
                 // Slice 46: inside a protected call the explist is
                 // evaluated with provenance, so a local initialised
                 // from a call return can join the returned value's
-                // tracks below.
-                let (resolved, value_tracks) = if self.pcall_tracks.is_empty() {
-                    (self.evaluate_list(values)?, Vec::new())
+                // tracks below. Slice 66: the same evaluation also
+                // carries each table constructor's minted field
+                // provenances (captured while the calls' return tracks
+                // were still published).
+                let (resolved, value_tracks, value_fields) = if self.pcall_tracks.is_empty() {
+                    (self.evaluate_list(values)?, Vec::new(), Vec::new())
                 } else {
-                    self.evaluate_list_tracked(values)?
+                    let tracked = self.evaluate_list_tracked(values)?;
+                    (tracked.values, tracked.tracks, tracked.fields)
                 };
                 // Slice 45: a local initialised from a plain name
                 // bound to a tracked slot joins its tracks. The
@@ -7433,22 +8129,62 @@ impl Machine<'_> {
                 // new locals, read from the pre-insert scopes (a
                 // leaf naming the new local still denotes the outer
                 // slot, as Lua evaluates the explist first).
+                // Slice 66: the constructor's statically named leaves
+                // merge with the provenances its evaluation minted
+                // (a call leaf registers from its published tracks).
+                // Slice 87: a last-slot call expands past the
+                // expressions, so an expanded value's published field
+                // provenances originate from that call like its slot
+                // tracks (`values.get(index).or_else(values.last())`,
+                // the `origin` rule above): index 1 of
+                // `local ok2, y = pcall(...)` registers y's field [1].
                 let mut field_registrations: LocalFieldRegistrations = Vec::new();
                 if !self.pcall_tracks.is_empty() {
                     for (index, name) in names.iter().enumerate() {
+                        if values.get(index).or_else(|| values.last()).is_none() {
+                            continue;
+                        }
+                        let mut found: FieldProvenances = Vec::new();
                         if let Some(constructor) = values.get(index) {
-                            let mut found: FieldProvenances = Vec::new();
                             self.constructor_field_tracks(constructor, &[], &mut found);
-                            for (path, tracks) in found {
-                                field_registrations.push((name.clone(), path, tracks));
-                            }
+                        }
+                        for (path, tracks) in value_fields.get(index).cloned().unwrap_or_default() {
+                            Self::push_provenance(&mut found, path, tracks);
+                        }
+                        for (path, tracks) in found {
+                            field_registrations.push((name.clone(), path, tracks));
                         }
                     }
+                }
+                // Slice 95/97: resolve each new local's plain-name or field
+                // source before the insert below shadows it.
+                let mut alias_sources: Vec<Option<AliasSource>> = Vec::new();
+                if self.capture_return_origin {
+                    alias_sources = names
+                        .iter()
+                        .enumerate()
+                        .map(|(index, _)| {
+                            values
+                                .get(index)
+                                .and_then(|expression| self.alias_source_of(expression))
+                        })
+                        .collect();
                 }
                 for (index, name) in names.iter().enumerate() {
                     let value = resolved.get(index).cloned().unwrap_or(Value::Nil);
                     if let Some(scope) = self.scopes.last() {
                         scope.borrow_mut().insert(name.clone(), value);
+                    }
+                }
+                // Slice 95/97: while a return-origin capture is armed,
+                // remember the lvalue each new local was read from - sources
+                // resolved before the insert above, so `local x = x` names
+                // the outer x, as Lua evaluates the explist first.
+                if self.capture_return_origin
+                    && let Some(scope) = self.scopes.last().cloned()
+                {
+                    for (index, name) in names.iter().enumerate() {
+                        self.note_alias_slot(&scope, name, alias_sources[index].clone());
                     }
                 }
                 if let Some(scope) = self.scopes.last().cloned() {
@@ -7479,6 +8215,10 @@ impl Machine<'_> {
                                         // field registers the new local in
                                         // the field's tracks likewise.
                                         | Expr::Index { .. }
+                                        // Slice 60: a vararg pick registers
+                                        // from the pack's per-value tracks
+                                        // (non-last `...` arrives trackless).
+                                        | Expr::Vararg
                                 )
                             )
                             && let Some(tracks) = value_tracks.get(index)
@@ -7508,8 +8248,10 @@ impl Machine<'_> {
                     scope.borrow_mut().insert(name.clone(), Value::Nil);
                 }
                 let value = self.evaluate(function)?;
-                if let Some(scope) = self.scopes.last() {
+                if let Some(scope) = self.scopes.last().cloned() {
                     scope.borrow_mut().insert(name.clone(), value);
+                    // A function value is no table alias (slice 95).
+                    self.note_alias_slot(&scope, name, None);
                 }
             }
             Stmt::Assign { targets, values } => {
@@ -7528,10 +8270,13 @@ impl Machine<'_> {
                 // Slice 46: inside a protected call the explist is
                 // evaluated with provenance, so a plain-name target
                 // receiving a call return joins its tracks below.
-                let (resolved, value_tracks) = if self.pcall_tracks.is_empty() {
-                    (self.evaluate_list(values)?, Vec::new())
+                // Slice 66: table constructors also carry their minted
+                // field provenances.
+                let (resolved, value_tracks, value_fields) = if self.pcall_tracks.is_empty() {
+                    (self.evaluate_list(values)?, Vec::new(), Vec::new())
                 } else {
-                    self.evaluate_list_tracked(values)?
+                    let tracked = self.evaluate_list_tracked(values)?;
+                    (tracked.values, tracked.tracks, tracked.fields)
                 };
                 for (index, target) in targets.iter().enumerate() {
                     let value = resolved.get(index).cloned().unwrap_or(Value::Nil);
@@ -7551,12 +8296,16 @@ impl Machine<'_> {
                         // expression when a last-slot call expanded
                         // past it); a plain name keeps slice 45's
                         // reading.
+                        // Slice 60: a vararg pick (predeclared targets)
+                        // joins the pack tracks it arrived through,
+                        // like a call return.
                         let from_call = matches!(
                             values.get(index).or_else(|| values.last()),
                             Some(
                                 Expr::Call { .. }
                                     | Expr::CallValue { .. }
                                     | Expr::MethodCall { .. }
+                                    | Expr::Vararg
                             )
                         ) && !matches!(values.get(index), Some(Expr::Name(_)));
                         let rhs_tracks = match values.get(index) {
@@ -7605,28 +8354,103 @@ impl Machine<'_> {
                     if !self.pcall_tracks.is_empty()
                         && let Some((root, path)) = indexed_target
                     {
-                        let registrations: FieldProvenances = match values.get(index) {
-                            Some(constructor @ Expr::Table(_)) => {
-                                let mut found = Vec::new();
-                                self.constructor_field_tracks(constructor, &path, &mut found);
-                                found
-                            }
-                            Some(rhs) => {
-                                let tracks = self.expr_static_tracks(rhs);
-                                if tracks.is_empty() || !matches!(value, Value::Table(_)) {
-                                    Vec::new()
-                                } else {
-                                    vec![(path.clone(), tracks)]
+                        // Slice 87: an expanded target value originates from
+                        // the last expression, exactly as its slot tracks do
+                        // (`values.get(index).or_else(values.last())`), so a
+                        // last-slot call's published field provenances
+                        // register under a target the call expanded past.
+                        let registrations: FieldProvenances =
+                            match values.get(index).or_else(|| values.last()) {
+                                Some(constructor @ Expr::Table(_)) => {
+                                    let mut found = Vec::new();
+                                    self.constructor_field_tracks(constructor, &path, &mut found);
+                                    // Slice 66: merge the provenances the
+                                    // constructor's evaluation minted (a
+                                    // call leaf's published return tracks).
+                                    for (field_path, tracks) in
+                                        value_fields.get(index).cloned().unwrap_or_default()
+                                    {
+                                        let mut full = path.clone();
+                                        full.extend(field_path);
+                                        Self::push_provenance(&mut found, full, tracks);
+                                    }
+                                    found
                                 }
-                            }
-                            None => Vec::new(),
-                        };
+                                Some(rhs) => {
+                                    // Slice 66: a call right-hand side keeps
+                                    // the tracks its value just arrived
+                                    // through; every other expression keeps
+                                    // the static reading.
+                                    let tracks = match rhs {
+                                        Expr::Call { .. }
+                                        | Expr::CallValue { .. }
+                                        | Expr::MethodCall { .. }
+                                            if matches!(value, Value::Table(_)) =>
+                                        {
+                                            value_tracks.get(index).cloned().unwrap_or_default()
+                                        }
+                                        _ => self.expr_static_tracks(rhs),
+                                    };
+                                    if !matches!(value, Value::Table(_)) {
+                                        Vec::new()
+                                    } else {
+                                        let mut registrations = if tracks.is_empty() {
+                                            Vec::new()
+                                        } else {
+                                            vec![(path.clone(), tracks)]
+                                        };
+                                        // Slice 68: a call right-hand side also
+                                        // carries the field provenances its
+                                        // returned table published, below the
+                                        // target path (the root slot itself may
+                                        // have no track: `whole(box)` returns a
+                                        // field root).
+                                        if matches!(
+                                            rhs,
+                                            Expr::Call { .. }
+                                                | Expr::CallValue { .. }
+                                                | Expr::MethodCall { .. }
+                                        ) {
+                                            for (field_path, field_tracks) in
+                                                value_fields.get(index).cloned().unwrap_or_default()
+                                            {
+                                                let mut full = path.clone();
+                                                full.extend(field_path);
+                                                Self::push_provenance(
+                                                    &mut registrations,
+                                                    full,
+                                                    field_tracks,
+                                                );
+                                            }
+                                        }
+                                        registrations
+                                    }
+                                }
+                                None => Vec::new(),
+                            };
                         if let Some(frame) = self.slot_frame(&root) {
                             self.untrack_fields_under(&frame, &root, &path);
                         }
                         field_registration = Some((root, registrations));
                     }
+                    // Slice 95/97: a plain-name target's alias source is its
+                    // own right-hand expression, resolved before the write
+                    // (Lua evaluates the explist first); anything else
+                    // clears the slot's record.
+                    let alias_source = if self.capture_return_origin {
+                        values
+                            .get(index)
+                            .and_then(|expression| self.alias_source_of(expression))
+                    } else {
+                        None
+                    };
                     self.assign_target(target, value)?;
+                    if self.capture_return_origin
+                        && let Expr::Name(name) = target
+                        && let Some(frame) = self.slot_frame(name)
+                    {
+                        self.note_alias_slot(&frame, name, alias_source);
+                    }
                     if let Some((root, registrations)) = field_registration
                         && let Some(frame) = self.slot_frame(&root)
                     {
@@ -7839,15 +8663,182 @@ impl Machine<'_> {
                 if self.pcall_tracks.is_empty() {
                     // Slice 46: with no live track there is nothing to
                     // publish; the plain explist evaluation stands.
+                    // Slice 96: an exactly-one-call list starts from no
+                    // captured origin so it adopts only its own call's.
+                    self.reset_call_return_origin(values);
                     let returned = self.evaluate_list(values)?;
+                    // Slice 93: a pending assignment-intermediate capture
+                    // still records this return's lvalue origins.
+                    self.capture_return_origins(values);
                     return Ok(Flow::Return(returned));
                 }
                 // Slice 46: publish this return's per-value tracks to
                 // the innermost live call, for its caller to register.
-                let (returned, tracks) = self.evaluate_list_tracked(values)?;
+                // Slice 96: an exactly-one-call list starts from no
+                // captured origin so it adopts only its own call's.
+                self.reset_call_return_origin(values);
+                let tracked = self.evaluate_list_tracked(values)?;
+                let (returned, tracks, fields, snapshot_fields) = (
+                    tracked.values,
+                    tracked.tracks,
+                    tracked.fields,
+                    tracked.snapshot_fields,
+                );
                 if let Some(top) = self.return_track_stack.last_mut() {
                     *top = tracks;
                 }
+                // Slice 62: snapshot constructor element
+                // provenances per returned value (a Table never
+                // expands in an explist, so its returned index is
+                // its expr index whenever it is in range).
+                // Slice 63: a literal name-rooted return also
+                // snapshots its live registered field provenances
+                // (`return box` -> `get().v`; `return box.w` ->
+                // `getw().v`), and a constructor leaf naming such
+                // a table carries them below the leaf path
+                // (`return {b = box}` -> `wrap().b.v`).
+                if self.return_provenance_stack.last().is_some() {
+                    let mut provenances = vec![Vec::new(); returned.len()];
+                    // Slice 69: a call's returned field provenances
+                    // forward through the return statement too, aligned
+                    // by value index (a last-slot call expands from its
+                    // expression index; every earlier expression
+                    // answered exactly one value). The capture is per
+                    // expression, so a later call in the same explist
+                    // cannot steal an earlier one's fields.
+                    for (index, expression) in values.iter().enumerate() {
+                        if !matches!(
+                            expression,
+                            Expr::Call { .. } | Expr::CallValue { .. } | Expr::MethodCall { .. }
+                        ) {
+                            continue;
+                        }
+                        let end = if index + 1 == values.len() {
+                            returned.len()
+                        } else {
+                            index + 1
+                        };
+                        for (at, slot) in provenances
+                            .iter_mut()
+                            .enumerate()
+                            .take(end.min(returned.len()))
+                            .skip(index)
+                        {
+                            if !matches!(returned.get(at), Some(Value::Table(_))) {
+                                continue;
+                            }
+                            for (path, tracks) in fields.get(at).cloned().unwrap_or_default() {
+                                Self::push_provenance(slot, path, tracks);
+                            }
+                        }
+                    }
+                    for (index, expression) in values.iter().enumerate() {
+                        let Some(slot) = provenances.get_mut(index) else {
+                            continue;
+                        };
+                        if !matches!(returned.get(index), Some(Value::Table(_))) {
+                            continue;
+                        }
+                        match expression {
+                            Expr::Table(_) => {
+                                self.constructor_field_tracks(expression, &[], slot);
+                                self.constructor_named_tracks(expression, &[], slot);
+                            }
+                            Expr::Name(_) | Expr::Index { .. } => {
+                                self.named_field_provenances(expression, &[], slot);
+                            }
+                            _ => {}
+                        }
+                    }
+                    // A provenance publishes only while the field it
+                    // names still stands as a table in the returned copy.
+                    for (index, slot) in provenances.iter_mut().enumerate() {
+                        let Some(returned_value) = returned.get(index) else {
+                            continue;
+                        };
+                        slot.retain(|(path, _)| {
+                            matches!(
+                                Self::get_at_path(returned_value, path),
+                                Some(Value::Table(_))
+                            )
+                        });
+                    }
+                    if let Some(top) = self.return_provenance_stack.last_mut() {
+                        *top = provenances;
+                    }
+                }
+                // Slice 78: a returned name-rooted table also publishes the
+                // root-snapshot fields standing below it (a field under a
+                // tracked root, see `PcallTrack::snapshot_fields`), on its
+                // own channel: the returned expression is re-read here, so
+                // only paths under *this* root travel - an equal-content
+                // sibling root's paths never do. Read only by the method-
+                // call-result receiver door.
+                if self.return_snapshot_field_stack.last().is_some() {
+                    let mut snapshots = vec![Vec::new(); returned.len()];
+                    for (index, expression) in values.iter().enumerate() {
+                        let Some(slot) = snapshots.get_mut(index) else {
+                            continue;
+                        };
+                        if !matches!(returned.get(index), Some(Value::Table(_))) {
+                            continue;
+                        }
+                        if matches!(expression, Expr::Name(_) | Expr::Index { .. }) {
+                            self.snapshot_field_provenances(expression, &[], slot);
+                        }
+                    }
+                    // Slice 82: a call in any slot forwards its returned
+                    // root's snapshot paths from the per-expression capture
+                    // (`TrackedList.snapshot_fields`), exactly as the field
+                    // channel above forwards `fields`: a last-slot call
+                    // expands from its expression index, every earlier call
+                    // answered exactly one value. The capture is taken at
+                    // evaluation time, so a later call in the same explist
+                    // cannot steal an earlier one's publication.
+                    for (index, expression) in values.iter().enumerate() {
+                        if !matches!(
+                            expression,
+                            Expr::Call { .. } | Expr::CallValue { .. } | Expr::MethodCall { .. }
+                        ) {
+                            continue;
+                        }
+                        let end = if index + 1 == values.len() {
+                            returned.len()
+                        } else {
+                            index + 1
+                        };
+                        for (at, slot) in snapshots
+                            .iter_mut()
+                            .enumerate()
+                            .take(end.min(returned.len()))
+                            .skip(index)
+                        {
+                            if !matches!(returned.get(at), Some(Value::Table(_))) {
+                                continue;
+                            }
+                            for (path, tracks) in
+                                snapshot_fields.get(at).cloned().unwrap_or_default()
+                            {
+                                Self::push_provenance(slot, path, tracks);
+                            }
+                        }
+                    }
+                    for (index, slot) in snapshots.iter_mut().enumerate() {
+                        let Some(returned_value) = returned.get(index) else {
+                            continue;
+                        };
+                        slot.retain(|(path, _)| {
+                            matches!(
+                                Self::get_at_path(returned_value, path),
+                                Some(Value::Table(_))
+                            )
+                        });
+                    }
+                    if let Some(top) = self.return_snapshot_field_stack.last_mut() {
+                        *top = snapshots;
+                    }
+                }
+                self.capture_return_origins(values);
                 return Ok(Flow::Return(returned));
             }
             Stmt::Break => return Ok(Flow::Break),
@@ -7930,6 +8921,23 @@ impl Machine<'_> {
                 frame
             }
         };
+        self.assign_index_path(frame, root, keys, value)
+    }
+
+    /// Slice 85 (extracted from `assign_target`): writes `value` at `keys`
+    /// below the root slot `(frame, root)` and keeps the slice-45/47 track
+    /// bookkeeping - the written root is a mutation event for tracks holding
+    /// it as a slot, and a registered field the path passes through adopts
+    /// the inner table as its snapshot. The keys are already evaluated
+    /// values: the caller either evaluated the target's key expressions or
+    /// reused a path resolved earlier verbatim.
+    fn assign_index_path(
+        &mut self,
+        frame: Frame,
+        root: String,
+        keys: Vec<Value>,
+        value: Value,
+    ) -> FlowResult<()> {
         let mut root_value = {
             let scope = frame.borrow();
             let Some(slot) = scope.get(&root) else {
@@ -7941,7 +8949,7 @@ impl Machine<'_> {
             };
             slot.clone()
         };
-        self.set_index_value(&mut root_value, &keys, value)?;
+        let pending = self.set_index_value(&mut root_value, &keys, value)?;
         // Slice 45: remember the written root for the track hook
         // below before it moves into the slot.
         let tracked_root = (!self.pcall_tracks.is_empty()).then(|| root_value.clone());
@@ -7982,54 +8990,220 @@ impl Machine<'_> {
                 self.sync_track_snapshot(track_index, &inner);
             }
         }
+        // Slice 93: an intermediate answered by a function-form `__index`
+        // redirected the write to the lvalue its answer came from. Apply it
+        // after the root write-back, so an origin aliasing this very root
+        // reads the root's final value (stock Lua stores on the reference,
+        // after the read).
+        if let Some(pending) = pending {
+            self.apply_pending_index_write(pending)?;
+        }
         Ok(())
     }
 
-    /// Writes `value` at the last of `keys` below `root_value`, walking
-    /// intermediates raw as the subset's assignment always has (a missing
-    /// or non-table intermediate is Lua's index error; no `__index` read
-    /// happens on assignment paths —
-    /// `blocked(no-newindex-intermediate-index)`, recorded). At the
-    /// final table (slice 32): a present key stores raw and never
-    /// consults `__newindex`; an absent key with a table `__newindex`
-    /// stores into that proxy (written back into every metatable entry
-    /// equal to the pre-store proxy, the owned-value proxy for
-    /// upstream's shared `{__index = p, __newindex = p}` table; raw —
-    /// no chained `__newindex`); an absent key with any other
-    /// `__newindex` calls it with `(table, key, value)`, its answers
-    /// ignored as upstream ignores them, and its first parameter — when
-    /// a table differing from the receiver passed — is adopted as the
-    /// receiver (the adoption bridge the probe adopted: the canonical
-    /// `rawset(s, k, v)` idiom lands on the parameter frame and stores;
-    /// a helper-mediated rawset on the helper's own parameter copy is
-    /// not adopted, the recorded boundary). With no `__newindex` the
-    /// raw store stands; assigning nil to an absent key consults the
-    /// metamethod first, as upstream does.
+    /// Applies a redirected intermediate write (slice 93) after its
+    /// assignment root was written back: the origin must still hold the table
+    /// the metamethod answered - a rebind between answer and write declines,
+    /// keeping the write copy-local - then the remaining keys store at the
+    /// origin's own slot and path through the ordinary assignment door.
+    fn apply_pending_index_write(&mut self, pending: PendingIndexWrite) -> FlowResult<()> {
+        let current = pending
+            .origin
+            .frame
+            .borrow()
+            .get(&pending.origin.root)
+            .cloned();
+        let Some(current) = current else {
+            return Ok(());
+        };
+        let reached = Self::get_at_path(&current, &pending.origin.path);
+        if reached != Some(pending.answered) {
+            return Ok(());
+        }
+        self.intermediate_redirect_depth += 1;
+        let applied = self.assign_index_path(
+            pending.origin.frame,
+            pending.origin.root,
+            pending.keys,
+            pending.value,
+        );
+        self.intermediate_redirect_depth -= 1;
+        applied
+    }
+
+    /// Writes `value` at the last of `keys` below `root_value`, resolving
+    /// every intermediate as a read does (slice 93): a present entry descends
+    /// raw; an absent one consults `__index` exactly like
+    /// [`Self::index_value`] - a table is descended in place (its own
+    /// `__index` consulted in turn, bounded by [`MAX_INDEX_CHAIN`]), a
+    /// function (or minted builtin) is called with `(base, key)`. A table
+    /// answer whose origin the metamethod's `return` resolved (a captured
+    /// slot or field path) redirects the write: the remaining keys store at
+    /// that origin after the root is written back ([`PendingIndexWrite`]).
+    /// When the origin is the call's own first parameter (slice 94) the
+    /// redirect stays in the tree instead: if the parameter still answers the
+    /// base this walk holds, the remaining keys store at this entry - stock
+    /// Lua stores on the reference the metamethod returned, and the parameter
+    /// is that reference while it aliases the base. An answer with no
+    /// provable origin continues the walk in its owned copy, so later errors
+    /// match stock Lua; the store into that copy is copy-local
+    /// (`blocked(no-newindex-intermediate-index: unproven-origin)`).
+    /// At the final table (slice 32): a present key stores raw and never
+    /// consults `__newindex`; an absent key with a table `__newindex` stores
+    /// into that proxy (written back into every metatable entry equal to the
+    /// pre-store proxy, the owned-value proxy for upstream's shared
+    /// `{__index = p, __newindex = p}` table; raw - no chained
+    /// `__newindex`); an absent key with any other `__newindex` calls it with
+    /// `(table, key, value)`, its answers ignored as upstream ignores them,
+    /// and its first parameter - when a table differing from the receiver
+    /// passed - is adopted as the receiver (the adoption bridge the probe
+    /// adopted: the canonical `rawset(s, k, v)` idiom lands on the parameter
+    /// frame and stores; a helper-mediated rawset on the helper's own
+    /// parameter copy is not adopted, the recorded boundary). With no
+    /// `__newindex` the raw store stands; assigning nil to an absent key
+    /// consults the metamethod first, as upstream does.
     fn set_index_value(
         &mut self,
         root_value: &mut Value,
         keys: &[Value],
         value: Value,
-    ) -> FlowResult<()> {
-        let mut current = root_value;
-        for key in &keys[..keys.len() - 1] {
-            current = match current {
-                Value::Table(table) => table
-                    .entry_mut(key)
-                    .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?,
-                other => {
-                    let type_name = other.type_name();
-                    return Err(LuaError::runtime(
-                        self.line,
-                        format!("attempt to index a {type_name} value"),
-                    )
-                    .into());
-                }
-            };
-        }
-        let key = keys
-            .last()
+    ) -> FlowResult<Option<PendingIndexWrite>> {
+        self.set_index_value_at(root_value, keys, value, 0, false)
+    }
+
+    /// One recursive step of [`Self::set_index_value`]. `chain` counts the
+    /// table-form `__index` descents of this walk (the read path's bound),
+    /// and `copy_local` marks a walk already inside an owned answer with no
+    /// provable origin: nothing it reaches can be written back, so it never
+    /// redirects.
+    fn set_index_value_at(
+        &mut self,
+        root_value: &mut Value,
+        keys: &[Value],
+        value: Value,
+        chain: usize,
+        copy_local: bool,
+    ) -> FlowResult<Option<PendingIndexWrite>> {
+        let (key, rest) = keys
+            .split_first()
             .expect("an index target survives the parser with at least one key");
+        if rest.is_empty() {
+            self.set_final_value(root_value, key, value)?;
+            return Ok(None);
+        }
+        // Slice 94: set when an `__index` function answered its own first
+        // parameter, which still holds the base this walk is at: the store
+        // continues at this in-tree entry once the borrow of it ends.
+        let mut redirect = false;
+        match root_value {
+            Value::Table(table) => {
+                let present = table
+                    .get(key)
+                    .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
+                if present != Value::Nil {
+                    let entry = table
+                        .entry_mut(key)
+                        .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
+                    return self.set_index_value_at(entry, rest, value, chain, copy_local);
+                }
+                let metamethod = table.metamethod("__index");
+                match metamethod {
+                    Value::Nil => {
+                        return Err(
+                            LuaError::runtime(self.line, "attempt to index a nil value").into()
+                        );
+                    }
+                    Value::Table(_) => {
+                        if chain + 1 > MAX_INDEX_CHAIN {
+                            return Err(LuaError::runtime(
+                                self.line,
+                                "'__index' chain too long; possible loop",
+                            )
+                            .into());
+                        }
+                        let Some(metatable) = table.metatable.as_mut() else {
+                            unreachable!("a metamethod was read from it")
+                        };
+                        let entry = metatable
+                            .entries
+                            .get_mut(&TableKey::Str("__index".to_owned()))
+                            .expect("a metamethod was read from it");
+                        return self.set_index_value_at(entry, keys, value, chain + 1, copy_local);
+                    }
+                    metamethod => {
+                        let base = Value::Table(Box::new((**table).clone()));
+                        let was_capturing = self.capture_return_origin;
+                        self.capture_return_origin = true;
+                        self.captured_return_origin = None;
+                        let called =
+                            self.call_value_multi(metamethod, &[base.clone(), key.clone()]);
+                        self.capture_return_origin = was_capturing;
+                        let origin = self.captured_return_origin.take();
+                        let answers = called?;
+                        let answer = answers.into_iter().next().unwrap_or(Value::Nil);
+                        if let Some(origin) = origin
+                            && !copy_local
+                            && matches!(answer, Value::Table(_))
+                            && self.intermediate_redirect_depth < MAX_INDEX_CHAIN
+                        {
+                            if origin.first_parameter {
+                                // Slice 94: the parameter is the base this
+                                // walk holds in the tree exactly while it
+                                // still answers it; then the remaining keys
+                                // store there (stock stores on the reference).
+                                redirect = answer == base;
+                            } else {
+                                // The redirected path is the origin's own path
+                                // followed by the keys still left: the origin
+                                // names the table, not just its first key.
+                                let mut pending_keys = origin.path.clone();
+                                pending_keys.extend_from_slice(rest);
+                                return Ok(Some(PendingIndexWrite {
+                                    origin,
+                                    keys: pending_keys,
+                                    value,
+                                    answered: answer,
+                                }));
+                            }
+                        }
+                        if !redirect {
+                            // No provable origin (or already inside an owned
+                            // answer): continue in the copy so later errors
+                            // match stock Lua; the store below is copy-local.
+                            let mut owned = answer;
+                            let nested =
+                                self.set_index_value_at(&mut owned, rest, value, chain, true)?;
+                            debug_assert!(nested.is_none(), "a copy-local walk never redirects");
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            other => {
+                let type_name = other.type_name();
+                return Err(LuaError::runtime(
+                    self.line,
+                    format!("attempt to index a {type_name} value"),
+                )
+                .into());
+            }
+        }
+        if redirect {
+            // Slice 94: the answered table is this very entry, so the keys
+            // still left store here as if the walk had never left the tree.
+            return self.set_index_value_at(root_value, rest, value, chain, copy_local);
+        }
+        Ok(None)
+    }
+
+    /// The last-key store of [`Self::set_index_value`]: a present key stores
+    /// raw, an absent one consults `__newindex` as described there.
+    fn set_final_value(
+        &mut self,
+        current: &mut Value,
+        key: &Value,
+        value: Value,
+    ) -> FlowResult<()> {
         let type_name = current.type_name();
         let Value::Table(table) = current else {
             return Err(LuaError::runtime(
@@ -8168,6 +9342,214 @@ impl Machine<'_> {
         }
     }
 
+    /// Slice 70: the index path of an indexed expression rooted at a
+    /// plain name, resolving a key that is itself a plain name holding a
+    /// string or number at the read - the evaluated key is a `Value`
+    /// like any path element, so it matches the registered path exactly.
+    /// Slice 76: a call key resolves from the key its own evaluation
+    /// recorded ([`Machine::index_key_values`]) - the call already ran at
+    /// the read, so its answer is a path element too. Slice 86: every key
+    /// expression resolves from that record (the read wrote it), so an
+    /// arbitrary expression (`b['o'..'']`) resolves to the key the read
+    /// used; a key recorded as not a path element declines
+    /// (`blocked(pcall-table-writeback: call-return-alias:
+    /// table-field: computed-key)`).
+    fn resolved_index_path(&self, expression: &Expr) -> Option<(String, Vec<Value>)> {
+        let mut keys = Vec::new();
+        let mut at = expression;
+        loop {
+            match at {
+                Expr::Name(name) => {
+                    keys.reverse();
+                    return Some((name.clone(), keys));
+                }
+                Expr::Index { base, key } => {
+                    keys.push(match &**key {
+                        Expr::Str(text) => Value::Str(text.clone()),
+                        Expr::Number(number) => Value::Number(*number),
+                        other => match self.index_key_values.get(&Self::expr_address(other)) {
+                            Some(Some(PathKey::Str(text))) => Value::Str(text.clone()),
+                            Some(Some(PathKey::Number(number))) => Value::Number(*number),
+                            Some(Some(PathKey::Bool(value))) => Value::Bool(*value),
+                            _ => return None,
+                        },
+                    });
+                    at = base;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Slice 97: the lvalue a plain-name or field expression resolved to,
+    /// while a return-origin capture is armed. Only a plain name or a
+    /// resolved index path has provenance; a call, a constructor or a vararg
+    /// has none.
+    fn alias_source_of(&self, expression: &Expr) -> Option<AliasSource> {
+        let (root, path) = self.resolved_index_path(expression)?;
+        let frame = self.slot_frame(&root)?;
+        Some(AliasSource { frame, root, path })
+    }
+
+    /// Slice 95/97: records (or clears) the lvalue a plain-name assignment
+    /// read its value from while a return-origin capture is armed. The latest
+    /// record for a destination wins; a rebind to anything else removes it.
+    fn note_alias_slot(&mut self, dest_frame: &Frame, dest: &str, source: Option<AliasSource>) {
+        if !self.capture_return_origin {
+            return;
+        }
+        self.alias_slots
+            .retain(|(frame, name, _)| !(Rc::ptr_eq(frame, dest_frame) && name == dest));
+        if let Some(source) = source {
+            self.alias_slots
+                .push((dest_frame.clone(), dest.to_owned(), source));
+        }
+    }
+
+    /// Slice 95/97: follows the same-frame alias chain from `(frame, name)` to
+    /// the slot that owns its table, stopping at a self-link, a cycle or
+    /// [`MAX_ALIAS_CHAIN`]. Each hop prepends the field path its source read,
+    /// so the result names the in-tree field path below the resolved root;
+    /// a chain ending in a transient frame stays transient at the caller.
+    fn resolve_alias_slot(&self, frame: Frame, name: String) -> AliasSource {
+        let mut at = AliasSource {
+            frame,
+            root: name,
+            path: Vec::new(),
+        };
+        let mut seen = vec![(at.frame.clone(), at.root.clone())];
+        while seen.len() <= MAX_ALIAS_CHAIN {
+            let Some((_, _, source)) =
+                self.alias_slots
+                    .iter()
+                    .rev()
+                    .find(|(dest_frame, dest_name, _)| {
+                        Rc::ptr_eq(dest_frame, &at.frame) && dest_name == &at.root
+                    })
+            else {
+                break;
+            };
+            if seen
+                .iter()
+                .any(|(frame, root)| Rc::ptr_eq(frame, &source.frame) && root == &source.root)
+            {
+                break;
+            }
+            let mut path = source.path.clone();
+            path.extend(at.path);
+            at = AliasSource {
+                frame: source.frame.clone(),
+                root: source.root.clone(),
+                path,
+            };
+            seen.push((at.frame.clone(), at.root.clone()));
+        }
+        at
+    }
+
+    /// Slice 96: whether a return list is exactly one call expression - the
+    /// one shape whose callee's published return origin the metamethod's
+    /// `return` can adopt as its own.
+    fn is_single_call(values: &[Expr]) -> bool {
+        matches!(
+            values,
+            [Expr::Call { .. } | Expr::CallValue { .. } | Expr::MethodCall { .. }]
+        )
+    }
+
+    /// Slice 96: clears the captured origin before a single-call return list
+    /// is evaluated, so only that call's own published origin can be adopted
+    /// (a builtin publishes none; nested calls finish before it).
+    fn reset_call_return_origin(&mut self, values: &[Expr]) {
+        if self.capture_return_origin && Self::is_single_call(values) {
+            self.captured_return_origin = None;
+        }
+    }
+
+    /// Slice 93: records the lvalue origin of each value this `return`
+    /// statement answers, while an assignment-intermediate capture is armed.
+    /// Only a plain name or a resolved index path has one; a call return, a
+    /// constructor, a vararg or an arbitrary expression records `None`, so a
+    /// value with no provable origin stays copy-local.
+    fn capture_return_origins(&mut self, values: &[Expr]) {
+        if !self.capture_return_origin {
+            return;
+        }
+        let mut origins: Vec<Option<IndexOrigin>> = Vec::new();
+        for expression in values {
+            origins.push(self.return_origin_of(expression));
+        }
+        // Slice 96: a single returned call forwards the origin its callee
+        // published - the reset before evaluation left no other candidate -
+        // because the callee's return resolved the lvalue and the metamethod
+        // only passes its result on.
+        if Self::is_single_call(values)
+            && let Some(first) = origins.first_mut()
+        {
+            *first = self.captured_return_origin.clone();
+        }
+        if let Some(top) = self.return_origin_stack.last_mut() {
+            *top = origins;
+        }
+    }
+
+    /// The lvalue origin of one returned expression (slice 93): a plain name
+    /// or a resolved index path, tied to the frame that holds its root.
+    fn return_origin_of(&self, expression: &Expr) -> Option<IndexOrigin> {
+        match expression {
+            Expr::Name(_) | Expr::Index { .. } => {
+                let (root, path) = self.resolved_index_path(expression)?;
+                let frame = self.slot_frame(&root)?;
+                // Slice 95/97: a returned local may alias a captured slot or
+                // field path; resolving the chain here keeps the origin exact -
+                // a chain ending in a transient frame stays transient upstream.
+                let alias = self.resolve_alias_slot(frame, root);
+                let mut full_path = alias.path;
+                full_path.extend(path);
+                Some(IndexOrigin {
+                    frame: alias.frame,
+                    root: alias.root,
+                    path: full_path,
+                    first_parameter: false,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `origin` names a frame the returning function captured, so it
+    /// still exists after the call (a parameter or local frame does not).
+    fn origin_outlives_call(function: &LuaFunction, origin: &IndexOrigin) -> bool {
+        for frame in &function.captured {
+            if Rc::ptr_eq(frame, &origin.frame) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Slice 94: whether `origin` is the dispatched function's own first
+    /// parameter - the parameter frame of this call, the first parameter's
+    /// name, no keys below it. That frame is transient, so it is kept only for
+    /// the in-tree redirect: the assignment continues at the walk's own entry
+    /// when the parameter still answers the base it was passed.
+    fn origin_is_first_parameter(
+        function: &LuaFunction,
+        params_frame: &Frame,
+        origin: &IndexOrigin,
+    ) -> bool {
+        origin.path.is_empty()
+            && Rc::ptr_eq(&origin.frame, params_frame)
+            && function.params.first() == Some(&origin.root)
+    }
+
+    /// Slice 76: an expression's address - a stable identity within one
+    /// pass, because the parsed chunk outlives every evaluation on it.
+    /// Keys [`Machine::index_key_values`].
+    fn expr_address(expression: &Expr) -> usize {
+        std::ptr::from_ref(expression).addr()
+    }
+
     /// The live track indices holding the field at `path` below the
     /// root slot `(frame, root)` (slice 47).
     fn tracks_of_field(&self, frame: &Frame, root: &str, path: &[Value]) -> Vec<usize> {
@@ -8188,9 +9570,10 @@ impl Machine<'_> {
 
     /// The tracks an expression's value provably arrived through
     /// without evaluating anything: a tracked plain name's slots, or
-    /// a registered field's tracks (slice 47). Anything else (a call
-    /// — `blocked(...: table-field: call-return-into-field)` — a
-    /// vararg, a computed key) arrives trackless.
+    /// a registered field's tracks (slice 47). Anything else (a call,
+    /// a vararg, a computed key) arrives trackless *here*; a call
+    /// leaf's just-published return tracks are captured at evaluation
+    /// time by [`Self::evaluate_table`] instead (slice 66).
     fn expr_static_tracks(&self, expression: &Expr) -> Vec<usize> {
         match expression {
             Expr::Name(name) => self
@@ -8208,9 +9591,13 @@ impl Machine<'_> {
     }
 
     /// Registers the field at `path` below `(frame, root)` in each
-    /// named track (slice 47), except a track that already holds the
-    /// root as a plain slot: a field on a tracked root rides that
-    /// root's whole-value snapshot instead (the Q probe shape).
+    /// named track (slice 47). Slice 78: a track that already holds the
+    /// root as a plain slot records the path in `snapshot_fields`
+    /// instead of `fields` - the field rides that root's whole-value
+    /// snapshot (the Q probe shape), and registering it as a synced
+    /// field would clobber the root's sibling fields on adoption; the
+    /// snapshot paths are read only by the method-call-result receiver
+    /// channel.
     fn register_field_in_tracks(
         &mut self,
         frame: Frame,
@@ -8221,29 +9608,75 @@ impl Machine<'_> {
         let root_tracks = self.tracks_of_slot(&frame, root);
         for &index in tracks {
             if root_tracks.contains(&index) {
+                self.push_snapshot_field(index, &frame, root, path);
                 continue;
             }
-            if let Some(track) = self.pcall_tracks.get_mut(index)
-                && !track
-                    .fields
-                    .iter()
-                    .any(|(field_frame, field_root, field_path)| {
-                        Rc::ptr_eq(field_frame, &frame) && field_root == root && field_path == path
-                    })
-            {
-                track
-                    .fields
-                    .push((frame.clone(), root.to_owned(), path.to_vec()));
-            }
+            self.push_registered_field(index, &frame, root, path);
+        }
+    }
+
+    /// Slice 78: registers the field in `fields` regardless of the root's
+    /// own slot registrations - the forced mirror of a call-result
+    /// receiver's snapshot paths onto the method's `self` parameter, which
+    /// is slot-registered in the same track by the ordinary parameter
+    /// registrations first.
+    fn register_field_in_tracks_forced(
+        &mut self,
+        frame: Frame,
+        root: &str,
+        path: &[Value],
+        tracks: &[usize],
+    ) {
+        for &index in tracks {
+            self.push_registered_field(index, &frame, root, path);
+        }
+    }
+
+    fn push_registered_field(&mut self, index: usize, frame: &Frame, root: &str, path: &[Value]) {
+        if let Some(track) = self.pcall_tracks.get_mut(index)
+            && !track
+                .fields
+                .iter()
+                .any(|(field_frame, field_root, field_path)| {
+                    Rc::ptr_eq(field_frame, frame) && field_root == root && field_path == path
+                })
+        {
+            track
+                .fields
+                .push((frame.clone(), root.to_owned(), path.to_vec()));
+        }
+    }
+
+    fn push_snapshot_field(&mut self, index: usize, frame: &Frame, root: &str, path: &[Value]) {
+        if let Some(track) = self.pcall_tracks.get_mut(index)
+            && !track
+                .snapshot_fields
+                .iter()
+                .any(|(field_frame, field_root, field_path)| {
+                    Rc::ptr_eq(field_frame, frame) && field_root == root && field_path == path
+                })
+        {
+            track
+                .snapshot_fields
+                .push((frame.clone(), root.to_owned(), path.to_vec()));
         }
     }
 
     /// Removes every registered field at or below `prefix` under the
-    /// root slot (slice 47: a whole-field or ancestor rebind).
+    /// root slot (slice 47: a whole-field or ancestor rebind). Slice
+    /// 78: the root-snapshot paths under it go too - a rebound root or
+    /// field publishes nothing.
     fn untrack_fields_under(&mut self, frame: &Frame, root: &str, prefix: &[Value]) {
         for track in &mut self.pcall_tracks {
             track
                 .fields
+                .retain(|(field_frame, field_root, field_path)| {
+                    !(Rc::ptr_eq(field_frame, frame)
+                        && field_root == root
+                        && field_path.starts_with(prefix))
+                });
+            track
+                .snapshot_fields
                 .retain(|(field_frame, field_root, field_path)| {
                     !(Rc::ptr_eq(field_frame, frame)
                         && field_root == root
@@ -8294,8 +9727,9 @@ impl Machine<'_> {
     /// through a tracked slot or registered field (a plain tracked
     /// name in the minted shapes), the path from the constructor's
     /// root table to that leaf, prefixed by `prefix`. Nested
-    /// constructors recurse; a call leaf contributes nothing
-    /// (`blocked(...: table-field: call-return-into-field)`), as
+    /// constructors recurse; a call leaf contributes nothing *here*
+    /// (slice 66 captures its just-published return tracks while the
+    /// constructor is evaluated, see [`Self::evaluate_table`]), as
     /// does a computed keyed field.
     fn constructor_field_tracks(
         &self,
@@ -8332,6 +9766,169 @@ impl Machine<'_> {
                 if !tracks.is_empty() {
                     out.push((path, tracks));
                 }
+            }
+        }
+    }
+
+    /// Slice 63: merges one provenance entry, deduplicating tracks.
+    fn push_provenance(out: &mut FieldProvenances, path: Vec<Value>, tracks: Vec<usize>) {
+        if let Some((_, held)) = out.iter_mut().find(|(held_path, _)| *held_path == path) {
+            for track in tracks {
+                if !held.contains(&track) {
+                    held.push(track);
+                }
+            }
+        } else {
+            out.push((path, tracks));
+        }
+    }
+
+    /// Slice 63: the live registered field provenances below a
+    /// name-rooted expression (`box`, `box.w`), rebased below that
+    /// expression and prefixed by `prefix`. Read from the live track
+    /// registry at return time, so a field rebound after registration
+    /// (which untracks it) publishes nothing, and a field on a tracked
+    /// root - never registered - stays declined
+    /// (`blocked(pcall-table-writeback: call-return-alias:
+    /// call-index: field-return: tracked-root)`).
+    /// Slice 74: the path resolves a key that is a plain name holding a
+    /// string or number at the read, exactly as the write-back target
+    /// does ([`Self::resolved_index_path`]), so `local k = 'v'
+    /// return b[k]` publishes the registered `[v]`. Slice 76: a call key
+    /// resolves from its own recorded evaluation, so `return b[pick()]`
+    /// publishes the same path. A key holding a table or any other
+    /// computed key still declines
+    /// (`blocked(pcall-table-writeback: call-return-alias:
+    /// method-return-field: computed-key)`).
+    fn named_field_provenances(
+        &self,
+        expression: &Expr,
+        prefix: &[Value],
+        out: &mut FieldProvenances,
+    ) {
+        let Some((root, leaf_path)) = self.resolved_index_path(expression) else {
+            return;
+        };
+        let Some(frame) = self.slot_frame(&root) else {
+            return;
+        };
+        for (index, track) in self.pcall_tracks.iter().enumerate() {
+            for (field_frame, field_root, field_path) in &track.fields {
+                if Rc::ptr_eq(field_frame, &frame)
+                    && *field_root == root
+                    && field_path.starts_with(&leaf_path)
+                {
+                    let mut path = prefix.to_vec();
+                    path.extend_from_slice(&field_path[leaf_path.len()..]);
+                    Self::push_provenance(out, path, vec![index]);
+                }
+            }
+        }
+    }
+
+    /// Slice 78: the root-snapshot field provenances below a name-rooted
+    /// expression - paths that hold a copy of a tracked table but ride a
+    /// tracked root's whole-value snapshot instead of a same-frame field
+    /// registration. Read from [`PcallTrack::snapshot_fields`] at return
+    /// time with the same rebasing and prefixing as
+    /// [`Self::named_field_provenances`]: `return o` with `o = x; o.v = x`
+    /// publishes `[v]` from the track `o` stands in. A root rebound since
+    /// the registration untracks its paths (`untrack_fields_under`), so it
+    /// publishes nothing.
+    fn snapshot_field_provenances(
+        &self,
+        expression: &Expr,
+        prefix: &[Value],
+        out: &mut FieldProvenances,
+    ) {
+        let Some((root, leaf_path)) = self.resolved_index_path(expression) else {
+            return;
+        };
+        let Some(frame) = self.slot_frame(&root) else {
+            return;
+        };
+        for (index, track) in self.pcall_tracks.iter().enumerate() {
+            for (field_frame, field_root, field_path) in &track.snapshot_fields {
+                if Rc::ptr_eq(field_frame, &frame)
+                    && *field_root == root
+                    && field_path.starts_with(&leaf_path)
+                {
+                    let mut path = prefix.to_vec();
+                    path.extend_from_slice(&field_path[leaf_path.len()..]);
+                    Self::push_provenance(out, path, vec![index]);
+                }
+            }
+        }
+    }
+
+    /// Slice 88: the tracks a protected field argument provably arrived
+    /// through - the same-frame registered fields first (slice 47's
+    /// `arg_tracks`), else the root-snapshot paths a field under a tracked
+    /// root rides (slice 78's channel, read here at call time so
+    /// `pcall(function(w) ... end, box.v)` with `box = x; box.v = x`
+    /// registers `w` in the root's track). Empty when neither channel
+    /// names the value: a wrong field, an equal-content twin, a fresh copy
+    /// or a rebound root stays copy-local.
+    fn protected_argument_tracks(
+        &self,
+        expression: &Expr,
+        arg_tracks: &[Vec<usize>],
+    ) -> Option<Vec<usize>> {
+        let ordinary = arg_tracks.get(1).cloned().unwrap_or_default();
+        if !ordinary.is_empty() {
+            return Some(ordinary);
+        }
+        let mut found = FieldProvenances::new();
+        self.snapshot_field_provenances(expression, &[], &mut found);
+        let mut tracks: Vec<usize> = Vec::new();
+        for (_, path_tracks) in found {
+            for track in path_tracks {
+                if !tracks.contains(&track) {
+                    tracks.push(track);
+                }
+            }
+        }
+        (!tracks.is_empty()).then_some(tracks)
+    }
+
+    /// Slice 63: named-leaf expansion inside a returned
+    /// constructor — a leaf that is a literal name-rooted table
+    /// carries that table's registered field provenances below
+    /// the leaf path (`return {b = box}` publishes `[b, v]`).
+    /// Nested constructors recurse; computed keys contribute
+    /// nothing, exactly as in `constructor_field_tracks`.
+    fn constructor_named_tracks(
+        &self,
+        expression: &Expr,
+        prefix: &[Value],
+        out: &mut FieldProvenances,
+    ) {
+        let Expr::Table(fields) = expression else {
+            return;
+        };
+        let mut position = 0usize;
+        for field in fields {
+            let (key, value): (Value, &Expr) = match field {
+                TableField::Positional(value) => {
+                    position += 1;
+                    (Value::Number(position as f64), value)
+                }
+                TableField::Named(name, value) => (Value::Str(name.clone()), value),
+                TableField::Keyed(key_expression, value) => {
+                    let key = match key_expression {
+                        Expr::Str(text) => Value::Str(text.clone()),
+                        Expr::Number(number) => Value::Number(*number),
+                        _ => continue,
+                    };
+                    (key, value)
+                }
+            };
+            let mut path = prefix.to_vec();
+            path.push(key);
+            if matches!(value, Expr::Table(_)) {
+                self.constructor_named_tracks(value, &path, out);
+            } else {
+                self.named_field_provenances(value, &path, out);
             }
         }
     }
@@ -8395,12 +9992,18 @@ impl Machine<'_> {
     }
 
     /// Slice 47: writes a mutating table builtin's answered table
-    /// back to its target argument expression — a plain name (the
+    /// back to its target argument expression - a plain name (the
     /// slice-28 door), or, inside a protected call, an indexed
     /// field: the mutated table lands in the field either way, and
     /// a registered field's tracks adopt it as their snapshot.
     /// Outside a protected call an indexed target keeps the prior
     /// copy semantics.
+    /// Slice 70: the indexed path may be computed, as long as every
+    /// key resolves to a string or number at the read (a plain name
+    /// holding a literal): the evaluated key is a path element like
+    /// any other, so `local k = 'v' table.sort(y[k])` reaches the
+    /// field registered at `[v]`. A key from a call return or any
+    /// other expression still declines by the precise symbol.
     fn writeback_table_arg(&mut self, expression: &Expr, value: Value) -> FlowResult<()> {
         match expression {
             Expr::Name(name) => {
@@ -8408,7 +10011,7 @@ impl Machine<'_> {
                 Ok(())
             }
             Expr::Index { .. } if !self.pcall_tracks.is_empty() => {
-                let Some((root, path)) = Self::literal_index_path(expression) else {
+                let Some((root, path)) = self.resolved_index_path(expression) else {
                     return Ok(());
                 };
                 let frame = self.slot_frame(&root);
@@ -8542,6 +10145,15 @@ impl Machine<'_> {
                 frame.insert(param.clone(), value);
             }
         }
+        let mut pending_registrations: Vec<(usize, usize)> = Vec::new();
+        // Slice 67: the field mirrors the named door armed are consumed
+        // here (before the scope swap, while the caller's frames are
+        // live) and removed again after the body: the parameter frame
+        // is transient, so its registrations must not outlive the call.
+        let pending_field_mirrors = self.pending_param_fields.take();
+        let pending_snapshot_mirrors = self.pending_param_snapshot_fields.take();
+        let pending_snapshot_ordinary = self.pending_param_snapshot_ordinary.take();
+        let mut mirrored_fields: Vec<String> = Vec::new();
         // Slice 45: register this call's parameters in the live
         // pcall tracks. A pending list set by the calling door (or by
         // `pcall_writeback` for the protected function itself) is
@@ -8579,12 +10191,87 @@ impl Machine<'_> {
                     found
                 }
             };
+            pending_registrations.clone_from(&registrations);
             for (param_index, track_index) in registrations {
                 if matches!(arguments.get(param_index), Some(Value::Table(_)))
                     && let Some(param) = function.params.get(param_index)
                 {
                     let param = param.clone();
                     self.register_slot_in_tracks(params_frame.clone(), &param, &[track_index]);
+                }
+            }
+            // Slice 67: mirror the argument's registered field paths onto
+            // the parameter of the same index (a helper receiving `box`
+            // answers `b.v` for the registered `box.v`). Only a path that
+            // still stands as a table in the parameter's copy registers;
+            // a rebound parameter untracks through the plain-name write.
+            if let Some(mirrors) = pending_field_mirrors {
+                for (param_index, path, tracks) in mirrors {
+                    let Some(param) = function.params.get(param_index).cloned() else {
+                        continue;
+                    };
+                    let stands = params_frame
+                        .borrow()
+                        .get(&param)
+                        .cloned()
+                        .and_then(|value| Self::get_at_path(&value, &path));
+                    if matches!(stands, Some(Value::Table(_))) {
+                        self.register_field_in_tracks(params_frame.clone(), &param, &path, &tracks);
+                        if !mirrored_fields.contains(&param) {
+                            mirrored_fields.push(param);
+                        }
+                    }
+                }
+            }
+            // Slice 78: the call-result receiver's snapshot paths register
+            // forcibly: the parameter is already a slot of the same track
+            // (registered just above), which the ordinary mirror skips, yet
+            // the field read under it must resolve the tracked table
+            // (`return self.v` after `o.v = x`).
+            if let Some(mirrors) = pending_snapshot_mirrors {
+                for (param_index, path, tracks) in mirrors {
+                    let Some(param) = function.params.get(param_index).cloned() else {
+                        continue;
+                    };
+                    let stands = params_frame
+                        .borrow()
+                        .get(&param)
+                        .cloned()
+                        .and_then(|value| Self::get_at_path(&value, &path));
+                    if matches!(stands, Some(Value::Table(_))) {
+                        self.register_field_in_tracks_forced(
+                            params_frame.clone(),
+                            &param,
+                            &path,
+                            &tracks,
+                        );
+                        if !mirrored_fields.contains(&param) {
+                            mirrored_fields.push(param);
+                        }
+                    }
+                }
+            }
+            // Slice 80: the plain named door's snapshot paths mirror through
+            // the ordinary registration - a parameter that is itself a
+            // tracked slot keeps them on the root's snapshot channel (a
+            // `return param` then forwards them), a non-slot parameter takes
+            // them as an ordinary synced field.
+            if let Some(mirrors) = pending_snapshot_ordinary {
+                for (param_index, path, tracks) in mirrors {
+                    let Some(param) = function.params.get(param_index).cloned() else {
+                        continue;
+                    };
+                    let stands = params_frame
+                        .borrow()
+                        .get(&param)
+                        .cloned()
+                        .and_then(|value| Self::get_at_path(&value, &path));
+                    if matches!(stands, Some(Value::Table(_))) {
+                        self.register_field_in_tracks(params_frame.clone(), &param, &path, &tracks);
+                        if !mirrored_fields.contains(&param) {
+                            mirrored_fields.push(param);
+                        }
+                    }
                 }
             }
         }
@@ -8595,30 +10282,89 @@ impl Machine<'_> {
         // deterministic replay re-derives the identical pack (arguments are
         // values rebuilt per pass), so no pack is ever snapshotted raw.
         let pack = if function.vararg {
-            Some(
-                arguments
-                    .get(function.params.len()..)
-                    .unwrap_or(&[])
-                    .to_vec(),
-            )
+            let values = arguments
+                .get(function.params.len()..)
+                .unwrap_or(&[])
+                .to_vec();
+            // Slice 57: pack tracks slice the method door's
+            // full-argument tracks exactly as values slice the
+            // argument list. Slice 58: with no method channel,
+            // derive them from this call's pending registrations
+            // (plain/computed/protected doors set those from a
+            // tracked explist; the content fallback registers
+            // named params only, so its packs stay trackless).
+            let mut pack_tracks = match self.pending_vararg_tracks.take() {
+                Some(full) => full.get(function.params.len()..).unwrap_or(&[]).to_vec(),
+                None => (0..values.len())
+                    .map(|offset| {
+                        let arg_index = function.params.len() + offset;
+                        pending_registrations
+                            .iter()
+                            .filter(|(index, _)| *index == arg_index)
+                            .map(|(_, track)| *track)
+                            .collect()
+                    })
+                    .collect(),
+            };
+            pack_tracks.resize(values.len(), Vec::new());
+            Some((values, pack_tracks))
         } else {
+            self.pending_vararg_tracks = None;
             None
         };
         let saved = core::mem::replace(&mut self.scopes, function.captured.clone());
-        self.scopes.push(params_frame);
+        // The frame is kept for the slice-67 mirror cleanup after the body.
+        self.scopes.push(params_frame.clone());
         self.vararg_stack.push(pack);
         // Slice 46: this call's return-track frame, filled by its
         // `return` statement and published to the calling
         // `call_multi` frame below.
         self.return_track_stack.push(Vec::new());
+        self.return_provenance_stack.push(Vec::new());
+        self.return_snapshot_field_stack.push(Vec::new());
+        self.return_origin_stack.push(Vec::new());
+        // Slice 95: alias records made inside this call die with its frames.
+        let alias_mark = self.alias_slots.len();
         self.call_depth += 1;
         let result = self.exec_block(&function.body);
         self.call_depth -= 1;
         self.vararg_stack.pop();
+        // Slice 67: the parameter frame is transient; drop its mirrored
+        // field registrations now that the return provenance was taken.
+        for param in &mirrored_fields {
+            self.untrack_fields_under(&params_frame, param, &[]);
+        }
         let returned_tracks = self.return_track_stack.pop().unwrap_or_default();
         if let Some(frame) = self.call_return_frames.last_mut() {
             *frame = returned_tracks;
         }
+        let returned_provenances = self.return_provenance_stack.pop().unwrap_or_default();
+        if let Some(frame) = self.call_provenance_frames.last_mut() {
+            *frame = returned_provenances;
+        }
+        let returned_snapshot_fields = self.return_snapshot_field_stack.pop().unwrap_or_default();
+        if let Some(frame) = self.call_snapshot_field_frames.last_mut() {
+            *frame = returned_snapshot_fields;
+        }
+        // Slice 93: publish this call's first return origin while an
+        // assignment-intermediate capture is armed. An origin in a frame
+        // the function captured survives the call; a local frame is
+        // transient and is dropped; the call's own first parameter is kept
+        // for the in-tree redirect (slice 94), which decides at the
+        // assignment whether it still answers the base it was passed. The
+        // outermost dispatched call finishes last, so a nested call's
+        // origin never leaks.
+        let returned_origins = self.return_origin_stack.pop().unwrap_or_default();
+        if self.capture_return_origin {
+            let origin = returned_origins.into_iter().next().flatten();
+            self.captured_return_origin = origin.and_then(|mut origin| {
+                origin.first_parameter =
+                    Self::origin_is_first_parameter(function, &params_frame, &origin);
+                (origin.first_parameter || Self::origin_outlives_call(function, &origin))
+                    .then_some(origin)
+            });
+        }
+        self.alias_slots.truncate(alias_mark);
         // Slice 32's __newindex bridge: while a dispatch capture is armed,
         // record this call's first parameter (the scopes' top frame is
         // still the parameter frame here). The outermost dispatched call
@@ -9653,11 +11399,18 @@ impl Machine<'_> {
     /// in that slot registers identically — the colon receiver is
     /// the method call's own parameter 0 and never shifts this
     /// door's `arg_tracks` alignment.
+    /// Slice 83: a method-call target whose method returned its whole
+    /// receiver (`function o:get() return self end`) writes the mutated
+    /// copy back into the receiver's own slot instead of dropping it:
+    /// the method door armed one receiver track for it and its first
+    /// return value's tracks proved the identity, so
+    /// `pcall(table.sort, o:get())` sorts `o` itself as stock Lua does.
     fn pcall_writeback(
         &mut self,
         arguments: &[Value],
         expressions: &[Expr],
         arg_tracks: &[Vec<usize>],
+        arg_fields: &[FieldProvenances],
     ) -> FlowResult<Option<Vec<Value>>> {
         let Some(callee) = arguments.first() else {
             return Ok(None);
@@ -9691,15 +11444,62 @@ impl Machine<'_> {
                         // (its receiver rides as its own parameter
                         // 0), so the target slot's tracks are the
                         // method call's own returned tracks.
+                        // Slice 62: an indexed call result
+                        // (`wrap(x)[1]`) adopts identically onto
+                        // its published element provenance.
                         if matches!(
                             target,
-                            Expr::Call { .. } | Expr::CallValue { .. } | Expr::MethodCall { .. }
+                            Expr::Call { .. }
+                                | Expr::CallValue { .. }
+                                | Expr::MethodCall { .. }
+                                | Expr::Index { .. }
                         ) && matches!(arguments.get(index + 1), Some(Value::Table(_)))
                         {
                             let value_tracks =
                                 arg_tracks.get(index + 1).cloned().unwrap_or_default();
                             for track in value_tracks {
                                 self.sync_track_snapshot(track, &value);
+                            }
+                        }
+                        // Slice 83: a method-call target whose method
+                        // returned its whole receiver (proved by the
+                        // receiver track the method door armed) is the
+                        // very table the builtin sorted, so the mutated
+                        // copy is written back into the receiver's own
+                        // slot - plain name or field - exactly as a
+                        // direct target would be. Without the proof the
+                        // sorted copy stays dropped (a twin is never
+                        // written by content). Slice 85: an indexed
+                        // receiver writes through the field path stored at
+                        // arming time, verbatim - never re-resolved, so a
+                        // key rebound after the read cannot redirect it.
+                        if let Expr::MethodCall { base, .. } = target
+                            && let Some(receiver) = self
+                                .method_receiver_returns
+                                .remove(&Self::expr_address(target))
+                        {
+                            match receiver {
+                                ReceiverTarget::Plain => {
+                                    self.writeback_table_arg(base, value.clone())?;
+                                }
+                                ReceiverTarget::Field(frame, root, path) => {
+                                    // The live tracks holding that field (an outer
+                                    // track that registered the same table) adopt
+                                    // the sorted copy as their snapshot, exactly as
+                                    // `writeback_table_arg` syncs a registered field.
+                                    let registered = self.tracks_of_field(&frame, &root, &path);
+                                    match self.assign_index_path(frame, root, path, value.clone()) {
+                                        Ok(()) => {
+                                            if matches!(value, Value::Table(_)) {
+                                                for index in registered {
+                                                    self.sync_track_snapshot(index, &value);
+                                                }
+                                            }
+                                        }
+                                        Err(Abort::Error(_)) => {}
+                                        Err(aborted) => return Err(aborted),
+                                    }
+                                }
                             }
                         }
                     }
@@ -9739,15 +11539,21 @@ impl Machine<'_> {
         // values, a computed key, a call return into the field, a
         // field on a tracked root) has empty tracks and declines
         // below, keeping its precise blocked symbol.
+        // Slice 88: a field on a tracked root rides the root's
+        // whole-value snapshot instead of `fields`; its paths are read
+        // from that channel here ([`Self::snapshot_field_provenances`],
+        // the slice-78 reader) and the protected parameter registers in
+        // the named tracks exactly as a registered field's do, so the
+        // returned alias sorts the root itself.
         if let Value::Function(function) = callee
             && let Some(expression @ Expr::Index { .. }) = expressions.get(1)
             && matches!(arguments.get(1), Some(Value::Table(_)))
             && Self::literal_index_path(expression).is_some()
-            && arg_tracks.get(1).is_some_and(|tracks| !tracks.is_empty())
+            && let Some(protected_tracks) = self.protected_argument_tracks(expression, arg_tracks)
         {
             let function = (**function).clone();
             let pending: Vec<(usize, usize)> =
-                arg_tracks[1].iter().map(|&track| (0, track)).collect();
+                protected_tracks.iter().map(|&track| (0, track)).collect();
             self.pending_param_tracks = Some(pending);
             let called = self.call_function(&function, arguments.get(1..).unwrap_or(&[]));
             self.pending_param_tracks = None;
@@ -9805,6 +11611,11 @@ impl Machine<'_> {
         // inside that call), so the outer `arg_tracks` alignment
         // and every gate above are unchanged; a fresh receiver
         // returning `self` publishes no tracks and declines.
+        // Slice 75: the expanded values' registered field
+        // provenances mirror onto their own parameters as well (the
+        // named door's slice-67 rule), so a field read of a later
+        // parameter resolves the tracked table; a value carrying a
+        // tracked field but no tracks of its own enters the arm too.
         if let Value::Function(function) = callee
             && let Some(expression) = expressions.get(1)
             && matches!(
@@ -9816,9 +11627,12 @@ impl Machine<'_> {
                 || (expressions.len() == 2
                     && arguments.iter().enumerate().skip(2).any(|(index, value)| {
                         matches!(value, Value::Table(_))
-                            && arg_tracks
+                            && (arg_tracks
                                 .get(index)
                                 .is_some_and(|tracks| !tracks.is_empty())
+                                || arg_fields
+                                    .get(index)
+                                    .is_some_and(|fields| !fields.is_empty()))
                     })))
         {
             let function = (**function).clone();
@@ -9834,9 +11648,37 @@ impl Machine<'_> {
             } else {
                 pending = arg_tracks[1].iter().map(|&track| (0, track)).collect();
             }
+            // Slice 75: the expanded values' registered field provenances
+            // mirror onto their own parameters exactly as the named and
+            // method doors' do, so a field read of a parameter
+            // (`table.sort(b.v)`) resolves the tracked table.
+            let mut field_mirrors: ParamFieldMirrors = Vec::new();
+            if expressions.len() == 2 {
+                for (index, value) in arguments.iter().enumerate().skip(1) {
+                    if matches!(value, Value::Table(_))
+                        && let Some(fields) = arg_fields.get(index)
+                    {
+                        field_mirrors.extend(
+                            fields
+                                .iter()
+                                .map(|(path, tracks)| (index - 1, path.clone(), tracks.clone())),
+                        );
+                    }
+                }
+            } else if let Some(fields) = arg_fields.get(1) {
+                field_mirrors.extend(
+                    fields
+                        .iter()
+                        .map(|(path, tracks)| (0, path.clone(), tracks.clone())),
+                );
+            }
             self.pending_param_tracks = Some(pending);
+            if !field_mirrors.is_empty() {
+                self.pending_param_fields = Some(field_mirrors);
+            }
             let called = self.call_function(&function, arguments.get(1..).unwrap_or(&[]));
             self.pending_param_tracks = None;
+            self.pending_param_fields = None;
             return match called {
                 Ok(values) => {
                     let mut out = vec![Value::Bool(true)];
@@ -9886,6 +11728,7 @@ impl Machine<'_> {
                     .map(|frame| vec![(frame, name.clone())])
                     .unwrap_or_default(),
                 fields: Vec::new(),
+                snapshot_fields: Vec::new(),
                 snapshot: None,
             });
             let mut pending = vec![(0, track_index)];
@@ -10649,6 +12492,134 @@ impl Machine<'_> {
         }
     }
 
+    /// Evaluates a table constructor. With `capture` set (slice 66) the
+    /// field provenances it mints are recorded too: every leaf whose
+    /// value arrives through a tracked slot, a registered field or a
+    /// call's just-published return tracks contributes its path
+    /// (prefixed by `prefix` inside a nested constructor) and tracks.
+    /// A call leaf is read immediately after its evaluation because the
+    /// publication survives only until the next call; a computed keyed
+    /// field contributes nothing, as in
+    /// [`Self::constructor_field_tracks`].
+    fn evaluate_table(
+        &mut self,
+        fields: &[TableField],
+        prefix: &[Value],
+        mut capture: Option<&mut FieldProvenances>,
+    ) -> FlowResult<Value> {
+        let mut table = LuaTable::default();
+        let mut position = 0usize;
+        for (index, field) in fields.iter().enumerate() {
+            // Lua's constructor rule: only a call in the very last
+            // field expands to every value it returns, each taking
+            // the next position; any earlier positional call is a
+            // single (truncated) value.
+            if index + 1 == fields.len()
+                && let TableField::Positional(expression) = field
+                && matches!(
+                    expression,
+                    Expr::Call { .. }
+                        | Expr::CallValue { .. }
+                        | Expr::MethodCall { .. }
+                        | Expr::Vararg
+                )
+            {
+                for (returned, value) in self.call_multi(expression)?.into_iter().enumerate() {
+                    position += 1;
+                    let key = Value::Number(position as f64);
+                    if let Some(out) = capture.as_deref_mut() {
+                        let tracks = self
+                            .last_call_return_tracks
+                            .get(returned)
+                            .cloned()
+                            .unwrap_or_default();
+                        if !tracks.is_empty() {
+                            let mut path = prefix.to_vec();
+                            path.push(key.clone());
+                            Self::push_provenance(out, path, tracks);
+                        }
+                    }
+                    table
+                        .set(key, value)
+                        .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
+                }
+                continue;
+            }
+            let (key, value) = match field {
+                TableField::Positional(expression) => {
+                    position += 1;
+                    let key = Value::Number(position as f64);
+                    let value = self.evaluate_table_field(
+                        expression,
+                        &key,
+                        prefix,
+                        capture.as_deref_mut(),
+                    )?;
+                    (key, value)
+                }
+                TableField::Keyed(key_expression, value_expression) => {
+                    let key = self.evaluate(key_expression)?;
+                    let value = if matches!(key_expression, Expr::Str(_) | Expr::Number(_)) {
+                        self.evaluate_table_field(
+                            value_expression,
+                            &key,
+                            prefix,
+                            capture.as_deref_mut(),
+                        )?
+                    } else {
+                        self.evaluate(value_expression)?
+                    };
+                    (key, value)
+                }
+                TableField::Named(name, value_expression) => {
+                    let key = Value::Str(name.clone());
+                    let value = self.evaluate_table_field(
+                        value_expression,
+                        &key,
+                        prefix,
+                        capture.as_deref_mut(),
+                    )?;
+                    (key, value)
+                }
+            };
+            table
+                .set(key, value)
+                .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
+        }
+        Ok(Value::Table(Box::new(table)))
+    }
+
+    /// One constructor field's value under capture (slice 66): a nested
+    /// constructor recurses with the extended path; any other
+    /// expression evaluates normally and contributes its
+    /// arrived-through tracks when the value is a table.
+    fn evaluate_table_field(
+        &mut self,
+        expression: &Expr,
+        key: &Value,
+        prefix: &[Value],
+        capture: Option<&mut FieldProvenances>,
+    ) -> FlowResult<Value> {
+        let Some(out) = capture else {
+            return self.evaluate(expression);
+        };
+        let mut path = prefix.to_vec();
+        path.push(key.clone());
+        if let Expr::Table(inner) = expression {
+            // The plain path would have ticked once inside `evaluate`.
+            self.tick()?;
+            return self.evaluate_table(inner, &path, Some(out));
+        }
+        let value = self.evaluate(expression)?;
+        if matches!(value, Value::Table(_)) {
+            let tracks = self.expr_value_tracks(expression, &value);
+            if !tracks.is_empty() {
+                Self::push_provenance(out, path, tracks);
+            }
+        }
+        Ok(value)
+    }
+
     fn evaluate(&mut self, expression: &Expr) -> FlowResult<Value> {
         self.tick()?;
         match expression {
@@ -10715,53 +12686,29 @@ impl Machine<'_> {
                 )
                 .into()),
             },
-            Expr::Table(fields) => {
-                let mut table = LuaTable::default();
-                let mut position = 0usize;
-                for (index, field) in fields.iter().enumerate() {
-                    // Lua's constructor rule: only a call in the very last
-                    // field expands to every value it returns, each taking
-                    // the next position; any earlier positional call is a
-                    // single (truncated) value.
-                    if index + 1 == fields.len()
-                        && let TableField::Positional(expression) = field
-                        && matches!(
-                            expression,
-                            Expr::Call { .. }
-                                | Expr::CallValue { .. }
-                                | Expr::MethodCall { .. }
-                                | Expr::Vararg
-                        )
-                    {
-                        for value in self.call_multi(expression)? {
-                            position += 1;
-                            table.set(Value::Number(position as f64), value).map_err(
-                                |message| Abort::Error(LuaError::runtime(self.line, message)),
-                            )?;
-                        }
-                        continue;
-                    }
-                    let stored = match field {
-                        TableField::Positional(expression) => {
-                            position += 1;
-                            (Value::Number(position as f64), self.evaluate(expression)?)
-                        }
-                        TableField::Keyed(key, value) => {
-                            (self.evaluate(key)?, self.evaluate(value)?)
-                        }
-                        TableField::Named(name, value) => {
-                            (Value::Str(name.clone()), self.evaluate(value)?)
-                        }
-                    };
-                    table
-                        .set(stored.0, stored.1)
-                        .map_err(|message| Abort::Error(LuaError::runtime(self.line, message)))?;
-                }
-                Ok(Value::Table(Box::new(table)))
-            }
+            Expr::Table(fields) => self.evaluate_table(fields, &[], None),
             Expr::Index { base, key } => {
                 let base_value = self.evaluate(base)?;
-                let key = self.evaluate(key)?;
+                let key_expression: &Expr = key;
+                let key = self.evaluate(key_expression)?;
+                // Slice 76: a call key's answer is consumed by this read
+                // and stored nowhere else; record it by the key
+                // expression's address so a later path read of the same
+                // expression resolves it like a literal.
+                // Slice 86: every key expression is recorded that way, so an
+                // arming-time path resolver reuses the key this read actually
+                // used - never a live slot a side effect may have rebound,
+                // and never a later evaluation of the same call. A key that
+                // is not a path element records `None` (never a stale scalar).
+                self.index_key_values.insert(
+                    Self::expr_address(key_expression),
+                    match &key {
+                        Value::Str(text) => Some(PathKey::Str(text.clone())),
+                        Value::Number(number) => Some(PathKey::Number(*number)),
+                        Value::Bool(value) => Some(PathKey::Bool(*value)),
+                        _ => None,
+                    },
+                );
                 // A field read on the undefined global `string` mints the
                 // library builtin value (slice 27), as a string read does
                 // in `index_value`; a program-defined `string` (even as
@@ -14531,6 +16478,428 @@ mod tests {
     }
 
     #[test]
+    fn newindex_intermediate_index_function_form_writes_back_to_the_returned_slot() {
+        // Slice 93: an assignment through an __index-provided intermediate.
+        // Stock Lua 5.5.1 writes into the table the metamethod returned; the
+        // subset's owned values have no reference, so the write is applied to
+        // the lvalue the metamethod's `return` resolved (its captured slot).
+        assert_eq!(
+            out(
+                "local inner={} local t=setmetatable({},{__index=function() return inner end}) local ok=pcall(function() t.a.b=1 end) print(ok,inner.b)"
+            ),
+            ["true\t1"]
+        );
+        assert_eq!(
+            out(
+                "local inner={} local t=setmetatable({},{__index=function() return inner end}) t.a.b=1 print(inner.b)"
+            ),
+            ["1"]
+        );
+        // A global origin is a slot of the globals frame.
+        assert_eq!(
+            out(
+                "ginner={} local t=setmetatable({},{__index=function() return ginner end}) t.a.b=1 print(ginner.b)"
+            ),
+            ["1"]
+        );
+        // A field origin: `return box.v` redirects to box's resolved path.
+        assert_eq!(
+            out(
+                "local box={v={}} local t=setmetatable({},{__index=function() return box.v end}) t.a.b=1 print(box.v.b)"
+            ),
+            ["1"]
+        );
+        // Slot-precise: an equal-content twin is never written.
+        assert_eq!(
+            out(
+                "local a,b={},{} local t=setmetatable({},{__index=function() return b end}) t.a.x=1 print(a.x,b.x)"
+            ),
+            ["nil\t1"]
+        );
+        // The answered table's own __newindex is consulted for the last key.
+        assert_eq!(
+            out(
+                r#"local inner=setmetatable({},{__newindex=function(s,k,v) print("ni",k,v) end}) local t=setmetatable({},{__index=function() return inner end}) t.a.b=1"#
+            ),
+            ["ni\tb\t1"]
+        );
+    }
+
+    #[test]
+    fn newindex_intermediate_index_parameter_self_return_writes_back_into_the_tree() {
+        // Slice 94: an `__index` function answering its own first parameter.
+        // The parameter holds the base this walk passed, so the remaining keys
+        // store at the in-tree entry the walk already holds (stock Lua stores
+        // on the reference the metamethod returned).
+        assert_eq!(
+            out("local t=setmetatable({},{__index=function(x) return x end}) t.a.b=1 print(t.b)"),
+            ["1"]
+        );
+        // Every remaining key re-enters the same in-tree entry.
+        assert_eq!(
+            out(
+                "local t=setmetatable({},{__index=function(x) return x end}) t.a.b.c=2 print(t.b.c)"
+            ),
+            ["2"]
+        );
+        // The base's own __newindex still governs the last key.
+        assert_eq!(
+            out(
+                r#"local t=setmetatable({},{__index=function(x) return x end,__newindex=function(s,k,v) print("ni",k,v) end}) t.a.b=1"#
+            ),
+            ["ni\tb\t1"]
+        );
+        // A rebound parameter no longer answers the base: the store stays
+        // copy-local (the fresh table differs by its absent metatable).
+        assert_eq!(
+            out(
+                "local t=setmetatable({},{__index=function(x) x={} return x end}) t.a.b=1 print(rawget(t,\"b\"))"
+            ),
+            ["nil"]
+        );
+    }
+
+    #[test]
+    fn newindex_intermediate_index_local_alias_of_a_captured_slot_writes_back() {
+        // Slice 95: a metamethod-local alias of a captured table. The local
+        // frame is transient, but the slot it aliases is owned by a captured
+        // frame, so the returned value resolves through the alias chain to
+        // that slot at the `return` (stock Lua stores on the reference).
+        assert_eq!(
+            out(
+                "local inner={} local t=setmetatable({},{__index=function() local x=inner return x end}) t.a.b=1 print(inner.b)"
+            ),
+            ["1"]
+        );
+        // A same-frame alias chain resolves to the captured slot too.
+        assert_eq!(
+            out(
+                "local inner={} local t=setmetatable({},{__index=function() local x=inner local y=x return y end}) t.a.b=1 print(inner.b)"
+            ),
+            ["1"]
+        );
+        // Every remaining key re-enters the resolved slot.
+        assert_eq!(
+            out(
+                "local inner={b={}} local t=setmetatable({},{__index=function() local x=inner return x end}) t.a.b.c=2 print(inner.b.c)"
+            ),
+            ["2"]
+        );
+        // An alias of the first parameter keeps slice 94's in-tree redirect.
+        assert_eq!(
+            out(
+                "local t=setmetatable({},{__index=function(p) local x=p return x end}) t.a.b=1 print(t.b)"
+            ),
+            ["1"]
+        );
+        // An equal-content twin never stands in for the aliased slot: the
+        // chain is provenance, not a content match.
+        assert_eq!(
+            out(
+                "local inner={} local t=setmetatable({},{__index=function() local twin={} local x=inner return x end}) t.a.b=1 print(inner.b)"
+            ),
+            ["1"]
+        );
+        // A rebound alias follows the rebind, not its earlier source.
+        assert_eq!(
+            out(
+                "local inner={} local other={} local t=setmetatable({},{__index=function() local x=inner x=other return x end}) t.a.b=1 print(inner.b,other.b)"
+            ),
+            ["nil\t1"]
+        );
+    }
+
+    #[test]
+    fn newindex_intermediate_index_call_return_writes_back() {
+        // Slice 96: an `__index` function returning a call's result. The
+        // callee's own return origin is captured when it exits; an
+        // exactly-one-call return keeps it instead of overwriting it with the
+        // metamethod's own return value.
+        assert_eq!(
+            out(
+                "local inner={} local function get() return inner end local t=setmetatable({},{__index=function() return get() end}) t.a.b=1 print(inner.b)"
+            ),
+            ["1"]
+        );
+        // Every remaining key re-enters the resolved slot.
+        assert_eq!(
+            out(
+                "local inner={b={}} local function get() return inner end local t=setmetatable({},{__index=function() return get() end}) t.a.b.c=2 print(inner.b.c)"
+            ),
+            ["2"]
+        );
+        // A field path returned by the callee keeps its path.
+        assert_eq!(
+            out(
+                "local box={v={}} local function get() return box.v end local t=setmetatable({},{__index=function() return get() end}) t.a.b=1 print(box.v.b)"
+            ),
+            ["1"]
+        );
+        // Slot-precise: an equal-content twin is never written.
+        assert_eq!(
+            out(
+                "local a,b={},{} local function get() return b end local t=setmetatable({},{__index=function() return get() end}) t.a.x=1 print(a.x,b.x)"
+            ),
+            ["nil\t1"]
+        );
+        // A call-local return has no origin that outlives the call: the store
+        // stays in the answered copy, never in a content-equal captured table,
+        // and the copy is not kept at `t.a` (a later read re-enters __index).
+        assert_eq!(
+            out(
+                "local inner={} local function get() local y={} return y end local t=setmetatable({},{__index=function() return get() end}) t.a.b=1 print(inner.b,t.a.b)"
+            ),
+            ["nil\tnil"]
+        );
+        // A builtin call publishes no origin: an earlier callee's origin
+        // never stands in for its answer, even a content-equal one.
+        assert_eq!(
+            out(
+                "local inner={} local function first() return inner end local t=setmetatable({},{__index=function() local x=first() return setmetatable({}, getmetatable(x)) end}) t.a.b=1 print(inner.b)"
+            ),
+            ["nil"]
+        );
+    }
+
+    #[test]
+    fn newindex_intermediate_index_call_return_suspension_replays_identically() {
+        let program = "local inner={} local function get() local e,c=os.pullEvent('modem_message') return inner end local t=setmetatable({},{__index=function() return get() end}) t.a.b=1 print(inner.b)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1"]);
+    }
+
+    #[test]
+    fn newindex_intermediate_index_local_alias_of_a_field_writes_back() {
+        // Slice 97: a metamethod-local alias whose source is a field of a
+        // captured slot. The alias chain records the field path alongside its
+        // root, so the returned alias names the in-tree field (stock Lua
+        // stores on the reference the metamethod answered).
+        assert_eq!(
+            out(
+                "local box={v={}} local t=setmetatable({},{__index=function() local x=box.v return x end}) t.a.b=1 print(box.v.b)"
+            ),
+            ["1"]
+        );
+        // A same-frame alias chain carries the field path through.
+        assert_eq!(
+            out(
+                "local box={v={}} local t=setmetatable({},{__index=function() local x=box.v local y=x return y end}) t.a.b=1 print(box.v.b)"
+            ),
+            ["1"]
+        );
+        // A deep field path resolves at any depth.
+        assert_eq!(
+            out(
+                "local box={w={v={}}} local t=setmetatable({},{__index=function() local x=box.w.v return x end}) t.a.b=1 print(box.w.v.b)"
+            ),
+            ["1"]
+        );
+        // A plain assignment from a field records the same source.
+        assert_eq!(
+            out(
+                "local box={v={}} local t=setmetatable({},{__index=function() local x x=box.v return x end}) t.a.b=1 print(box.v.b)"
+            ),
+            ["1"]
+        );
+        // A field read of a returned field alias composes the two paths.
+        assert_eq!(
+            out(
+                "local box={v={w={}}} local t=setmetatable({},{__index=function() local x=box.v return x.w end}) t.a.b=1 print(box.v.w.b)"
+            ),
+            ["1"]
+        );
+        // Slot-precise: an equal-content twin field is never written.
+        assert_eq!(
+            out(
+                "local box={v={},w={}} local t=setmetatable({},{__index=function() local x=box.w return x end}) t.a.b=1 print(box.v.b,box.w.b)"
+            ),
+            ["nil\t1"]
+        );
+        // A rebound alias follows the rebind, not its earlier field source.
+        assert_eq!(
+            out(
+                "local box={v={},w={}} local t=setmetatable({},{__index=function() local x=box.v x=box.w return x end}) t.a.b=1 print(box.v.b,box.w.b)"
+            ),
+            ["nil\t1"]
+        );
+        // A field of a call-local has no origin that outlives the call.
+        assert_eq!(
+            out(
+                "local t=setmetatable({},{__index=function() local y={v={}} local x=y.v return x end}) t.a.b=1 print(t.a.b)"
+            ),
+            ["nil"]
+        );
+    }
+
+    #[test]
+    fn newindex_intermediate_index_local_alias_of_a_field_suspension_replays_identically() {
+        let program = "local box={v={}} local t=setmetatable({},{__index=function() local e,c=os.pullEvent('modem_message') local x=box.v return x end}) t.a.b=1 print(box.v.b)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1"]);
+    }
+
+    #[test]
+    fn newindex_intermediate_index_local_alias_suspension_replays_identically() {
+        let program = "local inner={} local t=setmetatable({},{__index=function() local e,c=os.pullEvent('modem_message') local x=inner return x end}) t.a.b=1 print(inner.b)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1"]);
+    }
+
+    #[test]
+    fn newindex_intermediate_index_table_form_writes_into_the_metatable_proxy() {
+        // The metatable is an owned copy (the recorded value-semantics
+        // deviation): the write lands in the copy inside `t`, so `t` reads it
+        // back while the external `p` stays untouched, unlike stock Lua.
+        assert_eq!(
+            out("local p={a={}} local t=setmetatable({},{__index=p}) t.a.b=1 print(p.a.b,t.a.b)"),
+            ["nil\t1"]
+        );
+        // A chain of proxies resolves like the read path.
+        assert_eq!(
+            out(
+                "local p1={a={}} local p2=setmetatable({},{__index=p1}) local t=setmetatable({},{__index=p2}) t.a.b=2 print(t.a.b)"
+            ),
+            ["2"]
+        );
+        // A proxy without the key still refuses the nil intermediate.
+        let error = err("local p={} local t=setmetatable({},{__index=p}) t.a.b=1");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to index a nil value")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn newindex_intermediate_index_errors_mirror_the_read_path() {
+        let error = err("local t=setmetatable({},{__index=function() return nil end}) t.a.b=1");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to index a nil value")),
+            "unexpected error: {error}"
+        );
+        let error = err("local t=setmetatable({},{__index=function() return 7 end}) t.a.b=1");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("attempt to index a number value")),
+            "unexpected error: {error}"
+        );
+        // The chain bound is the read path's.
+        let error = err("local p={} for i=1,150 do p=setmetatable({},{__index=p}) end p.x.y=1");
+        assert!(
+            matches!(&error, LuaError::Runtime { message, .. } if message.contains("'__index' chain too long; possible loop")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn newindex_intermediate_index_unproven_origins_stay_copy_local() {
+        // A multi-value return list keeps no origin: only an exactly-one-call
+        // return adopts the callee's
+        // (`blocked(no-newindex-intermediate-index: unproven-origin)`). The
+        // copy-local store is not kept at `t.a`, so a later read re-enters
+        // __index and answers nil again.
+        assert_eq!(
+            out(
+                "local i={} local o={} local function g() return i end local function h() return o end local t=setmetatable({},{__index=function() return g(), h() end}) t.a.b=1 print(i.b,o.b,t.a.b)"
+            ),
+            ["nil\tnil\tnil"]
+        );
+        // A local alias of a same-frame local is still transient: nothing
+        // outlives the call to write back to
+        // (`blocked(no-newindex-intermediate-index: unproven-origin)`).
+        // A captured slot aliased by a local was minted in slice 95
+        // (0.2.85): see
+        // newindex_intermediate_index_local_alias_of_a_captured_slot_writes_back.
+        assert_eq!(
+            out(
+                "local t=setmetatable({},{__index=function() local y={} local x=y return x end}) t.a.b=1 print(t.a.b)"
+            ),
+            ["nil"]
+        );
+        // The metamethod's own parameter was minted in slice 94
+        // (0.2.84): see
+        // newindex_intermediate_index_parameter_self_return_writes_back_into_the_tree.
+        // A fresh table return has no lvalue at all (stock loses it as well).
+        assert_eq!(
+            out("local t=setmetatable({},{__index=function() return {} end}) t.a.b=1 print(t.a.b)"),
+            ["nil"]
+        );
+    }
+
+    #[test]
+    fn newindex_intermediate_index_suspension_replays_identically() {
+        let program = "local inner={} local t=setmetatable({},{__index=function() local e,c=os.pullEvent('modem_message') return inner end}) t.a.b=1 print(inner.b)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1"]);
+    }
+
+    #[test]
     fn suspension_inside_a_newindex_metamethod_replays_identically() {
         let program = "local t = setmetatable({}, {__newindex = function(s, k, v) local e, c = os.pullEvent('modem_message') rawset(s, k, c) end}) t.x = 1 print(t.x)";
         let (outcome, lines) = events_run(program, &[]);
@@ -16757,38 +19126,27 @@ mod tests {
             ),
             ["true\t3\t1\t2"]
         );
-        // A call return into a constructor field is not captured
-        // (blocked(pcall-table-writeback: call-return-alias:
-        // table-field: call-return-into-field)).
-        assert_eq!(
-            out(
-                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = id(x)} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
-            ),
-            ["true\t3\t1\t2"]
-        );
-        assert_eq!(
-            out(
-                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local box = {} box.v = id(x) table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
-            ),
-            ["true\t3\t1\t2"]
-        );
-        // A computed key does not register
-        // (blocked(pcall-table-writeback: call-return-alias:
-        // table-field: computed-key)).
+        // A call return into a constructor field is captured since
+        // slice 66 (minted in pcall_table_writeback_call_into_field);
+        // these two shapes are pinned there. The equal-content bound
+        // stays here: slot-precise, never a content match.
+        // A computed key whose name holds a literal resolves since
+        // slice 70 (minted in pcall_table_writeback_computed_field_key).
         assert_eq!(
             out(
                 "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local k = \"v\" table.sort(box[k]) end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
-        // A field returned across a helper parameter does not carry
-        // its provenance back (blocked(pcall-table-writeback:
-        // call-return-alias: table-field: helper-return-field)).
+        // A field returned across a helper parameter carries its
+        // provenance back since slice 67 (minted in
+        // pcall_table_writeback_helper_return_field; this shape was the
+        // blocked pin).
         assert_eq!(
             out(
                 "local function get(b) return b.v end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = get(box) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
         // id(id(x)) is minted at slice 48 (see
         // pcall_table_writeback_nested_call_arg); the nested call as
@@ -16814,23 +19172,21 @@ mod tests {
             ),
             ["true\t3\t1\t2"]
         );
-        // A direct vararg identity into the builtin likewise adopts
-        // nothing (blocked(pcall-table-writeback: call-return-alias:
-        // vararg-return)).
+        // Slice 58: a direct vararg identity into the builtin
+        // adopts onto its pack tracks (plain door).
         assert_eq!(
             out(
                 "local function idv(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) table.sort(idv(x)) end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
-        // A vararg identity: the pack carries no slot tracks
-        // (blocked(pcall-table-writeback: call-return-alias:
-        // vararg-return)).
+        // Slice 58: a vararg identity picked into a local adopts
+        // (the call's return tracks register the local).
         assert_eq!(
             out(
                 "local function idv(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) local y = idv(x) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
         // pcall's own returns are minted at slice 50 (see
         // pcall_table_writeback_pcall_return), and a registered
@@ -16838,10 +19194,9 @@ mod tests {
         // pcall_table_writeback_pcall_return_field_arg); the parts
         // the probe leaves declined stay copy-local. A computed
         // key (blocked(pcall-table-writeback: call-return-alias:
-        // table-field: computed-key)) and a call return into the
-        // constructor field (blocked(pcall-table-writeback:
-        // call-return-alias: table-field:
-        // call-return-into-field)) arrive trackless and decline.
+        // table-field: computed-key)) arrives trackless and declines,
+        // while a call return into the constructor field registers
+        // since slice 66, so its field argument now adopts.
         assert_eq!(
             out(
                 "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local k = \"v\" local ok2, y = pcall(function(z) return z end, box[k]) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
@@ -16852,16 +19207,16 @@ mod tests {
             out(
                 "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = id(x)} local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
-        // A field on a tracked root carries no field registration
-        // (blocked(pcall-table-writeback: call-return-alias:
-        // pcall-return: field-argument: tracked-root)).
+        // A field on a tracked root carries no field registration; slice
+        // 88 mints it through the root-snapshot channel (phase CP, see
+        // pcall_table_writeback_pcall_return_field_tracked_root).
         assert_eq!(
             out(
                 "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x local ok2, y = pcall(function(z) return z end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
         // At chunk level no track is live, so a field argument
         // registers nothing (blocked(pcall-table-writeback:
@@ -16897,6 +19252,606 @@ mod tests {
             ),
             ["false\t3\t1\t2"]
         );
+    }
+
+    #[test]
+    fn pcall_table_writeback_call_into_field() {
+        // Slice 66: a call return stored into a same-frame table field
+        // registers that field from the call's just-published return
+        // tracks, slot-precisely. The probe (stock Lua 5.5.1,
+        // `../_shared/evidence/computercraft-callintofield12/`) shows
+        // upstream mutates t in every minted shape below because the
+        // tables are shared; the port stands that in with tracks.
+        //
+        // Constructor candidate (the Next-slice exact shape).
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = id(x)} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The same constructor through a plain assignment.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local box box = {v = id(x)} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Field-assignment candidate.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local box = {} box.v = id(x) table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the field.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = id(x)} table.insert(box.v, 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // Persistence through a later error.
+        assert_eq!(
+            out(
+                r#"local function id(y) return y end local t = {3, 1, 2} local ok, e = pcall(function(x) local box = {v = id(x)} table.sort(box.v) error("after") end, t) print(ok, t[1], t[2], t[3])"#
+            ),
+            ["false\t1\t2\t3"]
+        );
+        // A second intervening call overwrites only its own field's
+        // publication: v still registers when w's call runs after it.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function other() return {9, 8} end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = id(x), w = other()} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // … and the reverse: w's call tracks never adopt onto v.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function other() return {9, 8} end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = other(), w = id(x)} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // Precision bounds: a fresh-copy return and an equal-content
+        // distinct return register nothing (slot-precise, never a
+        // content match), and a whole-field rebind after the call
+        // untracks the field.
+        assert_eq!(
+            out(
+                "local function copy(y) return {y[1], y[2], y[3]} end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = copy(x)} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = id({3, 1, 2})} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = id(x)} box.v = {3, 1, 2} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // The helper returning the field is minted since slice 67
+        // (pcall_table_writeback_helper_return_field): the parameter
+        // mirrors the registered field, the return carries its track
+        // and the receiving local joins it.
+        assert_eq!(
+            out(
+                "local function id(y) return y end local function get(b) return b.v end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = id(x)} local y = get(box) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_helper_return_field() {
+        // Slice 67: a helper returning a registered field carries that
+        // field's track back through the call, so the receiving local
+        // joins it and a later sort adopts back to the pcall argument.
+        assert_eq!(
+            out(
+                "local function get(b) return b.v end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = get(box) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the helper-returned field.
+        assert_eq!(
+            out(
+                "local function get(b) return b.v end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = get(box) table.insert(y, 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local function get(b) return b.v end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = get(box) table.sort(y) error('after') end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\t1\t2\t3"]
+        );
+        // The field rides through any parameter position.
+        assert_eq!(
+            out(
+                "local function get2(a, b) return b.v end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = get2(7, box) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The helper call directly as the protected builtin's argument.
+        assert_eq!(
+            out(
+                "local function get(b) return b.v end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} pcall(table.sort, get(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Bounds, all copy-local: a fresh field, a field rebound after
+        // registration, an equal-content unregistered twin argument (the
+        // mirror is registration-driven, never a content match -
+        // blocked(pcall-table-writeback: call-return-alias: table-field:
+        // helper-return-field: unregistered-argument)) and a whole-root
+        // return indexed afterwards (…: whole-root-return). (The computed
+        // argument `box[k]` with a resolving local adopts since slice 74 -
+        // the named publication resolves the key at the read.)
+        assert_eq!(
+            out(
+                "local function get(b) return b.v end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = {3, 1, 2}} local y = get(box) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function get(b) return b.v end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} box.v = {9, 8} local y = get(box) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function get(b) return b.v end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local twin = {v = {3, 1, 2}} local y = get(twin) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // Slice 74: a computed argument whose key resolves adopts.
+        assert_eq!(
+            out(
+                "local function pass(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local k = 'v' local y = pass(box[k]) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_whole_root_field() {
+        // Slice 68: a call's returned field provenance consumed by the
+        // receiving local: `whole(box)` returns the root while `[v]` was
+        // published from the mirrored parameter field, so `y.v` joins
+        // the track and the sort adopts back to the pcall argument.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A constructor argument mints its field from the leaf
+        // provenance captured while the call's arguments were
+        // evaluated.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local y = whole({v = x}) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the receiving local's field.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) table.insert(y.v, 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) table.sort(y.v) error('after') end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\t1\t2\t3"]
+        );
+        // A plain-assignment receiver joins the same way.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y y = whole(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A non-last call (the first of two locals) publishes its
+        // first value's field too.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y, z = whole(box), 7 table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Bounds, all copy-local: a fresh field, an equal-content twin,
+        // a field rebound after registration; a helper chain now
+        // forwards (slice 69).
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) local k = 'v' table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = {3, 1, 2}} local y = whole(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local twin = {v = {3, 1, 2}} local y = whole(twin) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} box.v = {9, 8} local y = whole(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) local k = 'v' table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local function outer(b) return whole(b) end local ok = pcall(function(x) local box = {v = x} local y = outer(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A wrong path is refused by the sort itself.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) table.sort(y.w) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\t3\t1\t2"]
+        );
+        // The direct index pick of the call as the builtin's argument
+        // was already carried by the call-index channel (pinned,
+        // slice 62).
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} pcall(table.sort, whole(box).v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_whole_root_field_suspension_replays() {
+        // Slice 68: a suspension inside the helper adopts nothing on the
+        // suspended pass and exactly once after replay re-derives the
+        // call, the return provenance and the receiving local.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local function whole(b) local e = os.pullEvent('modem_message') return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_chain_return_field() {
+        // Slice 69: a call's returned field provenance forwarded through a
+        // return statement to the outer caller: `Stmt::Return` merges the
+        // call's captured `TrackedList` fields at the call's value indices.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function outer(b) return whole(b) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = outer(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A constructor argument in the forwarded call mints its leaf field.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function outer(b) return whole({v = b.v}) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = outer(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the forwarded field.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function outer(b) return whole(b) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = outer(box) table.insert(y.v, 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function outer(b) return whole(b) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = outer(box) table.sort(y.v) error('after') end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\t1\t2\t3"]
+        );
+        // A plain-assignment receiver joins the same way.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function outer(b) return whole(b) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y y = outer(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A non-last call answers one value: its first return's fields.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function outer(b) return whole(b), 7 end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = outer(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A three-level chain forwards at every hop.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function outer(b) return whole(b) end local function top(b) return outer(b) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = top(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A second call after the forwarding one does not steal its
+        // fields: the capture is per expression, aligned by value index.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function spare() return {v = {3, 1, 2}} end local function outer(b) return whole(b), spare() end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = outer(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // ... and a second call BEFORE it stays with its own value: the
+        // receiving local takes value 0 (spare's fresh table), never
+        // whole's.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function spare() return {v = {3, 1, 2}} end local function outer(b) return spare(), whole(b) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = outer(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // A forwarding alias builds a new root but stores the registered
+        // field itself: already carried by the live registry read.
+        assert_eq!(
+            out(
+                "local function alias(b) local c = {} c.v = b.v return c end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = alias(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Bounds, all copy-local: a fresh field, an equal-content twin,
+        // a rebound field, a computed inner key and a wrong path.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function outer(b) return whole(b) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = {3, 1, 2}} local y = outer(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function outer(b) return whole(b) end local t = {3, 1, 2} local ok = pcall(function(x) local twin = {v = {3, 1, 2}} local y = outer(twin) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function outer(b) return whole(b) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} box.v = {9, 8} local y = outer(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function outer(b) return whole(b) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = outer(box) local k = 'v' table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function outer(b) return whole(b) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = outer(box) table.sort(y.w) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_chain_return_field_suspension_replays() {
+        // Slice 69: a suspension inside the inner helper adopts nothing
+        // on the suspended pass and exactly once after replay re-derives
+        // the chain, the forwarded provenance and the receiving local.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local function whole(b) local e = os.pullEvent('modem_message') return b end local function outer(b) return whole(b) end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = outer(box) table.sort(y.v) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_computed_field_key() {
+        // Slice 70: a computed inner key whose key expression evaluates to a
+        // literal string/number resolves the registered field path at the
+        // write-back read (`local k = 'v' table.sort(y[k])`), because the
+        // evaluated key is a `Value` like any path element.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) local k = 'v' table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A numeric key is a path element like any other.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {[1] = x} local y = whole(box) local k = 1 table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the computed key.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) local k = 'v' table.insert(y[k], 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) local k = 'v' table.sort(y[k]) error('after') end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\t1\t2\t3"]
+        );
+        // A plain-assignment receiver joins the same way.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y y = whole(box) local k = 'v' table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Bounds, all copy-local: the key differs between registration and
+        // read (the registered path is [v], the read is [w]), the key names a
+        // non-table (the sort refuses) and the field was rebound after
+        // registration. A key that merely arrived from a call return is a
+        // plain name holding the literal at the read, so it adopts like any
+        // other (the origin is not observable at the read; stock Lua
+        // resolves it too) - the probe amended the brief's planned decline.
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local other = {9, 8} local ok = pcall(function(x) local box = {v = x, w = other} local y = whole(box) local k = 'w' table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local function pick() return 'v' end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) local k = pick() table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x, n = 5} local y = whole(box) local k = 'n' table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function whole(b) return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} box.v = {9, 8} local y = whole(box) local k = 'v' table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_computed_field_key_suspension_replays() {
+        // Slice 70: a suspension inside the helper adopts nothing on the
+        // suspended pass and exactly once after replay re-derives the call,
+        // the forwarded provenance and the computed-key read.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local function whole(b) local e = os.pullEvent('modem_message') return b end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = whole(box) local k = 'v' table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_helper_return_field_suspension_replays() {
+        // Slice 67: a suspension inside the helper adopts nothing on the
+        // suspended pass and exactly once after replay re-derives the
+        // call and the mirror.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local function get(b) local e = os.pullEvent('modem_message') return b.v end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local y = get(box) table.sort(y) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_call_into_field_suspension_replays() {
+        // Slice 66: a suspension inside the call whose return lands in
+        // the field adopts nothing on the suspended pass and exactly once
+        // after replay re-derives the call and the registration.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local function idle(y) local e, c = os.pullEvent('modem_message') return y end local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = idle(x)} table.sort(box.v) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
     }
 
     #[test]
@@ -17837,15 +20792,13 @@ mod tests {
             ),
             ["true\t3\t1\t2"]
         );
-        // A vararg identity through the field argument: the pack
-        // carries no slot tracks
-        // (blocked(pcall-table-writeback: call-return-alias:
-        // vararg-return)).
+        // Slice 58: a vararg identity through the field argument
+        // adopts (protected-door pack tracks).
         assert_eq!(
             out(
                 "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local ok2, y = pcall(function(...) return ... end, box.v) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
     }
 
@@ -18051,23 +21004,20 @@ mod tests {
             ),
             ["true\t3\t1\t2"]
         );
-        // A vararg protected identity: the pack carries no slot tracks
-        // (blocked(pcall-table-writeback: call-return-alias:
-        // vararg-return)).
+        // Slice 58: a vararg protected identity adopts.
         assert_eq!(
             out(
                 "local function id(y) return y end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(...) return ... end, id(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
-        // A vararg nested call likewise publishes no tracks
-        // (blocked(pcall-table-writeback: call-return-alias:
-        // vararg-return)).
+        // Slice 58: a vararg nested call likewise publishes its
+        // pack tracks to the protected argument.
         assert_eq!(
             out(
                 "local function idv(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return z end, idv(x)) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
         // At chunk level no track is live, so a nested-call argument
         // registers nothing (blocked(pcall-table-writeback:
@@ -18344,7 +21294,7 @@ mod tests {
             out(
                 "local function idv(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, idv(x)) end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
         // Wrong-index guard: the direct call is insert's value, not
         // its target; the destination plain name takes the mutation
@@ -19146,6 +22096,1404 @@ mod tests {
     }
 
     #[test]
+    fn pcall_table_writeback_method_return_field() {
+        // Slice 72: a method whose returned value is a registered field
+        // of its receiver - the method door mirrors the receiver's field
+        // provenances onto `self`, so `return self.v` publishes the path
+        // through `named_field_provenances` and the builtin's mutated
+        // copy adopts onto `arg_tracks[index + 1]`.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} function o:get() return self.v end pcall(table.sort, o:get()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The method as a field assignment, and the receiver's field set
+        // by an assignment instead of a constructor.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.get = function(self) return self.v end pcall(table.sort, o:get()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {} o.v = x o.get = function(self) return self.v end pcall(table.sort, o:get()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A nested receiver field path and a helper forwarding `self`.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {w = {v = x}} o.deep = function(self) return self.w.v end pcall(table.sort, o:deep()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local function g(b) return b.v end local ok = pcall(function(x) local o = {v = x} o.f = function(self) return g(self) end pcall(table.sort, o:f()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the method target.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.get = function(self) return self.v end pcall(table.insert, o:get(), 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok, e = pcall(function(x) local o = {v = x} o.get = function(self) return self.v end pcall(table.sort, o:get()) error('after') end, t) print(ok, e, t[1], t[2], t[3])"
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // The receiving local by plain assignment, and a non-last call.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.get = function(self) return self.v end local y y = o:get() table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.get = function(self) return self.v end local y, z = o:get(), 7 table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_return_field_bounds() {
+        // Slice 72 bounds, all copy-local: a fresh field value and an
+        // equal-content twin (nothing was registered), a rebound
+        // receiver field (the registration is dropped), a non-first
+        // multi-return (the arm reads value 0), a whole-root return from
+        // a field-only receiver (`self` is no slot), a tracked-root
+        // receiver (the field rides the root snapshot) and a direct
+        // call-result receiver.
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = {3, 1, 2}} o.get = function(self) return self.v end pcall(table.sort, o:get()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local twin = {v = {3, 1, 2}} twin.get = function(self) return self.v end pcall(table.sort, twin:get()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.v = {3, 1, 2} o.get = function(self) return self.v end pcall(table.sort, o:get()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.pair = function(self) return {9}, self.v end pcall(table.sort, o:pair()) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+        // Slice 74: a computed key from the method's parameter resolves at
+        // the read, so `self[k]` publishes `[v]` and the sort adopts.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.getk = function(self, k) return self[k] end pcall(table.sort, o:getk('v')) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // (Slice 83: the whole-root receiver case moved out of these bounds -
+        // the receiver's own slot now takes the sorted copy back, see
+        // `pcall_table_writeback_method_receiver`.)
+        // A tracked-root receiver reading its own field stays copy-local.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.v = x o.get = function(self) return self.v end pcall(table.sort, o:get()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // (Slice 77: the direct call-result receiver moved out of these
+        // bounds - the call's published field provenances now stand in for
+        // the receiver, see `pcall_table_writeback_method_call_result_receiver`.)
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_return_field_suspension_replays() {
+        // Slice 72: a suspension inside the method adopts nothing on the
+        // suspended pass and exactly once after replay re-derives the
+        // call and its return provenance.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.get = function(self) local e = os.pullEvent('modem_message') return self.v end pcall(table.sort, o:get()) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_receiver() {
+        // Slice 83: a method returning its whole receiver (`return self`) as
+        // the protected table builtin's argument - the method door arms a
+        // receiver track for the plain-name base and the return publishes it,
+        // so the builtin's mutated copy is written back into that slot, as
+        // stock Lua sorts the receiver in place. The protected root (a field
+        // of the receiver) is never touched by this channel.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {3, 1, 2, v = x} o.root = function(self) return self end pcall(table.sort, o:root()) print(o[1], o[2], o[3]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["1\t2\t3", "true\t3\t1\t2"]
+        );
+        // Insert through the receiver.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {3, 1, 2, v = x} o.root = function(self) return self end pcall(table.insert, o:root(), 9) print(o[1], o[2], o[3], o[4]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["3\t1\t2\t9", "true\t3\t1\t2"]
+        );
+        // An alias of the receiver made inside the method joins the armed
+        // track, so the alias return publishes it too.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {3, 1, 2, v = x} o.root = function(self) local s = self return s end pcall(table.sort, o:root()) print(o[1], o[2], o[3]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["1\t2\t3", "true\t3\t1\t2"]
+        );
+        // A receiver that is itself a tracked root still adopts through the
+        // root's track (the receiver track agrees with it).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.root = function(self) return self end pcall(table.sort, o:root()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_receiver_bounds() {
+        // Slice 83 bounds, all copy-local for the protected root: a method
+        // returning an equal-content twin (never a content match), a rebound
+        // receiver, and a call-result receiver (no plain-name slot to arm).
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local o = {3, 1, 2, v = x} o.root = function(self) return {3, 1, 2} end pcall(table.sort, o:root()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local o = {3, 1, 2, v = x} o.root = function(self) return self end local f = {3, 1, 2} f.root = o.root o = f pcall(table.sort, o:root()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local function mk() local o = {3, 1, 2, v = x} o.root = function(self) return self end return o end pcall(table.sort, mk():root()) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+        // The rebound receiver's own table is sorted in place (stock sorts
+        // it), while the protected root stays copy-local.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {3, 1, 2, v = x} o.root = function(self) return self end local f = {3, 1, 2} f.root = o.root o = f pcall(table.sort, o:root()) print(o[1], o[2], o[3]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["1\t2\t3", "true\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_receiver_suspension_replays() {
+        // Slice 83: a suspension inside the method adopts nothing on the
+        // suspended pass and exactly once after replay re-derives the call
+        // and its receiver track.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local ok = pcall(function(x) local o = {3, 1, 2, v = x} o.root = function(self) local e = os.pullEvent('modem_message') return self end pcall(table.sort, o:root()) print(o[1], o[2], o[3]) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1\t2\t3", "true\t3\t1\t2"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_index_receiver() {
+        // Slice 84: a method returning its whole receiver (`return self`) as
+        // the protected table builtin's argument, where the receiver is an
+        // indexed field (`b.o:g()`): the armed receiver track carries the
+        // resolved field path `(frame, b, [o])` instead of a plain slot, and
+        // the builtin's mutated copy is written back into that field only, as
+        // stock Lua sorts the receiver in place.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} b.o.g=function(s) return s end pcall(table.sort,b.o:g()) print(b.o[1],b.o[2],b.o[3]) end,t) print(k)"
+            ),
+            ["1\t2\t3", "true"]
+        );
+        // The root itself keeps no array element: the write-back is
+        // slot-precise to the field, never the root.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} b.o.g=function(s) return s end pcall(table.sort,b.o:g()) print(b.o[1],b[1]) end,t) print(k)"
+            ),
+            ["1\tnil", "true"]
+        );
+        // Insert through the indexed receiver.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} b.o.g=function(s) return s end pcall(table.insert,b.o:g(),9) print(b.o[1],b.o[2],b.o[3],b.o[4]) end,t) print(k)"
+            ),
+            ["3\t1\t2\t9", "true"]
+        );
+        // A deeper path resolves to the whole key list.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={p={3,1,2,v=x}}} b.o.p.g=function(s) return s end pcall(table.sort,b.o.p:g()) print(b.o.p[1],b.o.p[2],b.o.p[3]) end,t) print(k)"
+            ),
+            ["1\t2\t3", "true"]
+        );
+        // An alias of the receiver made inside the method joins the armed
+        // track, so the alias return publishes it too.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} b.o.g=function(s) local q=b.o return q end pcall(table.sort,b.o:g()) print(b.o[1],b.o[2],b.o[3]) end,t) print(k)"
+            ),
+            ["1\t2\t3", "true"]
+        );
+        // An indexed receiver holding a tracked root already adopts through
+        // the root's track; the armed path agrees with it and must change
+        // nothing.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local b={} b.o=x b.o.g=function(s) return s end pcall(table.sort,b.o:g()) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The twin field keeps its own unsorted copy while b.o sorts: the
+        // path names one field, never a content match.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local k = pcall(function(x) local b = {o = {3, 1, 2, v = x}} local c = {o = {3, 1, 2, v = x}} b.o.g = function(s) return s end pcall(table.sort, b.o:g()) print(b.o[1], c.o[1]) end, t) print(k)"
+            ),
+            ["1\t3", "true"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_index_receiver_bounds() {
+        // Slice 84 bounds, all copy-local for the protected root: a method
+        // returning an equal-content twin (never a content match) and another
+        // field holding an equal-content twin.
+        for program in [
+            "local t = {3, 1, 2} local k = pcall(function(x) local b = {o = {3, 1, 2, v = x}} b.o.g = function(s) return {3, 1, 2} end pcall(table.sort, b.o:g()) end, t) print(k, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local k = pcall(function(x) local b = {o = {3, 1, 2, v = x}} local c = {o = {3, 1, 2, v = x}} b.o.g = function(s) return s end pcall(table.sort, b.o:g()) end, t) print(k, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+        // A field rebound inside the method drops the armed path: the return
+        // names the new table with no track, so the sorted copy stays
+        // copy-local (recorded bound, `rebound-inside`).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local k = pcall(function(x) local b = {o = {3, 1, 2, v = x}} b.o.g = function(s) b.o = {3, 1, 2} return b.o end pcall(table.sort, b.o:g()) print(b.o[1], b.o[2], b.o[3]) end, t) print(k)"
+            ),
+            ["3\t1\t2", "true"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_index_receiver_suspension_replays() {
+        // Slice 84: a suspension inside the indexed receiver's method adopts
+        // nothing on the suspended pass and exactly once after replay
+        // re-derives the call and its field-path track.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local k = pcall(function(x) local b = {o = {3, 1, 2, v = x}} b.o.g = function(s) local e = os.pullEvent('modem_message') return s end pcall(table.sort, b.o:g()) print(b.o[1], b.o[2], b.o[3]) end, t) print(k)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1\t2\t3", "true"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_computed_receiver() {
+        // Slice 85: a method returning its whole receiver (`return self`) as
+        // the protected table builtin's argument, where the receiver is a
+        // computed-key field (`b[key]:g()`): the path resolved right after the
+        // read is stored on the armed track and reused verbatim by the
+        // write-back - never re-resolved - so a key that moves later cannot
+        // redirect the sorted copy.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} local key=\"o\" b.o.g=function(s) return s end pcall(table.sort,b[key]:g()) print(b.o[1],b.o[2],b.o[3]) end,t) print(k)"
+            ),
+            ["1\t2\t3", "true"]
+        );
+        // The root itself keeps no array element: the write-back is
+        // slot-precise to the resolved field, never the root.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} local key=\"o\" b.o.g=function(s) return s end pcall(table.sort,b[key]:g()) print(b.o[1],b[1]) end,t) print(k)"
+            ),
+            ["1\tnil", "true"]
+        );
+        // Insert through the computed-key receiver.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} local key=\"o\" b.o.g=function(s) return s end pcall(table.insert,b[key]:g(),9) print(b.o[1],b.o[2],b.o[3],b.o[4]) end,t) print(k)"
+            ),
+            ["3\t1\t2\t9", "true"]
+        );
+        // A deeper mixed path resolves to the whole key list.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={p={3,1,2,v=x}}} local key=\"p\" b.o.p.g=function(s) return s end pcall(table.sort,b.o[key]:g()) print(b.o.p[1],b.o.p[2],b.o.p[3]) end,t) print(k)"
+            ),
+            ["1\t2\t3", "true"]
+        );
+        // A call key resolves from the answer its read recorded.
+        assert_eq!(
+            out(
+                "local function pick() return \"o\" end local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} b.o.g=function(s) return s end pcall(table.sort,b[pick()]:g()) print(b.o[1],b.o[2],b.o[3]) end,t) print(k)"
+            ),
+            ["1\t2\t3", "true"]
+        );
+        // A key rebound INSIDE the method never redirects: the armed path is
+        // the one the read used, so b.o sorts and the rebound b.p is untouched.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x},p={9,8,7}} local key=\"o\" b.o.g=function(s) key=\"p\" return s end pcall(table.sort,b[key]:g()) print(b.o[1],b.p[1]) end,t) print(k)"
+            ),
+            ["1\t9", "true"]
+        );
+        // A key rebound by an ARGUMENT call before the method runs: the path
+        // was captured right after the read, so the argument's rebind cannot
+        // redirect it either (stock sorts the read-time receiver).
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x},p={9,8,7}} local key=\"o\" local function setkey() key=\"p\" return 1 end b.o.g=function(s,y) return s end pcall(table.sort,b[key]:g(setkey())) print(b.o[1],b.p[1]) end,t) print(k)"
+            ),
+            ["1\t9", "true"]
+        );
+        // An equal-content twin field keeps its own unsorted copy: the path
+        // names one field, never a content match.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} local c={o={3,1,2,v=x}} local key=\"o\" b.o.g=function(s) return s end pcall(table.sort,b[key]:g()) print(b.o[1],c.o[1]) end,t) print(k)"
+            ),
+            ["1\t3", "true"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_computed_receiver_bounds() {
+        // Slice 85 bounds, all copy-local for the protected root: a method
+        // returning an equal-content twin (never a content match), a field
+        // rebound inside the method and returned (no track on the return),
+        // and a key that is an arbitrary expression (the path cannot be
+        // resolved at arming, so nothing is armed - the precise symbol).
+        for program in [
+            "local t = {3, 1, 2} local k = pcall(function(x) local b = {o = {3, 1, 2, v = x}} local key = \"o\" b.o.g = function(s) return {3, 1, 2} end pcall(table.sort, b[key]:g()) end, t) print(k, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local k = pcall(function(x) local b = {o = {3, 1, 2, v = x}} local key = \"o\" b.o.g = function(s) b.o = {3, 1, 2} return b.o end pcall(table.sort, b[key]:g()) end, t) print(k, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local k = pcall(function(x) local b = {o = {3, 1, 2, v = x}} b.o.g = function(s) return s end pcall(table.sort, b[\"o\" .. \"\"]:g()) end, t) print(k, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_computed_receiver_suspension_replays() {
+        // Slice 85: a suspension inside the computed-key receiver's method
+        // adopts nothing on the suspended pass and exactly once after replay
+        // re-derives the call and its stored field path.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local k = pcall(function(x) local b = {o = {3, 1, 2, v = x}} local key = \"o\" b.o.g = function(s) local e = os.pullEvent('modem_message') return s end pcall(table.sort, b[key]:g()) print(b.o[1], b.o[2], b.o[3]) end, t) print(k)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1\t2\t3", "true"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_arbitrary_key_receiver() {
+        // Slice 86: a method returning its whole receiver (`return self`) as
+        // the protected table builtin's argument, where the receiver's key is
+        // an arbitrary expression (`b['o'..'']`): every index read records its
+        // evaluated key by the key expression's address, so the arming-time
+        // resolver reuses the key the read actually used - never a live slot
+        // and never a later re-evaluation.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} b.o.g=function(s) return s end pcall(table.sort,b['o'..'']:g()) print(b.o[1],b.o[2],b.o[3]) end,t) print(k)"
+            ),
+            ["1\t2\t3", "true"]
+        );
+        // The root itself keeps no array element: the write-back is
+        // slot-precise to the resolved field, never the root.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} b.o.g=function(s) return s end pcall(table.sort,b['o'..'']:g()) print(b.o[1],b[1]) end,t) print(k)"
+            ),
+            ["1\tnil", "true"]
+        );
+        // Insert through the arbitrary-key receiver.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} b.o.g=function(s) return s end pcall(table.insert,b['o'..'']:g(),9) print(b.o[1],b.o[2],b.o[3],b.o[4]) end,t) print(k)"
+            ),
+            ["3\t1\t2\t9", "true"]
+        );
+        // A deeper mixed path resolves to the whole key list.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={p={3,1,2,v=x}}} b.o.p.g=function(s) return s end pcall(table.sort,b.o['p'..'']:g()) print(b.o.p[1],b.o.p[2],b.o.p[3]) end,t) print(k)"
+            ),
+            ["1\t2\t3", "true"]
+        );
+        // An equal-content twin field keeps its own unsorted copy: the path
+        // names one field, never a content match.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x}} local c={o={3,1,2,v=x}} b.o.g=function(s) return s end pcall(table.sort,b['o'..'']:g()) print(b.o[1],c.o[1]) end,t) print(k)"
+            ),
+            ["1\t3", "true"]
+        );
+        // A key expression with a side effect that rebinds a later key: the
+        // recorded key is the one the read used, so b.p is never written.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={3,1,2,v=x},p={9,8,7}} local key='o' b.o.g=function(s) return s end pcall(table.sort,b[((function() key='p' return 'o' end)())..'']:g()) print(b.o[1],b.p[1]) end,t) print(k)"
+            ),
+            ["1\t9", "true"]
+        );
+        // A key call re-run inside the method with a different answer: the
+        // stored path is reused verbatim, never re-resolved.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local function pick() return 'o' end local k=pcall(function(x) local b={o={3,1,2,v=x},p={9,8,7}} b.o.g=function(s) pick=function() return 'p' end return s end pcall(table.sort,b[pick()]:g()) print(b.o[1],b.p[1]) end,t) print(k)"
+            ),
+            ["1\t9", "true"]
+        );
+        // A boolean key is an exact scalar path element.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={} b[true]={3,1,2,v=x} b[true].g=function(s) return s end pcall(table.sort,b[true]:g()) print(b[true][1],b[true][2],b[true][3]) end,t) print(k)"
+            ),
+            ["1\t2\t3", "true"]
+        );
+        // A plain-name key read before a later key expression rebinds it: the
+        // inner read used 'o', so the path is [o, p], not the live [p, p].
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=pcall(function(x) local b={o={p={3,1,2,v=x}}} local key='o' b.o.p.g=function(s) return s end pcall(table.sort,b[key][(function() key='p' return 'p' end)()]:g()) print(b.o.p[1],b.o.p[2],b.o.p[3]) end,t) print(k)"
+            ),
+            ["1\t2\t3", "true"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_arbitrary_key_receiver_bounds() {
+        // Slice 86 bounds, all copy-local for the protected root: a method
+        // returning an equal-content twin (never a content match), a fresh
+        // call return, and a field rebound inside the method and returned.
+        // (A table key is no bound to write here: this subset refuses to key
+        // a table by a table at all - `table index is a table` - so the
+        // record's not-a-path-element marker is defensive.)
+        for program in [
+            "local t = {3, 1, 2} local k = pcall(function(x) local b = {o = {3, 1, 2, v = x}} b.o.g = function(s) return {3, 1, 2} end pcall(table.sort, b['o'..'']:g()) end, t) print(k, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local k = pcall(function(x) local function mk() local o = {o = {3, 1, 2, v = x}} o.o.g = function(s) return s end return o end pcall(table.sort, mk()['o'..'']:g()) end, t) print(k, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local k = pcall(function(x) local b = {o = {3, 1, 2, v = x}} b.o.g = function(s) b.o = {3, 1, 2} return b.o end pcall(table.sort, b['o'..'']:g()) end, t) print(k, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_arbitrary_key_receiver_suspension_replays() {
+        // Slice 86: a suspension inside the arbitrary-key receiver's method
+        // adopts nothing on the suspended pass and exactly once after replay
+        // re-derives the call and its recorded key.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local k = pcall(function(x) local b = {o = {3, 1, 2, v = x}} b.o.g = function(s) local e = os.pullEvent('modem_message') return s end pcall(table.sort, b['o'..'']:g()) print(b.o[1], b.o[2], b.o[3]) end, t) print(k)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1\t2\t3", "true"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_argument_return_field() {
+        // Slice 73: a method argument's registered field returned by the
+        // method - the method door mirrors the argument's field
+        // provenances onto its parameter (index + 1) exactly as the
+        // named door does, so `return b.v` publishes the path and the
+        // builtin's mutated copy adopts onto `arg_tracks[index + 1]`.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) return b.v end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The method defined with colon syntax on the receiver.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} function o:pass(b) return b.v end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the returned argument field.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) return b.v end pcall(table.insert, o:pass(box), 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok, e = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) return b.v end pcall(table.sort, o:pass(box)) error('after') end, t) print(ok, e, t[1], t[2], t[3])"
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // The receiving local by plain assignment, and a nested path.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) return b.v end local y y = o:pass(box) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local o = {} o.pass = function(self, b) return b.w.v end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Forwarded through a helper.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local function get(b) return b.v end local ok = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) return get(b) end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_argument_return_field_bounds() {
+        // Slice 73 bounds, all copy-local: a rebound argument field, a
+        // fresh field value, an equal-content twin, a non-first
+        // multi-return (the arm reads value 0), a field returned from the
+        // wrong parameter and a rebind inside the method. (The computed
+        // key with a resolving local is minted by slice 74, below.)
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} box.v = {3, 1, 2} local o = {} o.pass = function(self, b) return b.v end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = {3, 1, 2}} local o = {} o.pass = function(self, b) return b.v end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local twin = {v = {3, 1, 2}} local o = {} o.pass = function(self, b) return b.v end pcall(table.sort, o:pass(twin)) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pair = function(self, b) return {9}, b.v end pcall(table.sort, o:pair(box)) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, a, b) return b.v end pcall(table.sort, o:pass(box, {})) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) b.v = {3, 1, 2} return b.v end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_argument_return_field_suspension_replays() {
+        // Slice 73: a suspension inside the method adopts nothing on the
+        // suspended pass and exactly once after replay re-derives the
+        // call and its return provenance.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) local e = os.pullEvent('modem_message') return b.v end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_argument_computed_key_return_field() {
+        // Slice 74: a method argument's field read through a computed
+        // key - the local key resolves at the return to the registered
+        // path (slice 70's resolved_index_path read), so
+        // `local k = 'v' return b[k]` publishes exactly as `b.v` does
+        // and the builtin's mutated copy adopts onto the parameter.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) local k = 'v' return b[k] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The method defined with colon syntax on the receiver.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} function o:pass(b) local k = 'v' return b[k] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the computed-key returned argument field.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) local k = 'v' return b[k] end pcall(table.insert, o:pass(box), 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok, e = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) local k = 'v' return b[k] end pcall(table.sort, o:pass(box)) error('after') end, t) print(ok, e, t[1], t[2], t[3])"
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // The receiving local by plain assignment.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) local k = 'v' return b[k] end local y y = o:pass(box) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A numeric key.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {[1] = x} local o = {} o.pass = function(self, b) local k = 1 return b[k] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A nested path with a computed key.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local o = {} o.pass = function(self, b) local k = 'w' return b[k].v end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The key is read at the return: rebound away and back.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) local k = 'w' k = 'v' return b[k] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A key that arrived from a call return is a plain name holding
+        // the literal at the read: the origin is not observable, so it
+        // adopts like any other (stock Lua resolves it too - the 0.2.66
+        // BY family's amended ruling).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} local function pick() return 'v' end o.pass = function(self, b) local k = pick() return b[k] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_argument_computed_key_return_field_bounds() {
+        // Slice 74 bounds, all copy-local: a key that differs between
+        // registration and read, a rebound argument field, an
+        // equal-content twin and a non-first multi-return.
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x, w = {3, 1, 2}} local o = {} o.pass = function(self, b) local k = 'v' k = 'w' return b[k] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} box.v = {3, 1, 2} local o = {} o.pass = function(self, b) local k = 'v' return b[k] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local twin = {v = {3, 1, 2}} local o = {} o.pass = function(self, b) local k = 'v' return b[k] end pcall(table.sort, o:pass(twin)) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pair = function(self, b) local k = 'v' return {9}, b[k] end pcall(table.sort, o:pair(box)) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+        // A key holding a table resolves no path: the read is nil, so the
+        // sort errors and the pcall answers false (stock Lua alike).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) local k = {} return b[k] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_argument_computed_key_return_field_suspension_replays() {
+        // Slice 74: a suspension inside the method adopts nothing on the
+        // suspended pass and exactly once after replay re-derives the
+        // call and its return provenance through the computed key.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) local k = 'v' local e = os.pullEvent('modem_message') return b[k] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_second_return_field() {
+        // Slice 75: the notes-tail candidate - a method's non-first
+        // multi-return (`o:pair()` answering {9}, self.v) consumed by
+        // the protected function's second parameter registers that
+        // parameter from its own expanded slot's tracks.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.pair = function(self) return {9}, self.v end pcall(function(a, b) table.sort(b) end, o:pair()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The constructor's positional field.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {x} o.pair = function(self) return {9}, self[1] end pcall(function(a, b) table.sort(b) end, o:pair()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A field of the second parameter: the expanded value's field
+        // provenances mirror onto its parameter like the named door's.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pair = function(self) return {9}, box end pcall(function(a, b) table.sort(b.v) end, o:pair()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the second parameter.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.pair = function(self) return {9}, self.v end pcall(function(a, b) table.insert(b, 9) end, o:pair()) end, t) print(ok, #t, t[1], t[2], t[3], t[4])"
+            ),
+            ["true\t4\t3\t1\t2\t9"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                r#"local t = {3, 1, 2} local ok, e = pcall(function(x) local o = {v = x} o.pair = function(self) return {9}, self.v end pcall(function(a, b) table.sort(b) end, o:pair()) error("after") end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // The assignment receiver.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.pair = function(self) return {9}, self.v end local y, z y, z = o:pair() table.sort(z) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A call in a non-last slot truncates to its first value: b is 7.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.pair = function(self) return {9}, self.v end pcall(function(a, b) table.sort(b) end, o:pair(), 7) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_second_return_field_bounds() {
+        // Slice 75 bounds, all copy-local: a rebound second parameter,
+        // an equal-content twin as the second value and a field of the
+        // second parameter holding a fresh table (nothing registered).
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.pair = function(self) return {9}, self.v end pcall(function(a, b) b = {3, 1, 2} table.sort(b) end, o:pair()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.pair = function(self) return {9}, {3, 1, 2} end pcall(function(a, b) table.sort(b) end, o:pair()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local fresh = {v = {3, 1, 2}} local o = {} o.pair = function(self) return {9}, fresh end pcall(function(a, b) table.sort(b.v) end, o:pair()) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_second_return_field_suspension_replays() {
+        // Slice 75: a suspension inside the method adopts nothing on
+        // the suspended pass and exactly once after replay re-derives
+        // the call and its per-value return provenance.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.pair = function(self) local e = os.pullEvent('modem_message') return {9}, self.v end pcall(function(a, b) table.sort(b) end, o:pair()) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_argument_computed_key_call_return_field() {
+        // Slice 76: a method argument's field read through a computed
+        // key that is a call expression - the key's call runs at the
+        // read and its answer is recorded by the index evaluation, so
+        // `return b[pick()]` resolves the registered path exactly as
+        // `return b.v` does and the builtin's mutated copy adopts onto
+        // the parameter.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} local function pick() return 'v' end o.pass = function(self, b) return b[pick()] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The method defined with colon syntax on the receiver.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} local function pick() return 'v' end function o:pass(b) return b[pick()] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the call-keyed returned argument field.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} local function pick() return 'v' end o.pass = function(self, b) return b[pick()] end pcall(table.insert, o:pass(box), 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok, e = pcall(function(x) local box = {v = x} local o = {} local function pick() return 'v' end o.pass = function(self, b) return b[pick()] end pcall(table.sort, o:pass(box)) error('after') end, t) print(ok, e, t[1], t[2], t[3])"
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // The receiving local by plain assignment, and a key funneled
+        // through a helper.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} local function pick() return 'v' end o.pass = function(self, b) return b[pick()] end local y y = o:pass(box) table.sort(y) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} local function pick2() return 'v' end local function pick() return pick2() end o.pass = function(self, b) return b[pick()] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A nested path with a call key in the middle, and a numeric key.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local o = {} local function pick() return 'w' end o.pass = function(self, b) return b[pick()].v end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {x} local o = {} local function pick() return 1 end o.pass = function(self, b) return b[pick()] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_argument_computed_key_call_return_field_bounds() {
+        // Slice 76 bounds, all copy-local: a key that differs from the
+        // registered one, a key local rebound after the method was
+        // registered (the call reads the slot at the read) and an
+        // equal-content twin receiver.
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x, w = {3, 1, 2}} local o = {} local function pick() return 'w' end o.pass = function(self, b) return b[pick()] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x, w = {3, 1, 2}} local key = 'v' local o = {} local function pick() return key end o.pass = function(self, b) return b[pick()] end key = 'w' pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local twin = {v = {3, 1, 2}} local o = {} local function pick() return 'v' end o.pass = function(self, b) return b[pick()] end pcall(table.sort, o:pass(twin)) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_argument_computed_key_call_return_field_suspension_replays() {
+        // Slice 76: a suspension inside the method adopts nothing on
+        // the suspended pass and exactly once after replay re-derives
+        // the call, the key's own call and the return provenance.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} local function pick() return 'v' end o.pass = function(self, b) local e = os.pullEvent('modem_message') return b[pick()] end pcall(table.sort, o:pass(box)) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_call_result_receiver() {
+        // Slice 77: a method called on a call result (`get():pass(box)`) -
+        // the call's own published field provenances stand in for the
+        // receiver at the method door exactly as a name-rooted receiver's
+        // do, slot-precisely.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local o = {} o.pass = function(self, b) return b.v end local function get() return o end pcall(table.sort, get():pass(box)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The receiver's own registered field read through the call result
+        // (`mk(x):get()` answering `self.v`) - the shape the bounds pinned
+        // copy-local before this slice.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local function mk(v) return {v = v, get = function(self) return self.v end} end local ok = pcall(function(x) pcall(table.sort, mk(x):get()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A registered field returned beside a fresh value: the capture is
+        // per value index, so only the aligned first value is the receiver.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.get = function(self) return self.v end local function mk() return o, {9} end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the call-result receiver's method.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local function mk(v) return {v = v, get = function(self) return self.v end} end local ok = pcall(function(x) pcall(table.insert, mk(x):get(), 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local function mk(v) return {v = v, get = function(self) return self.v end} end local ok, e = pcall(function(x) pcall(table.sort, mk(x):get()) error('after') end, t) print(ok, e, t[1], t[2], t[3])"
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_call_result_receiver_bounds() {
+        // Slice 77 bounds, all copy-local: a fresh receiver (nothing was
+        // registered), an equal-content twin (registration is by slot
+        // provenance, never by content) and a receiver field rebound after
+        // registration (the rebind untracks it). Slice 78 mints the
+        // tracked-root receiver this list pinned before (see
+        // `pcall_table_writeback_method_tracked_root`).
+        for program in [
+            "local t = {3, 1, 2} local function mk() return {v = {3, 1, 2}, get = function(self) return self.v end} end local ok = pcall(function(x) pcall(table.sort, mk(x):get()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local twin = {v = {3, 1, 2}} twin.get = function(self) return self.v end local function mk() return twin end local ok = pcall(function(x) pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = x} o.get = function(self) return self.v end o.v = {3, 1, 2} local function mk() return o end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_call_result_receiver_suspension_replays() {
+        // Slice 77: a suspension inside the method adopts nothing on the
+        // suspended pass and exactly once after replay re-derives the call
+        // result, its return provenance and the receiver mirror.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local function mk(v) return {v = v, get = function(self) local e = os.pullEvent('modem_message') return self.v end} end local ok = pcall(function(x) pcall(table.sort, mk(x):get()) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_tracked_root() {
+        // Slice 78: a method called on a call result whose registered field
+        // sits on a tracked root (`o = x; o.v = x` read as `mk():get()`) -
+        // the root's snapshot field rides its own channel to the method
+        // door and is force-registered on `self`.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.v = x o.get = function(self) return self.v end local function mk() return o end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A registered snapshot field beside a fresh field: only the
+        // registered path is mirrored.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.v = x o.w = {9, 8} o.get = function(self) return self.v end local function mk() return o end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the call-result receiver's method.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.v = x o.get = function(self) return self.v end local function mk() return o end pcall(table.insert, mk():get(), 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok, e = pcall(function(x) local o = x o.v = x o.get = function(self) return self.v end local function mk() return o end pcall(table.sort, mk():get()) error('after') end, t) print(ok, e, t[1], t[2], t[3])"
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_tracked_root_bounds() {
+        // Slice 78 bounds, all copy-local: a twin field on the root, a fresh
+        // field on the root, an equal-content twin root, a rebound root and a
+        // second root in the same track whose field is fresh (the return
+        // channel names the returned root, so the sibling's path never
+        // travels). Slice 80 moves the call-forwarded-return entry into
+        // `pcall_table_writeback_method_forwarded_root`: the snapshot channel
+        // now forwards through a call in the return slot.
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.v = x o.w = {3, 1, 2} o.get = function(self) return self.w end local function mk() return o end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.v = x o.w = {9, 8} o.get = function(self) return self.w end local function mk() return o end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local twin = {v = {3, 1, 2}} twin.get = function(self) return self.v end local function mk() return twin end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.v = x o.get = function(self) return self.v end local fresh = {v = {3, 1, 2}} fresh.get = o.get o = fresh local function mk() return o end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.v = x local o2 = x o2.v = {3, 1, 2} o2.get = function(self) return self.v end local function mk() return o2 end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_tracked_root_suspension_replays() {
+        // Slice 78: a suspension inside the method adopts nothing on the
+        // suspended pass and exactly once after replay re-derives the root
+        // return, its snapshot publication and the forced receiver mirror.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.v = x o.get = function(self) local e = os.pullEvent('modem_message') return self.v end local function mk() return o end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_forwarded_root() {
+        // Slice 80: a root forwarded through a call in the return slot
+        // (`return id(self)`, or `mk` returning `id(o)`) - the call's returned
+        // snapshot paths forward through the return statement exactly as its
+        // field provenances do, so the method door mirrors them onto `self`
+        // and the sort adopts back.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.v = x local function id(y) return y end o.get = function(self) return id(self) end local function mk() return o end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The snapshot-field form: `get` answers the rooted field, `mk`
+        // forwards the root through `id` - the argument's snapshot path
+        // mirrors onto `id`'s parameter and the call's return forwards it
+        // (slice 78's recorded call-forwarded-return bound, minted here).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local function id(y) return y end local ok = pcall(function(x) local o = x o.v = x o.get = function(self) return self.v end local function mk() return id(o) end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the forwarded root.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.v = x local function id(y) return y end o.get = function(self) return id(self) end local function mk() return o end pcall(table.insert, mk():get(), 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local o = x o.v = x local function id(y) return y end o.get = function(self) return id(self) end local function mk() return o end pcall(table.sort, mk():get()) error(7) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_forwarded_root_bounds() {
+        // Slice 80 bounds, all copy-local: an equal-content twin wrapper, a
+        // rebound root (its `get` carried over) and a call returning a fresh
+        // table - provenance is by slot, never by content.
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local o = {v = {3, 1, 2}} local function id(y) return y end o.get = function(self) return id(self) end local function mk() return o end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local o = x local function id(y) return y end o.get = function(self) return id(self) end o = {v = {3, 1, 2}, get = o.get} local function mk() return o end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local function id(y) return y end local function mk() local o = {v = {3, 1, 2}} o.get = function(self) return id(self) end return o end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_forwarded_root_suspension_replays() {
+        // Slice 80: a suspension inside the method adopts nothing on the
+        // suspended pass and exactly once after replay re-derives the call
+        // return, its snapshot forward and the receiver mirror.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local function id(y) return y end local ok = pcall(function(x) local o = x o.v = x o.get = function(self) local e = os.pullEvent('modem_message') return self.v end local function mk() return id(o) end pcall(table.sort, mk():get()) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_chained_root() {
+        // Slice 81: a call result as another call's argument (`d(d(o))`)
+        // forwarding a tracked root's snapshot path - the parameter mirror
+        // needs the inner call's publication at the moment it is evaluated,
+        // because the next call overwrites it.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o=x o.v=x o.get=function(s) return s.v end local function m() return d(d(o)) end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the chained root.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o=x o.v=x o.get=function(s) return s.v end local function m() return d(d(o)) end pcall(table.insert,m():get(),9) end,t) print(k,t[1],t[2],t[3],#t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A call in a non-last argument slot: its first value is the root.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local function d(y) return y end local function h(a,e) table.sort(a) return e end local k=pcall(function(x) local o=x o.v=x o.get=function(s) return s.v end local function m() return d(d(o)) end pcall(h,m():get(),9) end,t) print(k,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o=x o.v=x o.get=function(s) return s.v end local function m() return d(d(o)) end pcall(table.sort,m():get()) error(7) end,t) print(k,t[1],t[2],t[3])"
+            ),
+            ["false\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_chained_root_bounds() {
+        // Slice 81 bounds, all copy-local: an equal-content twin wrapper, a
+        // rebound root (its `get` carried over) and a call returning a fresh
+        // table - provenance is by slot, never by content.
+        for program in [
+            "local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o={v={3,1,2}} o.get=function(s) return s.v end local function m() return d(d(o)) end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])",
+            "local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o=x o.get=function(s) return s.v end o={v={3,1,2},get=o.get} local function m() return d(d(o)) end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])",
+            "local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local function m() local o={v={3,1,2}} o.get=function(s) return s.v end return d(d(o)) end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_chained_root_suspension_replays() {
+        // Slice 81: a suspension inside the method adopts nothing on the
+        // suspended pass and exactly once after replay re-derives the chained
+        // call returns, their snapshot forwards and the receiver mirror.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o=x o.v=x o.get=function(s) local e=os.pullEvent('modem_message') return s.v end local function m() return d(d(o)) end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_nonlast_return() {
+        // Slice 82: a returned root forwarded through a call in a non-last
+        // return slot (`return d(o), 9`) consumed as the protected builtin's
+        // argument - the return statement's snapshot channel must read the
+        // per-expression capture, not only the last expression's publication.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o=x o.v=x o.get=function(s) return s.v end local function m() return d(o), 9 end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the forwarded root.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o=x o.v=x o.get=function(s) return s.v end local function m() return d(o), 9 end pcall(table.insert,m():get(),9) end,t) print(k,t[1],t[2],t[3],#t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o=x o.v=x o.get=function(s) return s.v end local function m() return d(o), 9 end pcall(table.sort,m():get()) error(7) end,t) print(k,t[1],t[2],t[3])"
+            ),
+            ["false\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_nonlast_return_bounds() {
+        // Slice 82 bounds, all copy-local: an equal-content twin wrapper, a
+        // rebound root (its `get` carried over) and a call returning a fresh
+        // table - provenance is by slot, never by content.
+        for program in [
+            "local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o={v={3,1,2}} o.get=function(s) return s.v end local function m() return d(o), 9 end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])",
+            "local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o=x o.get=function(s) return s.v end o={v={3,1,2},get=o.get} local function m() return d(o), 9 end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])",
+            "local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local function m() local o={v={3,1,2}} o.get=function(s) return s.v end return d(o), 9 end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_method_nonlast_return_suspension_replays() {
+        // Slice 82: a suspension inside the method adopts nothing on the
+        // suspended pass and exactly once after replay re-derives the
+        // non-last return slot call, its snapshot forward and the receiver
+        // mirror.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t={3,1,2} local function d(y) return y end local k=pcall(function(x) local o=x o.v=x o.get=function(s) local e=os.pullEvent('modem_message') return s.v end local function m() return d(o), 9 end pcall(table.sort,m():get()) end,t) print(k,t[1],t[2],t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["true\t1\t2\t3"]);
+    }
+
+    #[test]
     fn pcall_table_writeback_method_vararg_builtin_argument() {
         // Slice 57: a vararg-returning method call as the
         // protected builtin's argument adopts onto the tracks
@@ -19164,6 +23512,9 @@ mod tests {
             ),
             ["true\t1\t2\t3"]
         );
+        // Slice 58 flips the helper-forward bound: the helper's
+        // pack now carries tracks from the plain door's pending
+        // registrations, so forwarding through a method adopts.
         assert_eq!(
             out(
                 "local obj = {} function obj:id(...) return ... end local function h(...) return obj:id(...) end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, h(x)) end, t) print(ok, t[1], t[2], t[3])"
@@ -19197,8 +23548,8 @@ mod tests {
             ),
             ["true\t1\t2\t3"]
         );
-        // Picking the tracked second pack value into a local
-        // and returning it forwards its track (S17).
+        // Slice 60 flips the pick bound: picked pack values
+        // register at the assignment door (Vararg origin).
         assert_eq!(
             out(
                 "local obj = {} function obj:pick(...) local a, b = ... return b end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, obj:pick(9, x)) end, t) print(ok, t[1], t[2], t[3])"
@@ -19257,14 +23608,13 @@ mod tests {
             ),
             ["false\tboom\t3\t1\t2"]
         );
-        // The plain-door vararg identity stays copy-local
-        // (blocked(vararg-return) at that door; scope of 57 is
-        // the method door only).
+        // Slice 58: the plain-door vararg identity adopts
+        // (pack tracks from the pending registrations).
         assert_eq!(
             out(
                 "local function idv(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, idv(x)) end, t) print(ok, t[1], t[2], t[3])"
             ),
-            ["true\t3\t1\t2"]
+            ["true\t1\t2\t3"]
         );
     }
 
@@ -19297,6 +23647,583 @@ mod tests {
             assert_eq!(outcome, Outcome::Done, "program: {program}");
             assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
         }
+    }
+
+    #[test]
+    fn pcall_table_writeback_vararg_direct_builtin_argument() {
+        // Slice 58 (BO): a plain vararg identity as the protected
+        // builtin's argument adopts onto its pack tracks.
+        assert_eq!(
+            out(
+                "local function idv(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, idv(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Double nest, computed callee, helper forwarding `...`
+        // through a plain vararg identity.
+        assert_eq!(
+            out(
+                "local function idv(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, idv(idv(x))) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function idv(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) local f = idv pcall(table.sort, f(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function idv(...) return ... end local function h(...) return idv(...) end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, h(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through a plain vararg identity, and persistence
+        // through a later error.
+        assert_eq!(
+            out(
+                "local function idv(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.insert, idv(x), 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        assert_eq!(
+            out(
+                r#"local function idv(...) return ... end local t = {3, 1, 2} local ok, e = pcall(function(x) pcall(table.sort, idv(x)) error("after") end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // Bounds adopt nothing: fresh, equal-content, status-first,
+        // no-return, truncation-first, comparator error, error
+        // inside, and a pack picked into locals (assignment door).
+        assert_eq!(
+            out(
+                "local function give(...) return {3, 1, 2} end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, give(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function idv(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, idv({3, 1, 2})) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function two(...) return true, ... end local t = {3, 1, 2} local ok, ok2 = pcall(function(x) local r = pcall(table.sort, two(x)) return r end, t) print(ok, ok2, t[1], t[2], t[3])"
+            ),
+            ["true\tfalse\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function idv(...) return ... end local t = {3, 1, 2} local ok, ok2 = pcall(function(x) local r = pcall(table.sort, idv()) return r end, t) print(ok, ok2, t[1], t[2], t[3])"
+            ),
+            ["true\tfalse\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function idv(...) return ... end local t = {3, 1, 2} local ok, ok2 = pcall(function(x) local r = pcall(table.sort, idv(99, x)) return r end, t) print(ok, ok2, t[1], t[2], t[3])"
+            ),
+            ["true\tfalse\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                r#"local function idv(...) return ... end local t = {3, 2, 1} local ok = pcall(function(x) pcall(table.sort, idv(x), function(a, b) error("cmp") end) end, t) print(ok, t[1], t[2], t[3])"#
+            ),
+            ["true\t3\t2\t1"]
+        );
+        assert_eq!(
+            out(
+                r#"local function boom(...) error("boom") end local t = {3, 1, 2} local ok, e = pcall(function(x) pcall(table.sort, boom(x)) end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tboom\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function pick(...) local a, b = ... return b end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, pick(9, x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_vararg_direct_suspension_replays() {
+        // Slice 58: a suspension inside the plain vararg function
+        // and inside the comparator each replay and adopt once.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        for program in [
+            "local function idv(...) local e, c = os.pullEvent('modem_message') return ... end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, idv(x)) end, t) print(ok, t[1], t[2], t[3])",
+            "local seen = false local function idv(...) return ... end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, idv(x), function(a, b) if not seen then seen = true local e, c = os.pullEvent('modem_message') end return a < b end) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            let (outcome, lines) = events_run(program, &[]);
+            assert_eq!(
+                outcome,
+                Outcome::Awaiting {
+                    filter: Some("modem_message".to_owned()),
+                    cursor: 0,
+                    timer: None,
+                },
+                "program: {program}"
+            );
+            assert!(
+                lines.is_empty(),
+                "a suspended pass prints nothing: {lines:?}"
+            );
+            let (outcome, lines) = events_run(program, &events);
+            assert_eq!(outcome, Outcome::Done, "program: {program}");
+            assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_vararg_pick_locals() {
+        // Slice 60 (BQ): a vararg pack picked into locals
+        // registers each picked slot from the pack's tracks.
+        assert_eq!(
+            out(
+                "local obj = {} function obj:pick(...) local a, b = ... return b end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, obj:pick(9, x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function pick(...) local a, b = ... return b end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, pick(9, x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Picked then sorted in the same protected function,
+        // first pack value picked, assign-door pick into
+        // predeclared locals.
+        assert_eq!(
+            out(
+                "local obj = {} function obj:pick(...) local a, b = ... table.sort(b) end local t = {3, 1, 2} local ok = pcall(function(x) obj:pick(9, x) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local obj = {} function obj:pick1(...) local a = ... return a end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, obj:pick1(x, 9)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local obj = {} function obj:pick2(...) local a local b a, b = ... return b end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, obj:pick2(9, x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through a picked local, and persistence.
+        assert_eq!(
+            out(
+                "local obj = {} function obj:pick(...) local a, b = ... return b end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.insert, obj:pick(9, x), 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        assert_eq!(
+            out(
+                r#"local obj = {} function obj:pick(...) local a, b = ... return b end local t = {3, 1, 2} local ok, e = pcall(function(x) pcall(table.sort, obj:pick(9, x)) error("after") end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // Bounds adopt nothing: fresh/equal second pack values,
+        // truncation-first pick, a rebound picked local, and an
+        // error after the pick.
+        assert_eq!(
+            out(
+                "local obj = {} function obj:pick(...) local a, b = ... return b end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, obj:pick(9, {3, 1, 2})) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local obj = {} function obj:pick(...) local a, b = ... b = {3, 1, 2} return b end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, obj:pick(9, x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local obj = {} function obj:pick(...) local a = ... return a end local t = {3, 1, 2} local ok, ok2 = pcall(function(x) local r = pcall(table.sort, obj:pick(9, x)) return r end, t) print(ok, ok2, t[1], t[2], t[3])"
+            ),
+            ["true\tfalse\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                r#"local obj = {} function obj:pick(...) local a, b = ... error("boom") end local t = {3, 1, 2} local ok, e = pcall(function(x) obj:pick(9, x) end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tboom\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_vararg_pick_suspension_replays() {
+        // Slice 60: a suspension between the pick and the sort
+        // replays the registration and adopts exactly once.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local obj = {} function obj:pick(...) local a, b = ... local e, c = os.pullEvent('modem_message') return b end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, obj:pick(9, x)) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            },
+            "program: {program}"
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done, "program: {program}");
+        assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
+    }
+
+    #[test]
+    fn pcall_table_writeback_call_return_index_argument() {
+        // Slice 62 (BR): an indexed element of a constructor
+        // return carries its provenance to the builtin target.
+        assert_eq!(
+            out(
+                "local function wrap(y) return {y} end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, wrap(x)[1]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local obj = {} function obj:wrap(y) return {y} end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, obj:wrap(x)[1]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Deep path through nested constructors, and a helper
+        // returning the indexed element (slot tracks carry it).
+        assert_eq!(
+            out(
+                "local function wrap(y) return {{y}} end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, wrap(x)[1][1]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local function wrap(y) return {y} end local function h(y) return wrap(y)[1] end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, h(x)) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through an indexed target, persistence.
+        assert_eq!(
+            out(
+                "local function wrap(y) return {y} end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.insert, wrap(x)[1], 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        assert_eq!(
+            out(
+                r#"local function wrap(y) return {y} end local t = {3, 1, 2} local ok, e = pcall(function(x) pcall(table.sort, wrap(x)[1]) error("after") end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // Bounds adopt nothing: fresh/equal-content elements, a
+        // wrong index, a computed key, an error inside wrap.
+        assert_eq!(
+            out(
+                "local function wrap(y) return {{3, 1, 2}} end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, wrap(x)[1]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function wrap(y) return {{y[1], y[2], y[3]}} end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, wrap(x)[1]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function wrap(y) return {y} end local t = {3, 1, 2} local ok, ok2 = pcall(function(x) local r = pcall(table.sort, wrap(x)[2]) return r end, t) print(ok, ok2, t[1], t[2], t[3])"
+            ),
+            ["true\tfalse\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local function wrap(y) return {y} end local t = {3, 1, 2} local ok = pcall(function(x) local k = 1 pcall(table.sort, wrap(x)[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                r#"local function wrap(y) error("boom") end local t = {3, 1, 2} local ok, e = pcall(function(x) pcall(table.sort, wrap(x)[1]) end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tboom\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_field_return_argument() {
+        // Slice 63 (BS): a field of a named-table return carries
+        // its registered provenance to the builtin target.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local function get() return box end pcall(table.sort, get().v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Deep named path, field-assignment provenance, method get.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local function get() return box end pcall(table.sort, get().w.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {} box.v = x local function get() return box end pcall(table.sort, get().v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local obj = {} function obj:get() return box end pcall(table.sort, obj:get().v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A helper returning the indexed field (slot tracks carry
+        // it), an index-literal return, and a constructor wrapping
+        // the named table.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local function get() return box end local function h() return get().v end pcall(table.sort, h()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local function getw() return box.w end pcall(table.sort, getw().v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local function wrap() return {b = box} end pcall(table.sort, wrap().b.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the field return, persistence.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local function get() return box end pcall(table.insert, get().v, 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        assert_eq!(
+            out(
+                r#"local t = {3, 1, 2} local ok, e = pcall(function(x) local box = {v = x} local function get() return box end pcall(table.sort, get().v) error("after") end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // Bounds adopt nothing: fresh/equal-content field, wrong
+        // field, computed key, field rebound fresh before the
+        // return, error inside get.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = {3, 1, 2}} local function get() return box end pcall(table.sort, get().v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok, ok2 = pcall(function(x) local box = {v = x} local function get() return box end local ok3 = pcall(table.sort, get().w) return ok3 end, t) print(ok, ok2, t[1], t[2], t[3])"
+            ),
+            ["true\tfalse\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local function get() return box end local k = \"v\" pcall(table.sort, get()[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local function get() box.v = {9, 8} return box end pcall(table.sort, get().v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                r#"local t = {3, 1, 2} local ok, e = pcall(function(x) local box = {v = x} local function get() error("boom") end pcall(table.sort, get().v) end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tboom\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_field_return_suspension_replays() {
+        // Slice 63: a suspension inside get before its named
+        // return replays the snapshot and adopts exactly once.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local function get() local e, c = os.pullEvent('modem_message') return box end pcall(table.sort, get().v) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            },
+            "program: {program}"
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done, "program: {program}");
+        assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
+    }
+
+    #[test]
+    fn pcall_table_writeback_deep_field_return_argument() {
+        // Slice 64 (BT): a deep named field path through a
+        // named-table return carries its registered provenance to
+        // the builtin target; bounds stay copy-local.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local function get() return box end pcall(table.sort, get().w.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert and a helper returning the deep path.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local function get() return box end pcall(table.insert, get().w.v, 9) end, t) print(ok, t[1], t[2], t[3], #t)"
+            ),
+            ["true\t3\t1\t2\t4"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local function get() return box end local function h() return get().w.v end pcall(table.sort, h()) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Persistence through a later error.
+        assert_eq!(
+            out(
+                r#"local t = {3, 1, 2} local ok, e = pcall(function(x) local box = {w = {v = x}} local function get() return box end pcall(table.sort, get().w.v) error("after") end, t) print(ok, e, t[1], t[2], t[3])"#
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // Assignment-built deep paths register like constructor ones.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {} box.w = {v = x} local function get() return box end pcall(table.sort, get().w.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {} box.w = {} box.w.v = x local function get() return box end pcall(table.sort, get().w.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Depth three, and a constructor field holding the named
+        // table returned through a further call (deep variant).
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {u = {v = x}}} local function get() return box end pcall(table.sort, get().w.u.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local function wrap() return {b = box} end pcall(table.sort, wrap().b.w.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Bounds adopt nothing: a fresh inner field, a wrong inner
+        // field name, a computed inner key, and an inner field
+        // rebound fresh before the return.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = {3, 1, 2}}} local function get() return box end pcall(table.sort, get().w.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local function get() return box end pcall(table.sort, get().w.q) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local function get() return box end local k = \"v\" pcall(table.sort, get().w[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local function get() box.w.v = {9, 8} return box end pcall(table.sort, get().w.v) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_deep_field_return_suspension_replays() {
+        // Slice 64: a suspension inside get before its deep named
+        // return replays the snapshot and adopts exactly once.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local t = {3, 1, 2} local ok = pcall(function(x) local box = {w = {v = x}} local function get() local e, c = os.pullEvent('modem_message') return box end pcall(table.sort, get().w.v) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            },
+            "program: {program}"
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done, "program: {program}");
+        assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
+    }
+
+    #[test]
+    fn pcall_table_writeback_call_return_index_suspension_replays() {
+        // Slice 62: a suspension inside wrap before its
+        // constructor return replays the snapshot and adopts once.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let program = "local function wrap(y) local e, c = os.pullEvent('modem_message') return {y} end local t = {3, 1, 2} local ok = pcall(function(x) pcall(table.sort, wrap(x)[1]) end, t) print(ok, t[1], t[2], t[3])";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            },
+            "program: {program}"
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done, "program: {program}");
+        assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
     }
 
     #[test]
@@ -20638,6 +25565,580 @@ mod tests {
             let program = format!("local ok, e = pcall(function() return {call} end) print(ok, e)");
             let lines = out_wide_with(&program, &mut world);
             assert_eq!(lines, [format!("false\t{message}")], "{call}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_call_index() {
+        // Slice 87: a direct index pick of a pcall result as the protected
+        // builtin's argument (`table.sort(y[1])` with `y` the inner pcall's
+        // second return). The expanded value's registered field path rides
+        // the receiving local, so the index read publishes the track the
+        // pcall door forwarded - slice 47's field registration generalised
+        // to a track-only return (the candidate from slice 86's Next slice).
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local ok2,y=pcall(function(z) return {z} end,x) table.sort(y[1]) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the picked element.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local ok2,y=pcall(function(z) return {z} end,x) table.insert(y[1],9) end,t) print(ok,#t,t[1],t[2],t[3],t[4])"
+            ),
+            ["true\t4\t3\t1\t2\t9"]
+        );
+        // Partial mutation before an error persists upstream.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok,e=pcall(function(x) local ok2,y=pcall(function(z) return {z} end,x) table.sort(y[1]) error(\"after\") end,t) print(ok,e,t[1],t[2],t[3])"
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // Read-back inside: the pick, the parameter and the caller agree.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local ok2,y=pcall(function(z) return {z} end,x) table.sort(y[1]) print(y[1][1],x[1]) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["1\t1", "true\t1\t2\t3"]
+        );
+        // A second call after the alias does not overwrite the registration.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local ok2,y=pcall(function(z) return {z} end,x) local ok3,w=pcall(function() return {9,8,7} end) table.sort(y[1]) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Plain-assignment receiver.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local ok2 local y ok2,y=pcall(function(z) return {z} end,x) table.sort(y[1]) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A table picked into a later slot already rides its slot track.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local ok2,a,y=pcall(function(z) return 0,z end,x) table.sort(y) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_call_index_bounds() {
+        // Slice 87 bounds, all copy-local for the protected root: an
+        // equal-content twin, a fresh-copy return and a rebound receiver.
+        for program in [
+            "local t = {3, 1, 2} local u = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return {u} end, x) table.sort(y[1]) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return {{z[1], z[2], z[3]}} end, x) table.sort(y[1]) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return {z} end, x) y = {{3, 1, 2}} table.sort(y[1]) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+        // A truncated status pick: the boolean has no index, the outer pcall
+        // catches, and the status slot carries no field.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local ok2 = pcall(function(z) return {z} end, x) table.sort(ok2[1]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_call_index_suspension_replays() {
+        // Slice 87: a suspension inside the inner protected function, after
+        // the alias or inside the comparator adopts nothing on the suspended
+        // pass and exactly once after replay re-derives the registration.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) local e = os.pullEvent('modem_message') return {z} end, x) table.sort(y[1]) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return {z} end, x) local e = os.pullEvent('modem_message') table.sort(y[1]) end, t) print(ok, t[1], t[2], t[3])",
+            "local seen = false local t = {3, 1, 2} local ok = pcall(function(x) local ok2, y = pcall(function(z) return {z} end, x) table.sort(y[1], function(a, b) if not seen then seen = true local e = os.pullEvent('modem_message') end return a < b end) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            let (outcome, lines) = events_run(program, &[]);
+            assert_eq!(
+                outcome,
+                Outcome::Awaiting {
+                    filter: Some("modem_message".to_owned()),
+                    cursor: 0,
+                    timer: None,
+                },
+                "program: {program}"
+            );
+            assert!(
+                lines.is_empty(),
+                "a suspended pass prints nothing: {lines:?}"
+            );
+            let (outcome, lines) = events_run(program, &events);
+            assert_eq!(outcome, Outcome::Done, "program: {program}");
+            assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_field_tracked_root() {
+        // Slice 88: a pcall-return alias whose protected argument is a field
+        // riding a tracked root's whole-value snapshot (`box = x; box.v = x;
+        // pcall(function(w) return w end, box.v)`) - the pcall function arm
+        // reads the argument's snapshot channel (slice 78's
+        // `snapshot_field_provenances`) when no same-frame field registration
+        // names it, and registers the protected parameter in those tracks, so
+        // a mutation through the returned alias syncs the root's track. The
+        // candidate from slice 87's Next slice.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2,z=pcall(function(w) return w end,box.v) table.sort(z) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the alias.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2,z=pcall(function(w) return w end,box.v) table.insert(z,9) end,t) print(ok,#t,t[1],t[2],t[3],t[4])"
+            ),
+            ["true\t4\t3\t1\t2\t9"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok,e=pcall(function(x) local box=x box.v=x local ok2,z=pcall(function(w) return w end,box.v) table.sort(z) error(\"after\") end,t) print(ok,e,t[1],t[2],t[3])"
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // A nested field path registers the whole path; the leaf rebases to [].
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.w={v=x} local ok2,z=pcall(function(w) return w end,box.w.v) table.sort(z) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A second call after the alias does not overwrite the registration:
+        // the snapshot paths live in the track, not the last call's frame.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok3,w2=pcall(function() return {9,8,7} end) local ok2,z=pcall(function(w) return w end,box.v) table.sort(z) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A direct sort inside the inner function through its parameter.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2=pcall(function(w) table.sort(w) end,box.v) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Read-back inside: the parameter and the caller agree.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2,z=pcall(function(w) return w end,box.v) table.sort(z) print(z[1],x[1]) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["1\t1", "true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_field_tracked_root_bounds() {
+        // Slice 88 bounds, all copy-local for the protected root: an
+        // equal-content twin in the field, a fresh copy in the field, a wrong
+        // field, a rebound root and a field rebound after its registration.
+        for program in [
+            "local t = {3, 1, 2} local u = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = u local ok2, z = pcall(function(w) return w end, box.v) table.sort(z) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = {x[1], x[2], x[3]} local ok2, z = pcall(function(w) return w end, box.v) table.sort(z) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x box.w = {3, 1, 2} local ok2, z = pcall(function(w) return w end, box.w) table.sort(z) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x box = {v = {3, 1, 2}} local ok2, z = pcall(function(w) return w end, box.v) table.sort(z) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x box.v = {9, 8, 7} local ok2, z = pcall(function(w) return w end, box.v) table.sort(z) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_field_tracked_root_suspension_replays() {
+        // Slice 88: a suspension inside the inner protected function, after
+        // the alias or inside the comparator adopts nothing on the suspended
+        // pass and exactly once after replay re-derives the snapshot read and
+        // the parameter registration.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x local ok2, z = pcall(function(w) local e = os.pullEvent('modem_message') return w end, box.v) table.sort(z) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x local ok2, z = pcall(function(w) return w end, box.v) local e = os.pullEvent('modem_message') table.sort(z) end, t) print(ok, t[1], t[2], t[3])",
+            "local seen = false local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x local ok2, z = pcall(function(w) return w end, box.v) table.sort(z, function(a, b) if not seen then seen = true local e = os.pullEvent('modem_message') end return a < b end) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            let (outcome, lines) = events_run(program, &[]);
+            assert_eq!(
+                outcome,
+                Outcome::Awaiting {
+                    filter: Some("modem_message".to_owned()),
+                    cursor: 0,
+                    timer: None,
+                },
+                "program: {program}"
+            );
+            assert!(
+                lines.is_empty(),
+                "a suspended pass prints nothing: {lines:?}"
+            );
+            let (outcome, lines) = events_run(program, &events);
+            assert_eq!(outcome, Outcome::Done, "program: {program}");
+            assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_chunk_field_argument_bounds() {
+        // Slice 90: the chunk-level form of the pcall-return field argument
+        // (no outer track is live). An owned table stored into a constructor
+        // is a copy, so the identity stock Lua keeps (`box.v` is `t`) does
+        // not exist here, and nothing names `t` at the pcall door: the
+        // protected parameter registers nothing and the alias mutation
+        // stays copy-local -
+        // blocked(pcall-table-writeback: call-return-alias:
+        // pcall-return: field-argument). Probe (stock Lua 5.5.1 sorts `t`
+        // in the candidate): ports/_shared/evidence/computercraft-chunkfield90/.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local box = {v = t} local ok, y = pcall(function(z) return z end, box.v) table.sort(y) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // An equal-content twin in the field stays copy-local too (never
+        // adopted by content): the twin sorts, `t` does not move.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local u = {3, 1, 2} local box = {v = u} local ok, y = pcall(function(z) return z end, box.v) table.sort(y) print(ok, t[1], t[2], t[3])"
+            ),
+            ["true\t3\t1\t2"]
+        );
+        // The field itself is a copy as well: with no live track to sync it,
+        // the sort through the alias leaves `box.v` unchanged.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local box = {v = t} local ok, y = pcall(function(z) return z end, box.v) table.sort(y) print(ok, t[1], box.v[1])"
+            ),
+            ["true\t3\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_vararg_pick_field_argument() {
+        // Slice 89: a vararg identity through a pcall field argument -
+        // `local function f(...) local y = ... table.sort(y) end; f(box.v)`
+        // with `box.v = x`. The pack derives each value's tracks from the
+        // pending parameter registrations at the call door (slice 58), so a
+        // value that reached the door through a field path reaches the pack;
+        // the picked local then registers in that track and the sort writes
+        // back. The candidate from slice 88's Next slice; stock Lua 5.5.1
+        // sorts the root in every minted shape (probe
+        // `../_shared/evidence/computercraft-pcallreturnvararg24/`).
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box={v=x} local function f(...) local y=... table.sort(y) end f(box.v) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the picked pack value.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box={v=x} local function f(...) local y=... table.insert(y,9) end f(box.v) end,t) print(ok,#t,t[4])"
+            ),
+            ["true\t4\t9"]
+        );
+        // A mutation before a later error persists.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok,e=pcall(function(x) local box={v=x} local function f(...) local y=... table.sort(y) error(\"after\") end f(box.v) end,t) print(ok,e,t[1],t[2],t[3])"
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // The second pack value carries its own tracks.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box={v=x} local function f(...) local a,b=... table.sort(b) end f(9,box.v) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // The pack forwarded through a plain vararg identity, then sorted.
+        assert_eq!(
+            out(
+                "local function idv(...) return ... end local t={3,1,2} local ok=pcall(function(x) local box={v=x} local y=idv(box.v) table.sort(y) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_vararg_pick_field_argument_bounds() {
+        // Slice 89 bounds, all copy-local: a fresh copy in the field, an
+        // equal-content twin, a rebound picked local and a field rebound
+        // before the call.
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = {x[1], x[2], x[3]}} local function f(...) local y = ... table.sort(y) end f(box.v) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x, w = {3, 1, 2}} local function f(...) local y = ... table.sort(y) end f(box.w) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local function f(...) local y = ... y = {3, 1, 2} table.sort(y) end f(box.v) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} box.v = {3, 1, 2} local function f(...) local y = ... table.sort(y) end f(box.v) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_vararg_pick_field_argument_suspension_replays() {
+        // Slice 89: a suspension between the pack pick and the sort replays
+        // the pack derivation and the picked-local registration, adopting
+        // exactly once after replay.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local function f(...) local y = ... local e = os.pullEvent('modem_message') table.sort(y) end f(box.v) end, t) print(ok, t[1], t[2], t[3])",
+            "local seen = false local t = {3, 1, 2} local ok = pcall(function(x) local box = {v = x} local function f(...) local y = ... table.sort(y, function(a, b) if not seen then seen = true local e = os.pullEvent('modem_message') end return a < b end) end f(box.v) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            let (outcome, lines) = events_run(program, &[]);
+            assert_eq!(
+                outcome,
+                Outcome::Awaiting {
+                    filter: Some("modem_message".to_owned()),
+                    cursor: 0,
+                    timer: None,
+                },
+                "program: {program}"
+            );
+            assert!(
+                lines.is_empty(),
+                "a suspended pass prints nothing: {lines:?}"
+            );
+            let (outcome, lines) = events_run(program, &events);
+            assert_eq!(outcome, Outcome::Done, "program: {program}");
+            assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_call_index_tracked_receiver() {
+        // Slice 91: an index pick of a pcall result whose receiver is itself a
+        // tracked slot (`box = x; box.v = x` makes `box` a slot of the outer
+        // track, so the expanded return's field path `[1]` under `y` rides the
+        // root-snapshot channel, which the pick's write-back target now
+        // resolves as it resolves a registered field). Stock Lua 5.5.1 sorts
+        // `t` in every shape below (probe
+        // `../_shared/evidence/computercraft-pcallreturncallindextracked25/`).
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2,y=pcall(function(z) return {z} end,box.v) table.sort(y[1]) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the picked element.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2,y=pcall(function(z) return {z} end,box.v) table.insert(y[1],9) end,t) print(ok,#t,t[1],t[2],t[3],t[4])"
+            ),
+            ["true\t4\t3\t1\t2\t9"]
+        );
+        // Partial mutation before an error persists upstream.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok,e=pcall(function(x) local box=x box.v=x local ok2,y=pcall(function(z) return {z} end,box.v) table.sort(y[1]) error(\"after\") end,t) print(ok,e,t[1],t[2],t[3])"
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // Read-back inside: the pick, the parameter and the caller agree.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2,y=pcall(function(z) return {z} end,box.v) table.sort(y[1]) print(y[1][1],x[1]) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["1\t1", "true\t1\t2\t3"]
+        );
+        // A second call after the alias does not overwrite the registration.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2,y=pcall(function(z) return {z} end,box.v) local ok3,w=pcall(function() return {9,8,7} end) table.sort(y[1]) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Plain-assignment receiver.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2 local y ok2,y=pcall(function(z) return {z} end,box.v) table.sort(y[1]) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_call_index_tracked_receiver_bounds() {
+        // Slice 91 bounds, all copy-local for the protected root: an
+        // equal-content twin in the field, a fresh copy in the field, a wrong
+        // field, a rebound receiver and a field rebound after its
+        // registration.
+        for program in [
+            "local t = {3, 1, 2} local u = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = u local ok2, y = pcall(function(z) return {z} end, box.v) table.sort(y[1]) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = {x[1], x[2], x[3]} local ok2, y = pcall(function(z) return {z} end, box.v) table.sort(y[1]) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x box.w = {3, 1, 2} local ok2, y = pcall(function(z) return {z} end, box.w) table.sort(y[1]) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x local ok2, y = pcall(function(z) return {z} end, box.v) y = {{3, 1, 2}} table.sort(y[1]) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x box.v = {9, 8, 7} local ok2, y = pcall(function(z) return {z} end, box.v) table.sort(y[1]) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_call_index_tracked_receiver_suspension_replays() {
+        // Slice 91: a suspension inside the inner protected function, after
+        // the pick or inside the comparator adopts nothing on the suspended
+        // pass and exactly once after replay re-derives the snapshot read and
+        // the field registration.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x local ok2, y = pcall(function(z) local e = os.pullEvent('modem_message') return {z} end, box.v) table.sort(y[1]) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x local ok2, y = pcall(function(z) return {z} end, box.v) local e = os.pullEvent('modem_message') table.sort(y[1]) end, t) print(ok, t[1], t[2], t[3])",
+            "local seen = false local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x local ok2, y = pcall(function(z) return {z} end, box.v) table.sort(y[1], function(a, b) if not seen then seen = true local e = os.pullEvent('modem_message') end return a < b end) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            let (outcome, lines) = events_run(program, &[]);
+            assert_eq!(
+                outcome,
+                Outcome::Awaiting {
+                    filter: Some("modem_message".to_owned()),
+                    cursor: 0,
+                    timer: None,
+                },
+                "program: {program}"
+            );
+            assert!(
+                lines.is_empty(),
+                "a suspended pass prints nothing: {lines:?}"
+            );
+            let (outcome, lines) = events_run(program, &events);
+            assert_eq!(outcome, Outcome::Done, "program: {program}");
+            assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
+        }
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_call_index_computed() {
+        // Slice 92: the slice-91 pick with a computed index key
+        // (`local k = 1; table.sort(y[k])`). The index read records the key it
+        // actually used ([`Machine::index_key_values`], slice 86), so the
+        // pick's write-back target resolves the same registered field path as
+        // the literal `y[1]`. Stock Lua 5.5.1 sorts `t` in every shape below
+        // (probe
+        // `../_shared/evidence/computercraft-pcallreturncallindexcomputed26/`).
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2,y=pcall(function(z) return {z} end,box.v) local k=1 table.sort(y[k]) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Insert through the picked element.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2,y=pcall(function(z) return {z} end,box.v) local k=1 table.insert(y[k],9) end,t) print(ok,#t,t[1],t[2],t[3],t[4])"
+            ),
+            ["true\t4\t3\t1\t2\t9"]
+        );
+        // Partial mutation before an error persists upstream.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok,e=pcall(function(x) local box=x box.v=x local ok2,y=pcall(function(z) return {z} end,box.v) local k=1 table.sort(y[k]) error(\"after\") end,t) print(ok,e,t[1],t[2],t[3])"
+            ),
+            ["false\tafter\t1\t2\t3"]
+        );
+        // Read-back inside: the pick, the parameter and the caller agree.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2,y=pcall(function(z) return {z} end,box.v) local k=1 table.sort(y[k]) print(y[k][1],x[1]) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["1\t1", "true\t1\t2\t3"]
+        );
+        // A second call after the alias does not overwrite the registration.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2,y=pcall(function(z) return {z} end,box.v) local ok3,w=pcall(function() return {9,8,7} end) local k=1 table.sort(y[k]) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // Plain-assignment receiver.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local ok=pcall(function(x) local box=x box.v=x local ok2 local y ok2,y=pcall(function(z) return {z} end,box.v) local k=1 table.sort(y[k]) end,t) print(ok,t[1],t[2],t[3])"
+            ),
+            ["true\t1\t2\t3"]
+        );
+        // A key expression with a side effect that rebinds the key: the read
+        // used 1, so the sort lands there even though `k` now reads 2.
+        assert_eq!(
+            out(
+                "local t={3,1,2} local k=1 local ok=pcall(function(x) local box=x box.v=x local ok2,y=pcall(function(z) return {z} end,box.v) local function key() k=2 return 1 end table.sort(y[key()]) end,t) print(ok,t[1],t[2],t[3],k)"
+            ),
+            ["true\t1\t2\t3\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_call_index_computed_bounds() {
+        // Slice 92 bounds, all copy-local for the protected root: an
+        // equal-content twin in the field, a fresh copy in the field, a wrong
+        // field, a rebound receiver and a field rebound after its
+        // registration.
+        for program in [
+            "local t = {3, 1, 2} local u = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = u local ok2, y = pcall(function(z) return {z} end, box.v) local k = 1 table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = {x[1], x[2], x[3]} local ok2, y = pcall(function(z) return {z} end, box.v) local k = 1 table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x box.w = {3, 1, 2} local ok2, y = pcall(function(z) return {z} end, box.w) local k = 1 table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x local ok2, y = pcall(function(z) return {z} end, box.v) y = {{3, 1, 2}} local k = 1 table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x box.v = {9, 8, 7} local ok2, y = pcall(function(z) return {z} end, box.v) local k = 1 table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            assert_eq!(out(program), ["true\t3\t1\t2"], "program: {program}");
+        }
+        // A computed key naming no field of the return: the sort sees nil, the
+        // outer pcall catches, and nothing is written back.
+        assert_eq!(
+            out(
+                "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x local ok2, y = pcall(function(z) return {z} end, box.v) local k = 'o' table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])"
+            ),
+            ["false\t3\t1\t2"]
+        );
+    }
+
+    #[test]
+    fn pcall_table_writeback_pcall_return_call_index_computed_suspension_replays() {
+        // Slice 92: a suspension inside the inner protected function, after
+        // the pick or inside the comparator adopts nothing on the suspended
+        // pass and exactly once after replay re-derives the key record, the
+        // snapshot read and the field registration.
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        for program in [
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x local ok2, y = pcall(function(z) local e = os.pullEvent('modem_message') return {z} end, box.v) local k = 1 table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])",
+            "local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x local ok2, y = pcall(function(z) return {z} end, box.v) local e = os.pullEvent('modem_message') local k = 1 table.sort(y[k]) end, t) print(ok, t[1], t[2], t[3])",
+            "local seen = false local t = {3, 1, 2} local ok = pcall(function(x) local box = x box.v = x local ok2, y = pcall(function(z) return {z} end, box.v) local k = 1 table.sort(y[k], function(a, b) if not seen then seen = true local e = os.pullEvent('modem_message') end return a < b end) end, t) print(ok, t[1], t[2], t[3])",
+        ] {
+            let (outcome, lines) = events_run(program, &[]);
+            assert_eq!(
+                outcome,
+                Outcome::Awaiting {
+                    filter: Some("modem_message".to_owned()),
+                    cursor: 0,
+                    timer: None,
+                },
+                "program: {program}"
+            );
+            assert!(
+                lines.is_empty(),
+                "a suspended pass prints nothing: {lines:?}"
+            );
+            let (outcome, lines) = events_run(program, &events);
+            assert_eq!(outcome, Outcome::Done, "program: {program}");
+            assert_eq!(lines, ["true\t1\t2\t3"], "program: {program}");
         }
     }
 
