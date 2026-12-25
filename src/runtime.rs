@@ -4116,11 +4116,13 @@ struct IndexOrigin {
     frame: Frame,
     root: String,
     path: Vec<Value>,
-    /// Slice 94: the origin is the dispatched function's own first parameter.
-    /// A parameter frame is transient, so a redirect there is valid only when
-    /// the answered table is the base the assignment walk holds in the tree
-    /// (then the parameter aliases that in-tree entry, stock Lua's reference);
-    /// a captured slot carries no such restriction and is applied by path.
+    /// Slice 94/98: the origin is the dispatched function's own first
+    /// parameter, with `path` the field path read below it. A parameter frame
+    /// is transient, so a redirect there is valid only when the answered table
+    /// is the table at that path on the base the assignment walk holds in the
+    /// tree (then the parameter aliases that in-tree entry, stock Lua's
+    /// reference); a captured slot carries no such restriction and is applied
+    /// by path.
     first_parameter: bool,
 }
 
@@ -9040,11 +9042,12 @@ impl Machine<'_> {
     /// answer whose origin the metamethod's `return` resolved (a captured
     /// slot or field path) redirects the write: the remaining keys store at
     /// that origin after the root is written back ([`PendingIndexWrite`]).
-    /// When the origin is the call's own first parameter (slice 94) the
-    /// redirect stays in the tree instead: if the parameter still answers the
-    /// base this walk holds, the remaining keys store at this entry - stock
-    /// Lua stores on the reference the metamethod returned, and the parameter
-    /// is that reference while it aliases the base. An answer with no
+    /// When the origin is the call's own first parameter or a field path below
+    /// it (slices 94/98) the redirect stays in the tree instead: if the
+    /// answered table is the one at that path on the base this walk holds, the
+    /// remaining keys store there - stock Lua stores on the reference the
+    /// metamethod returned, and the parameter (or its field) is that reference
+    /// while it aliases the base. An answer with no
     /// provable origin continues the walk in its owned copy, so later errors
     /// match stock Lua; the store into that copy is copy-local
     /// (`blocked(no-newindex-intermediate-index: unproven-origin)`).
@@ -9091,10 +9094,11 @@ impl Machine<'_> {
             self.set_final_value(root_value, key, value)?;
             return Ok(None);
         }
-        // Slice 94: set when an `__index` function answered its own first
-        // parameter, which still holds the base this walk is at: the store
-        // continues at this in-tree entry once the borrow of it ends.
-        let mut redirect = false;
+        // Slice 94/98: set to the in-tree key path when an `__index` function
+        // answered its own first parameter (or a field path below it) that
+        // still holds the table this walk is at: the store continues at that
+        // in-tree entry once the borrow of it ends.
+        let mut redirect_path: Option<Vec<Value>> = None;
         match root_value {
             Value::Table(table) => {
                 let present = table
@@ -9147,11 +9151,18 @@ impl Machine<'_> {
                             && self.intermediate_redirect_depth < MAX_INDEX_CHAIN
                         {
                             if origin.first_parameter {
-                                // Slice 94: the parameter is the base this
-                                // walk holds in the tree exactly while it
-                                // still answers it; then the remaining keys
-                                // store there (stock stores on the reference).
-                                redirect = answer == base;
+                                // Slice 94/98: the parameter (or the field
+                                // below it named by `origin.path`) aliases the
+                                // in-tree entry exactly while it still answers
+                                // the table at that path on this base; then
+                                // the remaining keys store there (stock stores
+                                // on the reference).
+                                if Self::get_at_path(&base, &origin.path).as_ref() == Some(&answer)
+                                {
+                                    let mut keys = origin.path.clone();
+                                    keys.extend_from_slice(rest);
+                                    redirect_path = Some(keys);
+                                }
                             } else {
                                 // The redirected path is the origin's own path
                                 // followed by the keys still left: the origin
@@ -9166,7 +9177,7 @@ impl Machine<'_> {
                                 }));
                             }
                         }
-                        if !redirect {
+                        if redirect_path.is_none() {
                             // No provable origin (or already inside an owned
                             // answer): continue in the copy so later errors
                             // match stock Lua; the store below is copy-local.
@@ -9188,10 +9199,11 @@ impl Machine<'_> {
                 .into());
             }
         }
-        if redirect {
-            // Slice 94: the answered table is this very entry, so the keys
-            // still left store here as if the walk had never left the tree.
-            return self.set_index_value_at(root_value, rest, value, chain, copy_local);
+        if let Some(keys) = redirect_path {
+            // Slice 94/98: the answered table is this entry (or a field path
+            // below it), so the keys still left store there as if the walk
+            // had never left the tree.
+            return self.set_index_value_at(root_value, &keys, value, chain, copy_local);
         }
         Ok(None)
     }
@@ -9528,19 +9540,18 @@ impl Machine<'_> {
         false
     }
 
-    /// Slice 94: whether `origin` is the dispatched function's own first
-    /// parameter - the parameter frame of this call, the first parameter's
-    /// name, no keys below it. That frame is transient, so it is kept only for
-    /// the in-tree redirect: the assignment continues at the walk's own entry
-    /// when the parameter still answers the base it was passed.
+    /// Slice 94/98: whether `origin` is the dispatched function's own first
+    /// parameter or a field path below it - the parameter frame of this call,
+    /// the first parameter's name, and any resolved key path. That frame is
+    /// transient, so it is kept only for the in-tree redirect: the assignment
+    /// verifies the answered table against the path on the base it holds
+    /// before storing there.
     fn origin_is_first_parameter(
         function: &LuaFunction,
         params_frame: &Frame,
         origin: &IndexOrigin,
     ) -> bool {
-        origin.path.is_empty()
-            && Rc::ptr_eq(&origin.frame, params_frame)
-            && function.params.first() == Some(&origin.root)
+        Rc::ptr_eq(&origin.frame, params_frame) && function.params.first() == Some(&origin.root)
     }
 
     /// Slice 76: an expression's address - a stable identity within one
@@ -10349,19 +10360,42 @@ impl Machine<'_> {
         // Slice 93: publish this call's first return origin while an
         // assignment-intermediate capture is armed. An origin in a frame
         // the function captured survives the call; a local frame is
-        // transient and is dropped; the call's own first parameter is kept
-        // for the in-tree redirect (slice 94), which decides at the
-        // assignment whether it still answers the base it was passed. The
+        // transient and is dropped; the call's own first parameter (or a field
+        // path below it) is kept for the in-tree redirect (slices 94/98), which
+        // decides at the assignment whether the answered table still matches
+        // the path on the base it was passed. The
         // outermost dispatched call finishes last, so a nested call's
         // origin never leaks.
         let returned_origins = self.return_origin_stack.pop().unwrap_or_default();
         if self.capture_return_origin {
             let origin = returned_origins.into_iter().next().flatten();
+            let returned_value = match &result {
+                Ok(Flow::Return(values)) => values.first().cloned(),
+                _ => None,
+            };
             self.captured_return_origin = origin.and_then(|mut origin| {
                 origin.first_parameter =
                     Self::origin_is_first_parameter(function, &params_frame, &origin);
-                (origin.first_parameter || Self::origin_outlives_call(function, &origin))
-                    .then_some(origin)
+                if origin.first_parameter {
+                    // Slice 98: the parameter is an owned copy, so a write to
+                    // its field during the call is not visible on the walk's
+                    // base. Verify the returned table still answers that path
+                    // on the live parameter (stock sees the mutation on the
+                    // base); a replaced field drops the origin.
+                    let live = function
+                        .params
+                        .first()
+                        .and_then(|first| self.scopes.last()?.borrow().get(first).cloned())
+                        .and_then(|param| Self::get_at_path(&param, &origin.path));
+                    if returned_value
+                        .as_ref()
+                        .is_some_and(|v| live.as_ref() == Some(v))
+                    {
+                        return Some(origin);
+                    }
+                    return None;
+                }
+                Self::origin_outlives_call(function, &origin).then_some(origin)
             });
         }
         self.alias_slots.truncate(alias_mark);
@@ -16751,6 +16785,103 @@ mod tests {
     #[test]
     fn newindex_intermediate_index_local_alias_of_a_field_suspension_replays_identically() {
         let program = "local box={v={}} local t=setmetatable({},{__index=function() local e,c=os.pullEvent('modem_message') local x=box.v return x end}) t.a.b=1 print(box.v.b)";
+        let (outcome, lines) = events_run(program, &[]);
+        assert_eq!(
+            outcome,
+            Outcome::Awaiting {
+                filter: Some("modem_message".to_owned()),
+                cursor: 0,
+                timer: None,
+            }
+        );
+        assert!(
+            lines.is_empty(),
+            "a suspended pass prints nothing: {lines:?}"
+        );
+        let events = vec![crate::events::Event::modem_message(
+            65_536, 65_537, "hello", 3.0,
+        )];
+        let (outcome, lines) = events_run(program, &events);
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(lines, ["1"]);
+    }
+
+    #[test]
+    fn newindex_intermediate_index_parameter_field_alias_writes_back_into_the_tree() {
+        // Slice 98: a metamethod-local alias of a field of the `__index`
+        // function's own first parameter. The first-parameter origin now
+        // carries its field path, and the assignment walk verifies the
+        // answered table against the field at that path on the base it holds.
+        assert_eq!(
+            out(
+                "local t=setmetatable({v={}},{__index=function(p) local x=p.v return x end}) t.a.b=1 print(t.v.b)"
+            ),
+            ["1"]
+        );
+        // A same-frame alias chain carries the parameter's field path.
+        assert_eq!(
+            out(
+                "local t=setmetatable({v={}},{__index=function(p) local x=p.v local y=x return y end}) t.a.b=1 print(t.v.b)"
+            ),
+            ["1"]
+        );
+        // A deep parameter field path resolves at any depth.
+        assert_eq!(
+            out(
+                "local t=setmetatable({w={v={}}},{__index=function(p) local x=p.w.v return x end}) t.a.b=1 print(t.w.v.b)"
+            ),
+            ["1"]
+        );
+        // A plain assignment from a parameter field records the same source.
+        assert_eq!(
+            out(
+                "local t=setmetatable({v={}},{__index=function(p) local x x=p.v return x end}) t.a.b=1 print(t.v.b)"
+            ),
+            ["1"]
+        );
+        // A field read of a parameter field alias composes the two paths.
+        assert_eq!(
+            out(
+                "local t=setmetatable({v={w={}}},{__index=function(p) local x=p.v return x.w end}) t.a.b=1 print(t.v.w.b)"
+            ),
+            ["1"]
+        );
+        // Slot-precise: an equal-content twin field is never written.
+        assert_eq!(
+            out(
+                "local t=setmetatable({v={},w={}},{__index=function(p) local x=p.w return x end}) t.a.b=1 print(t.v.b,t.w.b)"
+            ),
+            ["nil\t1"]
+        );
+        // A rebound alias follows the rebind, not its earlier field source.
+        assert_eq!(
+            out(
+                "local t=setmetatable({v={},w={}},{__index=function(p) local x=p.v x=p.w return x end}) t.a.b=1 print(t.v.b,t.w.b)"
+            ),
+            ["nil\t1"]
+        );
+        // A distinguishable field replaced on the parameter before the
+        // return no longer answers the base's field, so the store stays
+        // copy-local. An equal-content replacement cannot be told apart
+        // under the subset's content identity (recorded precision limit).
+        assert_eq!(
+            out(
+                "local t=setmetatable({v={k=1}},{__index=function(p) local x=p.v p.v={} return x end}) t.a.b=1 print(t.v.b)"
+            ),
+            ["nil"]
+        );
+        // A field of a call-local has no origin in the assignment's tree.
+        assert_eq!(
+            out(
+                "local t=setmetatable({},{__index=function(p) local y={v={}} local x=y.v return x end}) t.a.b=1 print(t.a.b)"
+            ),
+            ["nil"]
+        );
+    }
+
+    #[test]
+    fn newindex_intermediate_index_parameter_field_alias_suspension_replays_identically() {
+        let program = "local t=setmetatable({v={}},{__index=function(p) local e,c=os.pullEvent('modem_message') local x=p.v return x end}) t.a.b=1 print(t.v.b)";
         let (outcome, lines) = events_run(program, &[]);
         assert_eq!(
             outcome,

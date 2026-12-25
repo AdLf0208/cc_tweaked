@@ -310,8 +310,16 @@ name = "CC: Tweaked"
 # so `local box={v={}} local t=setmetatable({},{__index=function() local x=box.v
 # return x end}) t.a.b=1 print(box.v.b)` prints exactly 1; a rebound alias, an
 # equal-content twin field and a call-local field alias stay copy-local.
+# 0.2.88 follows a metamethod-local alias of a field of the __index function's
+# own first parameter: the first-parameter origin carries its field path and the
+# assignment walk verifies the answered table against the field at that path on
+# the base it holds, so `local t=setmetatable({v={}},{__index=function(p) local
+# x=p.v return x end}) t.a.b=1 print(t.v.b)` prints exactly 1; a rebound alias,
+# an equal-content twin field, a distinguishable parameter field replaced
+# before the return and a call-local field alias stay copy-local (an
+# equal-content field replacement cannot be told apart under content identity).
 # The registry entry, file name and release must agree.
-version = "0.2.87"
+version = "0.2.88"
 description = """A port of CC: Tweaked for Horizon: the three computer blocks (Computer, Advanced Computer
 and Command Computer), the terminal each draws on its front face, and the peripheral surface a
 running program reaches the world through. A computer's block entity keeps a program and a

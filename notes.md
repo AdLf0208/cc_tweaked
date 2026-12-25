@@ -14135,3 +14135,213 @@ the alias chain records only plain-name sources, so the local holds a field of a
 and let `resolve_alias_slot` return it, so a returned alias names the in-tree field path; no new
 lvalue kind and no Horizon API.
 **In-game assertion:** `local box={v={}} local t=setmetatable({},{__index=function() local x=box.v return x end}) t.a.b=1 print(box.v.b)` printing exactly `1` (stock Lua 5.5.1 does; the port prints `nil`), with `SELFTEST=newindexaliasfield` inverting it at a new phase CY, phases before it green in the same run.
+
+## Slice 97 - 2026-12-25: a metamethod-local alias of a field expression (0.2.87, ee172b7)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`), dispatch
+gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`); registry `main`
+head carried 0.2.86 sha `c6d65f96c68b575ce794a72665b821bcd21d00d51ee11be20bb87e3b8d8146b3`
+matching the delivered package, with no open `submit/computercraft-*` PR; 0.2.87 was unused.
+Re-cut with `ports/tools/repin-port.sh computercraft --bump patch --apply` (manifest pin
+`7ec3f5b`/game 26.3 -> `ee172b7b26ebc080a62d0914363e5e3c4de68c84`/game 26.4.1, mixins
+`4b21053b491513f3991272cca1898e39889de06c`, `.horizon/sdk/` staged from
+`ports/_shared/sdk/ee172b7/`, version 0.2.87); `tools/e2e.sh`'s fallback `CTL` and `RES`
+defaults re-pointed at `horizon-ee172b7` and 26.4.1, and the hosted workflow prepared
+26.4.1 resources from the Nightly's `research-lock.json`. Jar re-derived unchanged:
+`cc-tweaked-1.21.1-forge-1.121.0.jar` sha256
+`bf8dd119701560ea60085cf8c1076d32ffc99a1be5f8b99f6f3b174a88a208f8`, 2,334 entries,
+105 `.lua`; this slice touches no jar family (the Lua subset is the port's own engine).
+
+**TDD, red first (hosted).** The family rule was written first as two hosted unit tests
+(`newindex_intermediate_index_local_alias_of_a_field_writes_back`,
+`..._suspension_replays_identically`) plus in-game phase CY, on the re-cut 0.2.87 bytes.
+First dispatch **51673219813** (`ROUTE_DECISION backend=sengi kind=full
+runner_label=sengi-basic-4-ubuntu-2404`) stalled in `queued` for 904 s with no job started
+(watchdog `queue-stalled`, cancelled; queue observation delay, not a product failure).
+Red GitHub run **51675852228** (`github`, `ubuntu-24.04`, `selftest_name=newindexaliasfield`):
+fmt `EXIT:0`, unit **577 passed; 2 failed** (`EXIT:101`) - both new tests
+(`left: ["nil"] right: ["1"]`) - and e2e skipped by the `needs: ladder` gate.
+
+**Green.** Three GitHub attempts: **51677838821** (fmt `EXIT:1`, one hunk in
+`resolve_alias_slot`, applied verbatim); **51680788883** (`workflow_dispatch`, `ubuntu-24.04`,
+`selftest_name=newindexaliasfield`): ladder success - fmt `EXIT:0`, clippy `EXIT:0`
+(0 warnings), unit **579 passed; 0 failed** - package x2 `BUILD_CMP=identical`,
+`check` `EXIT:0`, `fits` `EXIT:0` (`ee172b7 made for`) - and e2e success: default `PASS` +
+`EXIT:0`, inverted `SELFTEST=newindexaliasfield` `FAIL: the metamethod-local alias of a
+field: expected [nil], got [1]` + `EXIT:1` (all phases before CY green in the same leg).
+`SHOT_GATE=PASS` (16 frames).
+
+**What changed.** `AliasSource { frame, root, path }` replaces the plain-name-only alias
+source; `alias_source_of` resolves a plain name or a resolved field path on the same doors
+that record aliases (local declarations, plain assignments), `note_alias_slot` stores it,
+`resolve_alias_slot` follows the chain while prepending each hop's field path, and
+`return_origin_of` composes the alias path with the returned expression's own index path.
+A returned local that aliases a captured field therefore names the in-tree field path and
+the existing `PendingIndexWrite` redirect stores there; a rebound alias, an equal-content
+twin field and a call-local field alias stay copy-local. No new lvalue kind, no Horizon API.
+Files: `src/runtime.rs`, `tools/e2e.sh`, `horizon-mod.toml`, `Cargo.toml`.
+
+**In game** (run 51680788883, phase CY):
+
+```
+== CY: a metamethod-local alias of a field expression ==
+  the metamethod-local alias of a field: 1
+  the alias chain to a field: 1
+  the deep field alias: 1
+  the field-assignment alias: 1
+  the field return of a field alias: 1
+  the equal-content twin field stays copy-local: nil	1
+  the rebound field alias follows the rebind: nil	1
+  the call-local field alias stays copy-local: nil
+  the third computer unchanged by the __index-alias-field programs: nil
+  screenshot: .../cy-newindexaliasfield.png
+```
+
+**Package duty.** Version bumped to **0.2.87** (product change) in `horizon-mod.toml` and
+`Cargo.toml`. Hosted package **368,357 B**, sha256
+`f0224f916981263ecb2e891371f53d94098b21d7d654d2d42e1b03fb96c4ae13`, built twice
+byte-identical (`BUILD1_SHA256 = BUILD2_SHA256`, `BUILD_CMP=identical`), `check`/`fits`
+`EXIT:0` (`ee172b7 made for`), uploaded as `hmod-package-51680788883`, verified against
+`package-manifest.txt` and deployed to `ports/computercraft/computercraft.hmod` by
+`gh-slice.sh mirror`. Published as PR **#3996** (`Update computercraft 0.2.87`), version
+list `['0.2.87', '0.2.86', ...]`; no archive is attached by this route (fetch.sh stays red
+until a maintainer stages).
+
+Gates on final bytes: `check-slice.py computercraft --strict --shots` exit 0;
+`check-e2e-logs.py computercraft --strict --shots` exit 0 (145 logs, 145 ok, 0 shot
+problems); `check-skills.py --notes ports/computercraft --strict` PASS; `check-skills.py
+--vision` PASS (this section and the report); `check-skills.py --ci` PASS;
+`check-skills.py --cf` PASS; `verify-sdk-package.py computercraft` PASS (368,357 B
+`f0224f91...`, 579 passed, 0 warnings, check/fits `EXIT:0`, `package matches the tree`).
+
+Visual: screenshots read-open 16 frame(s), sha256 c50f8272bb8c73f71f38be7a7f6e736662c01f9e428ea565e7ff470b72c21095, 5fef75665075bb9a28db1f59d99e0315e9b05500151a3152f8224da4c0066831, 2348fc475bb6966507ac3f7020a037fe256a172a28869a9b25ca0892b66cf591, 00389aaa86fa2c485b2da408d6796e3835d86b881bf1ebbad9aa44f2760084fb, a90626fbbf6cfce948f6097b6fb1628a9d689fada8805b0d6e126995c881157c, 8744a13ca79ae877fe856197e348fdc0bb6dcbccc73ce439aaf2c2a07c2e9b3c, 7868b489fb3ab7cedd935f3b65e536e9a8330702eabe79f48039cf89a8c35e49, 0b39a49e9135ec9abaeab7b2d8f22d58c1e9444df8b368bee7adf5d5c97f55ef, ab8e907cc49ef91601faef94816d817a35ee17c17941bbbdacbb163abfaa76dc, 97bc7e2a0bd48fa223ab771a4fff4a464c593ad9dbbbf6b2383d90522e40b666, d85d6ca9733fa2880a77697cfb2306325a93e46c6a15234bec106f2bd6f27da0, 5c440b65be6e752a29fa90e3103be9f431fe09f4760a9f9187028ec36dba4085, aca0936c3fc7ce82e140d15d5587f0470048542da648ec0384cab1c0d1e55cce, 741e7c68240284aee4f4bd97155726cf35cd981005309f2ca9f19758c8348f58, 8c803b8391334aaeca2f31a83b7a28fccce02036784ed66444a042397f572b4f, 3ec311501e72c024fc037d2cda3fb955114c79601e528fde44dada68d61f935b, verdict recorded, PNGs deleted
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full override=--backend); single backend: no other backend tried (sengi queue-stalled run 51673219813 cancelled before any job ran; circle unavailable token invalid; groundbox quota-exhausted)
+
+CF: backend=cloudflare release validation of the published 0.2.87 asset:
+ROUTE_DECISION backend=cloudflare kind=release_validation_result mod=computercraft version=0.2.87 build=1fd42b95-a07e-4ad6-a917-8d28ee502f92 trigger=push_event outcome=success version_id=ba171bb1-0a99-451b-9c6b-b84e5fe5b551 sha256=f0224f916981263ecb2e891371f53d94098b21d7d654d2d42e1b03fb96c4ae13 size=368357
+BUILD_UUID=1fd42b95-a07e-4ad6-a917-8d28ee502f92
+VERSION_ID=ba171bb1-0a99-451b-9c6b-b84e5fe5b551
+LIVE_VALIDATION=PASS mod=computercraft version=0.2.87 sha256=f0224f916981263ecb2e891371f53d94098b21d7d654d2d42e1b03fb96c4ae13 size_bytes=368357
+EXIT:0
+
+Coverage update: a metamethod-local alias of a field expression -> tested (phase CY + two
+units `newindex_intermediate_index_local_alias_of_a_field_*`: the candidate, a chain, a
+deep field path, a field assignment, a field return of a field alias, an equal-content twin
+field, a rebound field alias, a call-local field alias and suspension replay).
+`no-newindex-intermediate-index: unproven-origin` still covers a field of the metamethod's
+own first parameter, a multi-value return list, a returned parameter beyond the first hop
+and a fresh table. Every other row stands as slice 96 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** a metamethod-local alias of a field of the `__index` function's own first
+parameter (`local t=setmetatable({v={}},{__index=function(p) local x=p.v return x end}) t.a.b=1 print(t.v.b)`) -
+slice 94's in-tree first-parameter redirect requires an empty path, so a parameter field
+origin is dropped at call exit.
+**Gap line:** `blocked(no-newindex-intermediate-index: unproven-origin)` (the parameter-field
+part).
+**Why it fits the tier (`deep`):** pure `runtime.rs` - relax
+`origin_is_first_parameter` to carry a field path and verify the answered table against
+`get_at_path(&base, &origin.path)` at the assignment walk, so the in-tree redirect writes
+through `p.v`; no new lvalue kind and no Horizon API.
+**In-game assertion:** `local t=setmetatable({v={}},{__index=function(p) local x=p.v return x end}) t.a.b=1 print(t.v.b)` printing exactly `1` (stock Lua 5.5.1 does; the port prints `nil`), with `SELFTEST=newindexparamfield` inverting it at a new phase CZ, phases before it green in the same run.
+
+## Slice 98 - 2026-12-25: a metamethod-local alias of a field of the `__index` first parameter (0.2.88)
+
+Gate: licence gate exit 0 (`computercraft: CCPL-1.0 status=ported -> dispatchable`), dispatch
+gate exit 0 (`OURS on main (status=ported): publish an Update, never an Add`); registry `main`
+head carried 0.2.86 sha `c6d65f96c68b575ce794a72665b821bcd21d00d51ee11be20bb87e3b8d8146b3`; open
+PR #3996 (`Update computercraft 0.2.87`, branch `submit/computercraft-0.2.87`) carried 0.2.87;
+delivered 0.2.87 package 368,357 B sha256
+`f0224f916981263ecb2e891371f53d94098b21d7d654d2d42e1b03fb96c4ae13`; manifest already at
+`ee172b7b26ebc080a62d0914363e5e3c4de68c84` / game 26.4.1 (no re-cut needed, not double-bumped);
+next unused version 0.2.88. Jar re-derived unchanged:
+`cc-tweaked-1.21.1-forge-1.121.0.jar` sha256
+`bf8dd119701560ea60085cf8c1076d32ffc99a1be5f8b99f6f3b174a88a208f8`, 2,334 entries, 105 `.lua`;
+this slice touches no jar family (the Lua subset is the port's own engine).
+
+**TDD, red first (hosted).** The family rule was written first as two hosted unit tests
+(`newindex_intermediate_index_parameter_field_alias_writes_back_into_the_tree`,
+`..._suspension_replays_identically`) plus in-game phase CZ, on test-only bytes (0.2.87).
+Red run **51686979372** (`github`, `ubuntu-24.04`, `selftest_name=newindexparamfield`): fmt
+`EXIT:0`, unit **579 passed; 2 failed** (`EXIT:101`) - both new tests `left: ["nil"] right:
+["1"]` - e2e skipped by the `needs: ladder` gate.
+
+**Green.** Hosted attempts before the final run: 51687988614 (fmt `EXIT:1`, one hunk),
+51689981249 (compile `E0308`: `get_at_path` returns `Option<Value>`), 51690445744 (fmt
+`EXIT:1`), 51690941150 (unit 580 passed; 1 failed - an equal-content replacement `p.v={}`
+on a `{v={}}` base is indistinguishable under the subset's content identity; confirmed by
+diagnostic run 51693896701 after its fmt hunk, 51695186173, which printed `p.v==x`,
+`p.v==t.v`, `x==t.v` all true), 51691886965 (fmt `EXIT:1`), 51692804976 (same unit result),
+51693896701 (fmt `EXIT:1`). The bound test and e2e case now use a distinguishable replacement
+(`{v={k=1}}` replaced by `{}`). Final run **51698125246** (`workflow_dispatch`,
+`ubuntu-24.04`, `selftest_name=newindexparamfield`): ladder success - fmt `EXIT:0`, clippy
+`EXIT:0` (0 warnings), unit **581 passed; 0 failed** - package x2 `BUILD_CMP=identical`,
+`check` `EXIT:0`, `fits` `EXIT:0` (`ee172b7 made for`) - e2e success: default `PASS` +
+`EXIT:0`, inverted `SELFTEST=newindexparamfield` `FAIL: the __index parameter-field alias:
+expected [nil], got [1]` + `EXIT:1` (all phases before CZ green in the same leg).
+`SHOT_GATE=PASS` (17 frames).
+
+**What changed.** `origin_is_first_parameter` drops the `origin.path.is_empty()` requirement,
+so a returned field path below the first parameter stays an in-tree origin; at the assignment
+walk `set_index_value_at` replaces the boolean `redirect` with `redirect_path`, verifies the
+answered table against `Self::get_at_path(&base, &origin.path)` on the base the walk holds, and
+continues the store at `origin.path ++ rest`; at return publication in `call_function` a live
+check on the parameter frame (`get_at_path(param, &origin.path) == returned value`) drops an
+origin whose parameter field was replaced during the call. No new lvalue kind, no Horizon API.
+Files: `src/runtime.rs`, `tools/e2e.sh`, `horizon-mod.toml`, `Cargo.toml`.
+
+**In game** (run 51698125246, phase CZ):
+
+```
+== CZ: a metamethod-local alias of a field of the __index first parameter ==
+  the __index parameter-field alias: 1
+  the parameter-field alias chain: 1
+  the deep parameter field alias: 1
+  the parameter-field equal-content twin stays copy-local: nil	1
+  the rebound parameter-field alias follows the rebind: nil	1
+  the replaced parameter field stays copy-local: nil
+  the call-local field alias stays copy-local: nil
+  the third computer unchanged by the __index-parameter-field programs: nil
+  screenshot: .../cz-newindexparamfield.png
+```
+
+**Package duty.** Version bumped to **0.2.88** (product change) in `horizon-mod.toml` and
+`Cargo.toml`. Hosted package **369,346 B**, sha256
+`71124d48afc2f5f7b247ac9549f33f2ba4efe487d7451957113b0460f345bbd2`, built twice
+byte-identical (`BUILD1_SHA256 = BUILD2_SHA256`, `BUILD_CMP=identical`), `check`/`fits`
+`EXIT:0` (`ee172b7 made for`), uploaded as `hmod-package-51698125246`, verified against
+`package-manifest.txt` and deployed to `ports/computercraft/computercraft.hmod` by
+`gh-slice.sh mirror`.
+
+Gates on final bytes: `check-slice.py computercraft --strict --shots` exit 0;
+`check-e2e-logs.py computercraft --strict --shots` exit 0; `check-skills.py --notes
+ports/computercraft --strict` PASS; `check-skills.py --vision` PASS (this section and the
+report); `check-skills.py --ci` PASS (this section and the report); `check-skills.py --cf`
+PASS; `verify-sdk-package.py computercraft` PASS.
+
+Visual: screenshots read-open 17 frame(s), sha256 d54970cd18b83a364c42a10df6e56b03ada773dcedf174a44cdf82633f60fb58, 2309524fbf86696aa2d59ada51423c615571d4b84b7e5aed2c3f9c3532b51f9d, bfdd1d926baaf450a79be39d120818d1d49d9bdda330f27fc1d7402a77f0f47a, c4c30ade3508c1899841c3bbbe506e7fcee311fa0130b1fbcd8ce435830a1942, 11b5c350495688a1dc1106d394d65051e5e0622fa415ff0fc2aade6aa3484d5d, 3bbc603eacb762e8dc9f0dad228c20bd433954bb4a5f0996975f0e0f7c6de30f, d54970cd18b83a364c42a10df6e56b03ada773dcedf174a44cdf82633f60fb58, d54970cd18b83a364c42a10df6e56b03ada773dcedf174a44cdf82633f60fb58, d54970cd18b83a364c42a10df6e56b03ada773dcedf174a44cdf82633f60fb58, d54970cd18b83a364c42a10df6e56b03ada773dcedf174a44cdf82633f60fb58, ef5db8975878dcd4c2cf617941cde33e1de862c0dbe30b1fe635d62c799b857e, e719eae458dc79c43ae169b6e5c5448e7acf84a1e1d837f6707f00a558b260c3, 5ba62607e3fa6e4b43db5eae8130da48541785066d48c12f266295d2afb42e32, 441f2e904a29eed301129518c704e9756e39f01c3bb2471ba444725483a7c125, 5bf0fe1726d782ce81869e7c321b15d8d5d36d31aec95774882380f81ca9baf6, 7140e31b7edbfe167b6915ef32ee6806407a7d3cc837268874073e29766f5cd7, 6a152f3d0d7ec785a4c4c9373f10f321214ad679b438e0c56f5f6ebbc3a3a26c, verdict recorded, PNGs deleted
+
+CI: backend=github (ROUTE_DECISION backend=github kind=full runner_label=ubuntu-24.04); single backend: no other backend tried (gh workflow run manual dispatch; route dry-run: sengi circuit-open, groundbox quota-exhausted, circle token invalid)
+
+Coverage update: a metamethod-local alias of a field of the `__index` function's own first
+parameter -> tested (phase CZ + two units
+`newindex_intermediate_index_parameter_field_alias_*`: the candidate, an alias chain, a deep
+field path, a plain-assignment field source, a field return of a field alias, an
+equal-content twin field, a rebound alias, a distinguishable field replaced on the parameter,
+a call-local field alias and suspension replay). `no-newindex-intermediate-index:
+unproven-origin` still covers a multi-value return list, a returned parameter beyond the
+first hop and a fresh table; an equal-content replaced field stays indistinguishable under
+content identity (recorded precision limit). Every other row stands as slice 97 left it.
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Next slice
+
+**Family:** a `__index` function whose return list begins with a call that answers a captured slot (`local inner={} local function g() return inner end local t=setmetatable({},{__index=function() return g(), 2 end}) t.a.b=1 print(inner.b)`) - the multi-value return list records only the first expression's own origin, which a call has none, so the callee's published origin is dropped.
+**Gap line:** `blocked(no-newindex-intermediate-index: unproven-origin)` (the multi-value return list part).
+**Why it fits the tier (`deep`):** pure `runtime.rs` - adopt the captured origin for the first expression of a return list when that expression is a call (the single-call shape already does this for a one-element list; stock Lua stores on the first returned value), no new lvalue kind and no Horizon API.
+**In-game assertion:** `local inner={} local function g() return inner end local t=setmetatable({},{__index=function() return g(), 2 end}) t.a.b=1 print(inner.b)` printing exactly `1` (stock Lua 5.5.1 does; the port prints `nil`), with `SELFTEST=newindexmultireturn` inverting it at a new phase DA, phases before it green in the same run.
