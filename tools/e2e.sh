@@ -482,6 +482,11 @@
 #                        return {z} end, box.v)` the pick `table.sort(y[1])`
 #                        must print the unsorted true|3|1|2, so the run
 #                        reaches phase CS and fails there
+#   SELFTEST=newindexparamfield (0.2.88, slice 98) the __index parameter-field
+#                        alias inverted: `local t=setmetatable({v={}},
+#                        {__index=function(p) local x=p.v return x end})
+#                        t.a.b=1 print(t.v.b)` must print the pre-mint nil,
+#                        so the run reaches phase CZ and fails there
 
 #   GAME=$CONTROL_GAME   the same Nightly without the package: the first
 #                  assertion (the item exists) fails, which is the differential
@@ -633,8 +638,8 @@
 #   G  a computer placed by hand from two yaws faces the player (the block moment)
 set -euo pipefail
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/computercraft
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-ee172b7/horizon-ctl}
 # The launcher-built game; there is no per-port `horizon.py build` any more.
 GAME=${GAME:-}
@@ -4319,6 +4324,52 @@ expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the __index-alia
 # screenshot itself can never be the assertion.
 ctl screenshot "$SHOT_DIR/cy-newindexaliasfield.png" >/dev/null \
     && echo "  screenshot: $SHOT_DIR/cy-newindexaliasfield.png" \
+    || fail "ctl screenshot failed (SHOT_DIR=$SHOT_DIR)"
+
+echo "== CZ: a metamethod-local alias of a field of the __index first parameter =="
+# Slice 98. Candidate: local t=setmetatable({v={}},
+# {__index=function(p) local x=p.v return x end}) t.a.b=1 print(t.v.b)
+# prints exactly 1 (stock Lua 5.5.1 stores into the field of the reference
+# the metamethod answered; the subset's first-parameter origin now carries
+# its field path and is checked against the base's field at the walk).
+# `SELFTEST=newindexparamfield` expects the pre-mint nil, failing here.
+# Bounds: an alias chain, a deep parameter field path, an equal-content twin
+# field, a rebound alias, a field replaced on the parameter before return,
+# and an alias of a call-local field.
+# (Short names on purpose: a vanilla chat line is capped at 256 characters.)
+CZE_EXPECTED=$(printf '1')
+if [ "$SELFTEST" = newindexparamfield ]; then
+    echo "  selftest newindexparamfield: asserting the pre-mint nil answer (selftest: must fail)"
+    CZE_EXPECTED=$(printf 'nil')
+fi
+run_program "$RX" "$RZ" 'local t=setmetatable({v={}},{__index=function(p) local x=p.v return x end}) t.a.b=1 print(t.v.b)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$CZE_EXPECTED" "the __index parameter-field alias"
+run_program "$RX" "$RZ" 'local t=setmetatable({v={}},{__index=function(p) local x=p.v local y=x return y end}) t.a.b=1 print(t.v.b)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "1" "the parameter-field alias chain"
+run_program "$RX" "$RZ" 'local t=setmetatable({w={v={}}},{__index=function(p) local x=p.w.v return x end}) t.a.b=1 print(t.w.v.b)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "1" "the deep parameter field alias"
+run_program "$RX" "$RZ" 'local t=setmetatable({v={},w={}},{__index=function(p) local x=p.w return x end}) t.a.b=1 print(t.v.b,t.w.b)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'nil\t1')" "the parameter-field equal-content twin stays copy-local"
+run_program "$RX" "$RZ" 'local t=setmetatable({v={},w={}},{__index=function(p) local x=p.v x=p.w return x end}) t.a.b=1 print(t.v.b,t.w.b)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "$(printf 'nil\t1')" "the rebound parameter-field alias follows the rebind"
+run_program "$RX" "$RZ" 'local t=setmetatable({v={k=1}},{__index=function(p) local x=p.v p.v={} return x end}) t.a.b=1 print(t.v.b)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "nil" "the replaced parameter field stays copy-local"
+run_program "$RX" "$RZ" 'local t=setmetatable({},{__index=function(p) local y={v={}} local x=y.v return x end}) t.a.b=1 print(t.a.b)'
+ctl wait 6 >/dev/null
+expect_lines "$RX" "$RZ" "nil" "the call-local field alias stays copy-local"
+expect_lines "$NX" "$NZ" "nil" "the third computer unchanged by the __index-parameter-field programs"
+
+# The frame for this slice: the arena after the CZ programs ran, read-open
+# against the parsed terminal assertions (which stay the evidence); the
+# screenshot itself can never be the assertion.
+ctl screenshot "$SHOT_DIR/cz-newindexparamfield.png" >/dev/null \
+    && echo "  screenshot: $SHOT_DIR/cz-newindexparamfield.png" \
     || fail "ctl screenshot failed (SHOT_DIR=$SHOT_DIR)"
 
 echo "== G: a computer placed by hand faces the player (the block moment) =="
